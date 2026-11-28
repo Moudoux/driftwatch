@@ -1,10 +1,12 @@
-//! Control mode: web UI, passkey auth, agent management and log fan-in.
+//! Control mode: web UI, passkey and single sign-on auth, agent management
+//! and log fan-in.
 
 mod api;
 mod assets;
 mod auth;
 mod db;
 mod machines;
+mod oidc;
 mod snippets;
 mod webauthn;
 
@@ -33,6 +35,7 @@ pub struct AppState {
     pub search_domain: Option<String>,
     pub challenges: auth::Challenges,
     pub local: Option<Docker>,
+    pub oidc: Option<oidc::Oidc>,
 }
 
 pub type App = Arc<AppState>;
@@ -121,6 +124,15 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         db.meta_set("user_handle", &webauthn::b64(&h))?;
     }
 
+    let oidc = oidc::Oidc::from_config(&cfg.oidc, &public.origin)?;
+    if let Some(o) = &oidc {
+        tracing::info!(
+            "single sign-on enabled with issuer {} (redirect URL {})",
+            o.issuer(),
+            o.redirect_url()
+        );
+    }
+
     let search_domain = cfg
         .tailnet
         .clone()
@@ -144,6 +156,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         search_domain,
         challenges: Default::default(),
         local: cfg.local.then(|| Docker::new(&cfg.local_docker)),
+        oidc,
         registry: Arc::new(Registry::default()),
         db,
         ca,
@@ -158,10 +171,23 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
             .run_poller(Duration::from_secs(cfg.poll_interval.max(2))),
     );
 
-    if state.db.passkey_count()? == 0 {
+    let identities = match &state.oidc {
+        Some(o) => state.db.identity_count(o.issuer())?,
+        None => 0,
+    };
+    if state.db.passkey_count()? == 0 && identities == 0 {
         tracing::info!(
             "no passkeys registered yet; create a sign-up link with: docker exec -it <container> driftwatch invite"
         );
+    }
+    if !cfg.oidc.passkey_login {
+        if identities == 0 {
+            tracing::warn!(
+                "DRIFTWATCH_PASSKEY_LOGIN=false has no effect until a single sign-on identity is linked"
+            );
+        } else {
+            tracing::info!("passkey sign-in is turned off; single sign-on only");
+        }
     }
 
     let app: Router = Router::new()
@@ -183,7 +209,8 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
     Ok(())
 }
 
-/// `driftwatch invite`: prints a one-time passkey registration link.
+/// `driftwatch invite`: prints a one-time link that registers a passkey or
+/// links a single sign-on identity.
 pub fn invite_cli(cfg: ControlConfig, minutes: u32) -> Result<()> {
     if !std::io::stdout().is_terminal() {
         bail!(
@@ -195,8 +222,18 @@ pub fn invite_cli(cfg: ControlConfig, minutes: u32) -> Result<()> {
     let (token, expires) = auth::create_invite(&db, i64::from(minutes.clamp(1, 24 * 60)) * 60)?;
     let expires = time::OffsetDateTime::from_unix_timestamp(expires)?;
     println!();
+    let what = if cfg
+        .oidc
+        .issuer
+        .as_deref()
+        .is_some_and(|i| !i.trim().is_empty())
+    {
+        "register a passkey or link single sign-on"
+    } else {
+        "register a passkey"
+    };
     println!(
-        "  Open this link to register a passkey (single use, expires {} UTC):",
+        "  Open this link to {what} (single use, expires {} UTC):",
         expires.time()
     );
     println!();

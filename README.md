@@ -5,7 +5,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **One binary, two roles.** The same image runs as an **agent** (next to Docker on each server) or as the **control** server (web UI and configuration).
 - **Private by design.** Everything travels over Tailscale. Control and agents also authenticate each other with **mutual TLS** using a private CA that the control server runs.
 - **Nothing stored on agents.** An agent is configured entirely through environment variables. Logs are streamed on demand and never stored centrally.
-- **Passkeys only.** The web UI has no usernames or passwords.
+- **Passkeys, or your own single sign-on.** The web UI has no usernames or passwords. Optionally, sign in through any OpenID Connect provider (Pocket ID, Authelia, Authentik, Keycloak, …).
 - **Compose-aware.** Containers are grouped by compose project, and a whole project can be viewed as one merged, colour-tagged stream.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
@@ -25,8 +25,9 @@ The control server opens connections to the agents; agents never connect out. An
 | Network exposure | Agents listen only inside a Tailscale sidecar's network namespace and publish nothing on the host. The UI is served either by your own HTTPS reverse proxy (published only on `127.0.0.1:8080` for it) or on the tailnet with Tailscale Serve. |
 | Agent ⇄ control trust | TLS 1.3 mutual auth. The control server is a CA. Agent certificates carry `serverAuth` and the SAN `<id>.agent.driftwatch`; the control certificate carries `clientAuth` and `control.driftwatch`. |
 | Stolen agent credentials | An agent certificate cannot connect to other agents (wrong key usage and SAN). The control server also **pins each agent's certificate fingerprint**, so *Reissue certificate* revokes the old one immediately. |
-| Web UI auth | WebAuthn passkeys (discoverable credentials, user verification required). Sessions are `HttpOnly`, `SameSite=Strict`, `__Host-` cookies. State-changing requests must come from the UI's own origin. |
-| First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. |
+| Web UI auth | WebAuthn passkeys (discoverable credentials, user verification required), and optionally OpenID Connect. Sessions are `HttpOnly`, `SameSite=Strict`, `__Host-` cookies. State-changing requests must come from the UI's own origin. |
+| Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. The ID token's signature (JWKS), `iss`, `aud`, `exp` and `nonce` are verified with the [`openidconnect`](https://crates.io/crates/openidconnect) crate. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
+| First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
 | Docker access | Agents only issue `GET` requests (list, inspect, logs). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
 
@@ -61,7 +62,18 @@ Then add an nginx site like [deploy/control/nginx.conf](deploy/control/nginx.con
 
 **Over Tailscale only**: use [deploy/control/compose.tailscale-serve.yaml](deploy/control/compose.tailscale-serve.yaml) with `DRIFTWATCH_PUBLIC_URL=https://driftwatch.<your-tailnet>.ts.net`. Tailscale Serve provides the HTTPS certificate.
 
-Either way, Tailscale is what the control server uses to reach the agents. Open the link printed by `invite` and create your first passkey. Because `DRIFTWATCH_LOCAL=true`, the control machine's own containers appear right away, with no second container needed.
+Either way, Tailscale is what the control server uses to reach the agents. Open the link printed by `invite` and create your first passkey (or link single sign-on, see below). Because `DRIFTWATCH_LOCAL=true`, the control machine's own containers appear right away, with no second container needed.
+
+### Single sign-on (optional)
+
+Driftwatch can also sign you in through any OpenID Connect provider.
+
+1. In your provider, create a **confidential** client (with a client secret) and register the redirect URL `<DRIFTWATCH_PUBLIC_URL>/api/auth/oidc/callback`, e.g. `https://logs.example.lan/api/auth/oidc/callback`. Driftwatch asks for the scopes `openid profile email` by default.
+2. Set `DRIFTWATCH_OIDC_ISSUER`, `DRIFTWATCH_OIDC_CLIENT_ID` and `DRIFTWATCH_OIDC_CLIENT_SECRET` (see the commented lines in [deploy/control/compose.yaml](deploy/control/compose.yaml)). If the provider's certificate comes from a private CA, mount that CA's PEM file and point `DRIFTWATCH_OIDC_CA_FILE` at it.
+3. Link your account: sign in with your passkey, open **Settings → Sign-in** and click **Link single sign-on**. On a fresh install, open the `invite` link and choose the single sign-on button instead of creating a passkey.
+4. Optionally set `DRIFTWATCH_PASSKEY_LOGIN=false` so the login page only offers single sign-on. It only takes effect while an identity of the configured issuer is linked, and `driftwatch invite` still works as a way back in.
+
+Only linked accounts can sign in: having an account at the provider is not enough. Your existing passkeys, sessions, agents and CA are kept when you upgrade; the new tables are added on start.
 
 ### 3. Agents
 
@@ -87,6 +99,13 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_TAILNET` | control | from public URL | Tailnet suffix for short agent names, e.g. `tail1234.ts.net` |
 | `DRIFTWATCH_IMAGE` | control | `ghcr.io/moudoux/driftwatch:latest` | Image used in generated snippets |
 | `DRIFTWATCH_POLL_INTERVAL` | control | `10` | Seconds between agent status polls |
+| `DRIFTWATCH_OIDC_ISSUER` | control | – | OpenID Connect issuer URL (`https`). Single sign-on is off unless this is set. Endpoints come from `<issuer>/.well-known/openid-configuration` |
+| `DRIFTWATCH_OIDC_CLIENT_ID` | control | – | Client ID registered with the provider (required with an issuer) |
+| `DRIFTWATCH_OIDC_CLIENT_SECRET` | control | – | Client secret (required with an issuer) |
+| `DRIFTWATCH_OIDC_SCOPES` | control | `openid profile email` | Scopes to request (space-separated); `openid` is always added |
+| `DRIFTWATCH_OIDC_CA_FILE` | control | – | PEM file of extra CA certificates to trust for the issuer, in addition to the built-in public roots |
+| `DRIFTWATCH_OIDC_BUTTON_LABEL` | control | `Sign in with SSO` | Label of the single sign-on button, e.g. `Sign in with Pocket ID` |
+| `DRIFTWATCH_PASSKEY_LOGIN` | control | `true` | `false` hides passkey sign-in once a single sign-on identity is linked. Passkey registration through `invite` keeps working |
 | `DRIFTWATCH_LOG` | both | `info` | Log filter, e.g. `debug` |
 
 Short agent addresses such as `driftwatch-nas` are expanded with your tailnet domain, which is taken from `DRIFTWATCH_PUBLIC_URL` when that is a `*.ts.net` name. Behind nginx, set `DRIFTWATCH_TAILNET` (e.g. `tail1234.ts.net`) for that, or enter the agent's full `*.ts.net` name or its `100.x.y.z` address.
@@ -132,6 +151,7 @@ src/
     mod.rs         control startup and state
     api.rs         JSON + SSE API
     auth.rs        sessions, invites, passkey ceremonies
+    oidc.rs        OpenID Connect sign-in, identity linking, issuer HTTP client
     webauthn.rs    WebAuthn verification (ES256 / EdDSA / RS256)
     machines.rs    agent client, polling, resilient log streams
     db.rs          SQLite

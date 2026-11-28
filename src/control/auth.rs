@@ -1,4 +1,5 @@
-//! Passkey sign-in, sessions and invites.
+//! Passkey sign-in, sessions and invites. Single sign-on lives in `oidc.rs`
+//! and shares the session and invite helpers here.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -15,11 +16,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::api::ApiError;
-use super::db::Db;
+use super::db::{Db, Principal};
 use super::webauthn::{AssertionCredential, RegistrationCredential, b64, unb64};
 use super::{App, AppState};
 
-const SESSION_TTL: i64 = 30 * 24 * 3600;
+pub(super) const SESSION_TTL: i64 = 30 * 24 * 3600;
 const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 256;
 
@@ -71,17 +72,17 @@ impl Challenges {
     }
 }
 
-fn random_bytes() -> Vec<u8> {
+pub(super) fn random_bytes() -> Vec<u8> {
     let mut b = vec![0u8; 32];
     rand::fill(&mut b[..]);
     b
 }
 
-fn random_token() -> String {
+pub(super) fn random_token() -> String {
     b64(&random_bytes())
 }
 
-fn hash(token: &str) -> Vec<u8> {
+pub(super) fn hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -94,7 +95,8 @@ pub fn create_invite(db: &Db, ttl_secs: i64) -> Result<(String, i64)> {
 /// The signed-in session, available to handlers behind `require_session`.
 #[derive(Clone)]
 pub struct Session {
-    pub passkey_id: Vec<u8>,
+    pub principal: Principal,
+    pub token_hash: Vec<u8>,
 }
 
 fn cookie_name(app: &AppState) -> &'static str {
@@ -118,10 +120,14 @@ fn session_token(app: &AppState, headers: &HeaderMap) -> Option<String> {
         .map(|(_, v)| v.to_string())
 }
 
-fn current_session(app: &AppState, headers: &HeaderMap) -> Option<Session> {
+pub(super) fn current_session(app: &AppState, headers: &HeaderMap) -> Option<Session> {
     let token = session_token(app, headers)?;
-    let passkey_id = app.db.session(&hash(&token)).ok()??;
-    Some(Session { passkey_id })
+    let token_hash = hash(&token);
+    let principal = app.db.session(&token_hash).ok()??;
+    Some(Session {
+        principal,
+        token_hash,
+    })
 }
 
 fn session_cookie(app: &AppState, token: &str, max_age: i64) -> String {
@@ -132,11 +138,39 @@ fn session_cookie(app: &AppState, token: &str, max_age: i64) -> String {
     )
 }
 
-fn start_session(app: &AppState, passkey_id: &[u8]) -> Result<String, ApiError> {
+/// Starts a session and returns its `Set-Cookie` value.
+pub(super) fn start_session(app: &AppState, principal: &Principal) -> Result<String, ApiError> {
     let token = random_token();
-    app.db
-        .create_session(&hash(&token), passkey_id, SESSION_TTL)?;
+    match principal {
+        Principal::Passkey(id) => app.db.create_session(&hash(&token), id, SESSION_TTL)?,
+        Principal::Identity(id) => {
+            app.db
+                .create_identity_session(&hash(&token), *id, SESSION_TTL)?
+        }
+    }
     Ok(session_cookie(app, &token, SESSION_TTL))
+}
+
+/// Whether passkeys may be used to sign in. Turning them off only takes
+/// effect once single sign-on is configured and an identity is linked, so a
+/// fresh install can't lock itself out.
+pub(super) fn passkey_login_enabled(app: &AppState) -> Result<bool, ApiError> {
+    if app.cfg.oidc.passkey_login {
+        return Ok(true);
+    }
+    Ok(match &app.oidc {
+        Some(o) => app.db.identity_count(o.issuer())? == 0,
+        None => true,
+    })
+}
+
+/// No passkey and no usable linked identity yet: only an invite gets you in.
+fn setup_required(app: &AppState) -> Result<bool, ApiError> {
+    let identities = match &app.oidc {
+        Some(o) => app.db.identity_count(o.issuer())?,
+        None => 0,
+    };
+    Ok(app.db.passkey_count()? == 0 && identities == 0)
 }
 
 /// Requests that change state must come from our own origin. Browsers always
@@ -186,13 +220,27 @@ pub async fn status(
 ) -> Result<impl IntoResponse, ApiError> {
     Ok(Json(json!({
         "authenticated": current_session(&app, &headers).is_some(),
-        "setupRequired": app.db.passkey_count()? == 0,
+        "setupRequired": setup_required(&app)?,
         "rpId": app.rp.id,
         "version": crate::VERSION,
+        "passkeyLogin": passkey_login_enabled(&app)?,
+        "oidc": app.oidc.as_ref().map(|_| json!({ "label": app.cfg.oidc.button_label })),
     })))
 }
 
+fn require_passkey_login(app: &AppState) -> Result<(), ApiError> {
+    if passkey_login_enabled(app)? {
+        Ok(())
+    } else {
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "passkey sign-in is turned off; use single sign-on or an invite link",
+        ))
+    }
+}
+
 pub async fn login_begin(State(app): State<App>) -> Result<impl IntoResponse, ApiError> {
+    require_passkey_login(&app)?;
     let (id, challenge) = app.challenges.insert(Ceremony::Login)?;
     Ok(Json(
         json!({ "challengeId": id, "options": app.rp.request_options(&challenge) }),
@@ -210,6 +258,7 @@ pub async fn login_finish(
     State(app): State<App>,
     Json(body): Json<LoginFinish>,
 ) -> Result<Response, ApiError> {
+    require_passkey_login(&app)?;
     let pending = app
         .challenges
         .take(&body.challenge_id)
@@ -243,7 +292,7 @@ pub async fn login_finish(
             )
         })?;
     app.db.passkey_used(&id, count)?;
-    let cookie = start_session(&app, &id)?;
+    let cookie = start_session(&app, &Principal::Passkey(id))?;
     tracing::info!("signed in with passkey '{}'", pk.name);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
 }
@@ -338,7 +387,7 @@ pub async fn register_finish(
     tracing::info!("registered passkey '{name}'");
     let mut res = Json(json!({ "ok": true })).into_response();
     if session.is_none() {
-        let cookie = start_session(&app, &cred.id)?;
+        let cookie = start_session(&app, &Principal::Passkey(cred.id))?;
         res.headers_mut().insert(
             header::SET_COOKIE,
             cookie.parse().map_err(ApiError::internal)?,

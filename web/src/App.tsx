@@ -39,7 +39,7 @@ export function App() {
     );
   }
   if (route.name === "invite" && !auth.authenticated) {
-    return <InviteRegister token={route.token} onDone={checkAuth} />;
+    return <InviteRegister token={route.token} status={auth} onDone={checkAuth} />;
   }
   if (!auth.authenticated) return <Login status={auth} onSignedIn={checkAuth} />;
   return (

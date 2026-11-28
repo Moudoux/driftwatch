@@ -163,6 +163,24 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// TLS config for ordinary HTTPS (the OpenID Connect issuer): the built-in
+/// public roots plus any certificates in `extra_ca_pem`.
+pub fn web_client_config(extra_ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(pem) = extra_ca_pem {
+        for c in certs(pem)? {
+            roots.add(c).context("add extra CA certificate")?;
+        }
+    }
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// TLS config the control server uses to connect to agents.
 pub fn client_config(
     ca_pem: &str,

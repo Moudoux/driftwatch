@@ -1,12 +1,23 @@
-import { Fingerprint } from "lucide-react";
+import { Fingerprint, LogIn } from "lucide-react";
 import { useState } from "react";
 import { navigate } from "../lib/router";
+import { ssoResult, startSso } from "../lib/sso";
 import type { AuthStatus } from "../lib/types";
 import { guessDeviceName, passkeysSupported, registerPasskey, signInWithPasskey } from "../lib/webauthn";
 import { LogoMark } from "./Logo";
 import { Button, Code, ErrorNote, Field, Input } from "./ui";
 
-function Shell({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
+function Shell({
+  title,
+  subtitle,
+  sso,
+  children,
+}: {
+  title: string;
+  subtitle: string;
+  sso?: boolean;
+  children: React.ReactNode;
+}) {
   return (
     <div className="flex min-h-full items-center justify-center px-4 py-12">
       <div className="w-full max-w-[360px] animate-rise">
@@ -14,10 +25,41 @@ function Shell({ title, subtitle, children }: { title: string; subtitle: string;
         <h1 className="text-xl font-semibold tracking-tight text-fg">{title}</h1>
         <p className="mt-1 text-[13px] text-fg-muted">{subtitle}</p>
         <div className="mt-6">{children}</div>
-        <p className="mt-8 text-xs text-fg-faint">Driftwatch uses passkeys only. There are no passwords.</p>
+        <p className="mt-8 text-xs text-fg-faint">
+          {sso
+            ? "Sign in with a passkey or single sign-on. There are no passwords."
+            : "Driftwatch uses passkeys only. There are no passwords."}
+        </p>
       </div>
     </div>
   );
+}
+
+function Or() {
+  return (
+    <div className="flex items-center gap-3 text-xs text-fg-faint">
+      <div className="h-px flex-1 bg-line" />
+      or
+      <div className="h-px flex-1 bg-line" />
+    </div>
+  );
+}
+
+/** Starts single sign-on; keeps the button busy while the browser leaves. */
+function useSso() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(ssoResult.error);
+  const start = async (mode: "login" | "invite", invite?: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await startSso(mode, invite);
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+  return { busy, error, setError, start };
 }
 
 function Unsupported() {
@@ -26,7 +68,8 @@ function Unsupported() {
 
 export function Login({ status, onSignedIn }: { status: AuthStatus; onSignedIn: () => void }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const sso = useSso();
+  const { error, setError } = sso;
 
   const signIn = async () => {
     setBusy(true);
@@ -58,30 +101,56 @@ export function Login({ status, onSignedIn }: { status: AuthStatus; onSignedIn: 
   }
 
   return (
-    <Shell title="Sign in to Driftwatch" subtitle="Live container logs from every machine.">
+    <Shell title="Sign in to Driftwatch" subtitle="Live container logs from every machine." sso={!!status.oidc}>
       <div className="space-y-3">
-        {!passkeysSupported() && <Unsupported />}
-        <Button
-          variant="primary"
-          size="lg"
-          className="w-full"
-          onClick={signIn}
-          loading={busy}
-          icon={<Fingerprint className="size-4" />}
-          disabled={!passkeysSupported()}
-        >
-          Sign in with passkey
-        </Button>
+        {status.oidc && (
+          <Button
+            variant="primary"
+            size="lg"
+            className="w-full"
+            onClick={() => sso.start("login")}
+            loading={sso.busy}
+            icon={<LogIn className="size-4" />}
+          >
+            {status.oidc.label}
+          </Button>
+        )}
+        {status.oidc && status.passkeyLogin && <Or />}
+        {status.passkeyLogin && (
+          <>
+            {!passkeysSupported() && <Unsupported />}
+            <Button
+              variant={status.oidc ? "secondary" : "primary"}
+              size="lg"
+              className="w-full"
+              onClick={signIn}
+              loading={busy}
+              icon={<Fingerprint className="size-4" />}
+              disabled={!passkeysSupported()}
+            >
+              Sign in with passkey
+            </Button>
+          </>
+        )}
         <ErrorNote error={error} />
       </div>
     </Shell>
   );
 }
 
-export function InviteRegister({ token, onDone }: { token: string; onDone: () => void }) {
+export function InviteRegister({
+  token,
+  status,
+  onDone,
+}: {
+  token: string;
+  status: AuthStatus;
+  onDone: () => void;
+}) {
   const [name, setName] = useState(guessDeviceName);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const sso = useSso();
+  const { error, setError } = sso;
 
   const register = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,9 +169,29 @@ export function InviteRegister({ token, onDone }: { token: string; onDone: () =>
 
   return (
     <Shell
-      title="Register a passkey"
-      subtitle="This invite link works once. The passkey stays on this device or in your password manager."
+      title={status.oidc ? "Set up sign-in" : "Register a passkey"}
+      subtitle={
+        status.oidc
+          ? "This invite link works once. Link your single sign-on account, or create a passkey that stays on this device or in your password manager."
+          : "This invite link works once. The passkey stays on this device or in your password manager."
+      }
+      sso={!!status.oidc}
     >
+      {status.oidc && (
+        <div className="mb-4 space-y-4">
+          <Button
+            variant="primary"
+            size="lg"
+            className="w-full"
+            onClick={() => sso.start("invite", token)}
+            loading={sso.busy}
+            icon={<LogIn className="size-4" />}
+          >
+            {status.oidc.label}
+          </Button>
+          <Or />
+        </div>
+      )}
       <form onSubmit={register} className="space-y-4">
         {!passkeysSupported() && <Unsupported />}
         <Field label="Passkey name">
@@ -110,7 +199,7 @@ export function InviteRegister({ token, onDone }: { token: string; onDone: () =>
         </Field>
         <Button
           type="submit"
-          variant="primary"
+          variant={status.oidc ? "secondary" : "primary"}
           size="lg"
           className="w-full"
           loading={busy}

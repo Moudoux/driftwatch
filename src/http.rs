@@ -1,5 +1,6 @@
 //! Minimal HTTP/1.1 client plumbing shared by the Docker client (unix socket
-//! or TCP) and the agent client (mutual TLS over TCP).
+//! or TCP), the agent client (mutual TLS over TCP) and the OpenID Connect
+//! client (HTTPS to the issuer).
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
@@ -13,9 +14,12 @@ use tokio::io::{AsyncRead, AsyncWrite};
 /// Sends one request on a fresh connection. The connection is closed once the
 /// response body is fully read or dropped, which is what tears down long-lived
 /// log streams when a viewer goes away.
-pub async fn send<S>(io: S, req: Request<Empty<Bytes>>) -> Result<Response<Incoming>>
+pub async fn send<S, B>(io: S, req: Request<B>) -> Result<Response<Incoming>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await

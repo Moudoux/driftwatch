@@ -1,12 +1,12 @@
 # Driftwatch
 
-Live Docker logs from many machines in one web UI. One Rust binary runs as an **agent** (next to Docker on each server) or as the **control** server (web UI, passkey auth, SQLite config). The React UI in `web/` is embedded into the binary at build time. See README.md for the user-facing docs.
+Live Docker logs from many machines in one web UI. One Rust binary runs as an **agent** (next to Docker on each server) or as the **control** server (web UI, passkey and optional OpenID Connect auth, SQLite config). The React UI in `web/` is embedded into the binary at build time. See README.md for the user-facing docs.
 
 ## Commands
 
 ```sh
 cargo build                                   # build.rs creates a placeholder web/dist if the UI isn't built
-cargo test                                    # unit tests: docker log decoder, PKI, WebAuthn round trip, slugs
+cargo test                                    # unit tests: docker log decoder, PKI, WebAuthn round trip, slugs, OIDC flow against a mock provider, DB upgrade
 cargo clippy --all-targets --locked -- -D warnings   # CI fails on any warning
 cargo fmt --check
 (cd web && pnpm install && pnpm build)        # tsc -b + vite build -> web/dist (embedded by rust-embed)
@@ -21,7 +21,7 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - `src/agent.rs`: mTLS server (`/v1/info`, `/v1/containers`, `/v1/logs` NDJSON). Only accepts client certs carrying the `control.driftwatch` SAN.
 - `src/docker.rs`: read-only Docker Engine client over hyper (unix socket or tcp). `follow()` survives container restarts and resumes with `since`.
 - `src/pki.rs`: the control server's CA (rcgen) and rustls configs. Agent certs: SAN `<id>.agent.driftwatch`, EKU serverAuth. Control cert: EKU clientAuth, regenerated on every start.
-- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `webauthn.rs` verification, `machines.rs` agent client + poller + reconnecting streams, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
+- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `oidc.rs` OpenID Connect flow + identity linking + issuer HTTPS client (hyper + rustls, webpki-roots plus `DRIFTWATCH_OIDC_CA_FILE`), `webauthn.rs` verification, `machines.rs` agent client + poller + reconnecting streams, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
 - `web/src/`: `App.tsx` (auth gate, 5 s machine polling), `components/LogViewer.tsx` (EventSource, batched ingest, incremental filtering), `lib/virtual.ts` (append-optimised virtualizer), `index.css` (light/dark design tokens; use semantic classes like `bg-canvas`, `text-fg-muted`, `border-line`), `Sidebar.tsx`, `admin/*`, `lib/*`.
 
 ## Invariants (don't break these)
@@ -29,7 +29,9 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - **Agents are stateless**: env vars only, no files, no database.
 - **The control server initiates every connection** to agents; agents never dial out.
 - **All control ⇄ agent traffic is TLS 1.3 mutual auth.** The control server also pins each agent's certificate fingerprint (`agents.fingerprint`), so reissuing revokes the old cert.
-- **Web auth is passkeys only.** No passwords or usernames. The first passkey comes from `driftwatch invite`, which must refuse non-TTY output so links never reach container logs.
+- **Web auth is passkeys, plus optional OpenID Connect.** No passwords or usernames. The first credential comes from `driftwatch invite` (a passkey, or linking an OIDC identity), which must refuse non-TTY output so links never reach container logs.
+- **OIDC identities are keyed by (issuer, `sub`) and must be linked** (from settings while signed in, or via an invite) before they can sign in; never match by email. Flow secrets stay server-side; the browser holds only an opaque flow id in a `SameSite=Lax` cookie. The callback is a GET so the Origin check doesn't block it.
+- **The schema only grows** (`CREATE TABLE IF NOT EXISTS`); upgrades must keep existing passkeys, sessions, agents and the CA.
 - **Never print secrets to non-interactive output.** Agent private keys are shown once in the UI and never stored on the control server.
 - State-changing API requests must pass the `Origin` check (`auth::origin_ok`). Cookies are `HttpOnly; SameSite=Strict` (`__Host-` prefix on https).
 - WebAuthn RP id/origin come from `DRIFTWATCH_PUBLIC_URL`, which must be https unless it is localhost. The UI may sit behind nginx (default deploy) or Tailscale Serve.

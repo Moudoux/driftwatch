@@ -182,6 +182,70 @@ pub struct ControlConfig {
         global = true
     )]
     pub poll_interval: u64,
+
+    #[command(flatten)]
+    pub oidc: OidcConfig,
+}
+
+/// Optional OpenID Connect sign-in. Off unless an issuer is set.
+#[derive(Args, Debug, Clone)]
+pub struct OidcConfig {
+    /// OpenID Connect issuer URL, e.g. https://auth.example.lan. Endpoints are
+    /// discovered from <issuer>/.well-known/openid-configuration.
+    #[arg(long = "oidc-issuer", env = "DRIFTWATCH_OIDC_ISSUER", global = true)]
+    pub issuer: Option<String>,
+
+    /// Client ID registered with the provider.
+    #[arg(
+        long = "oidc-client-id",
+        env = "DRIFTWATCH_OIDC_CLIENT_ID",
+        global = true
+    )]
+    pub client_id: Option<String>,
+
+    /// Client secret registered with the provider (confidential client).
+    #[arg(
+        long = "oidc-client-secret",
+        env = "DRIFTWATCH_OIDC_CLIENT_SECRET",
+        hide_env_values = true,
+        global = true
+    )]
+    pub client_secret: Option<String>,
+
+    /// Space-separated scopes to request. `openid` is always included.
+    #[arg(
+        long = "oidc-scopes",
+        env = "DRIFTWATCH_OIDC_SCOPES",
+        default_value = "openid profile email",
+        global = true
+    )]
+    pub scopes: String,
+
+    /// PEM file with extra CA certificates to trust (in addition to the
+    /// built-in public roots) when talking to the issuer.
+    #[arg(long = "oidc-ca-file", env = "DRIFTWATCH_OIDC_CA_FILE", global = true)]
+    pub ca_file: Option<PathBuf>,
+
+    /// Label of the single sign-on button on the login page.
+    #[arg(
+        long = "oidc-button-label",
+        env = "DRIFTWATCH_OIDC_BUTTON_LABEL",
+        default_value = "Sign in with SSO",
+        global = true
+    )]
+    pub button_label: String,
+
+    /// Allow signing in with a passkey. Set to false to only offer single
+    /// sign-on; this takes effect once an OIDC identity is linked.
+    #[arg(
+        long = "passkey-login",
+        env = "DRIFTWATCH_PASSKEY_LOGIN",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
+    pub passkey_login: bool,
 }
 
 /// Accepts either a raw PEM string or base64 of a PEM string (handy for

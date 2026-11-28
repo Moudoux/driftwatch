@@ -5,18 +5,19 @@ import type { SystemInfo } from "../../lib/types";
 import { Card, CodeBlock, cx, ErrorNote, PageHeader, SectionHeader, Spinner } from "../ui";
 import { Agents } from "./Agents";
 import { Passkeys } from "./Passkeys";
+import { SingleSignOn } from "./SingleSignOn";
 
 type Tab = "agents" | "passkeys" | "system";
 
 export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
   const tabs: { id: Tab; label: string }[] = [
     { id: "agents", label: "Agents" },
-    { id: "passkeys", label: "Passkeys" },
+    { id: "passkeys", label: "Sign-in" },
     { id: "system", label: "System" },
   ];
   return (
     <div className="h-full overflow-y-auto">
-      <PageHeader title="Settings" description="Agents, passkeys and the control server.">
+      <PageHeader title="Settings" description="Agents, sign-in and the control server.">
         <nav className="-mb-px flex gap-5">
           {tabs.map((t) => (
             <a
@@ -35,7 +36,12 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
       </PageHeader>
       <div className="max-w-4xl px-5 py-6 sm:px-8">
         {tab === "agents" && <Agents onChanged={onChanged} />}
-        {tab === "passkeys" && <Passkeys />}
+        {tab === "passkeys" && (
+          <div className="space-y-10">
+            <Passkeys />
+            <SingleSignOn />
+          </div>
+        )}
         {tab === "system" && <System />}
       </div>
     </div>

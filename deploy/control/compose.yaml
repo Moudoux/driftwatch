@@ -59,9 +59,22 @@ services:
       # this suffix (find it on the DNS page of the Tailscale admin console).
       DRIFTWATCH_DNS: 100.100.100.100
       DRIFTWATCH_TAILNET: YOUR-TAILNET.ts.net
+      # Optional single sign-on through an OpenID Connect provider. Register
+      # the redirect URL https://logs.example.lan/api/auth/oidc/callback with
+      # it, put OIDC_CLIENT_SECRET=... in .env, then link your account under
+      # Settings -> Sign-in (or with an invite link).
+      # DRIFTWATCH_OIDC_ISSUER: https://auth.example.lan
+      # DRIFTWATCH_OIDC_CLIENT_ID: driftwatch
+      # DRIFTWATCH_OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
+      # DRIFTWATCH_OIDC_BUTTON_LABEL: Sign in with Pocket ID
+      # Provider certificate from a private CA? Mount the CA (see volumes).
+      # DRIFTWATCH_OIDC_CA_FILE: /etc/driftwatch/oidc-ca.pem
+      # Only offer single sign-on once it is linked (invite still works).
+      # DRIFTWATCH_PASSKEY_LOGIN: "false"
     volumes:
       - driftwatch-data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # - ./lan-ca.pem:/etc/driftwatch/oidc-ca.pem:ro
     restart: unless-stopped
 
 volumes:

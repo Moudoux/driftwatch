@@ -5,6 +5,7 @@ import type {
   Machine,
   MachineStatus,
   Passkey,
+  SsoInfo,
   SystemInfo,
 } from "./types";
 
@@ -63,6 +64,10 @@ export const api = {
   registerFinish: (challengeId: string, name: string, credential: unknown) =>
     post<{ ok: true }>("/auth/register/finish", { challengeId, name, credential }),
   logout: () => post<{ ok: true }>("/auth/logout"),
+  ssoBegin: (mode: "login" | "link" | "invite", invite?: string) =>
+    post<{ url: string }>("/auth/oidc/begin", { mode, invite }),
+  sso: () => get<SsoInfo>("/identities"),
+  unlinkIdentity: (id: number) => del<{ ok: true }>(`/identities/${id}`),
 
   machines: () => get<Machine[]>("/machines"),
   refreshMachines: () => post<Machine[]>("/machines/refresh"),

@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-11-15_
+_Last updated: 2026-11-28_
 
 ## Done and verified locally
 
@@ -15,6 +15,8 @@ _Last updated: 2026-11-15_
   - Generated agent/control compose snippets pass `docker compose config`.
 - nginx / LAN deployment: default `deploy/control/compose.yaml` publishes 127.0.0.1:8080 for a reverse proxy; `deploy/control/nginx.conf` example; SSE sends `X-Accel-Buffering: no`; `DRIFTWATCH_TAILNET` expands short agent names.
 
+- OpenID Connect single sign-on (`src/control/oidc.rs`): `cargo test` runs the full flow against an in-process mock provider (ES256 ID tokens, client_secret_basic, PKCE check): unlinked identity rejected, linking from a passkey session and via invite, state and nonce mismatch, single-use flows, provider errors, the `DRIFTWATCH_PASSKEY_LOGIN` toggle, and opening a pre-SSO database. The passkey e2e script still passes with OIDC configured.
+
 - GitHub Actions: CI and the multi-arch (amd64 + arm64) image build pass; the image is on GHCR. (The parallel arch builds once raced on the shared cargo cache; the cache mount is now `sharing=locked`.)
 
 ## Not verified yet
@@ -23,6 +25,8 @@ _Last updated: 2026-11-15_
 - **Real Tailscale deployment**: sidecar networking, MagicDNS resolution via `DRIFTWATCH_DNS=100.100.100.100`, and Tailscale Serve have not been run on real machines.
 - **Real browser passkeys** (Touch ID / Windows Hello / phone): only the software authenticator was tested.
 - **nginx in front of the UI**: the config example has not been run.
+
+- **Single sign-on against a real provider** (e.g. Pocket ID) and in real browsers: only the mock provider was tested.
 
 ## Ideas / open items
 

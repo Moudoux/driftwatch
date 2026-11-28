@@ -15,12 +15,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::auth::{self, Session, clean_name};
+use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, snippets};
+use super::{App, oidc, snippets};
 use crate::model::valid_container_ref;
 
+#[derive(Debug)]
 pub struct ApiError {
     status: StatusCode,
     message: String,
@@ -69,6 +71,9 @@ pub fn router(app: App) -> Router {
         .route("/auth/register/begin", post(auth::register_begin))
         .route("/auth/register/finish", post(auth::register_finish))
         .route("/auth/logout", post(auth::logout))
+        .route("/auth/oidc/begin", post(oidc::begin))
+        // A GET, so the Origin check below lets the provider's redirect in.
+        .route("/auth/oidc/callback", get(oidc::callback))
         .route_layer(from_fn_with_state(app.clone(), auth::check_origin));
 
     let private = Router::new()
@@ -82,6 +87,11 @@ pub fn router(app: App) -> Router {
         .route(
             "/passkeys/{id}",
             patch(rename_passkey).delete(delete_passkey),
+        )
+        .route("/identities", get(oidc::list_identities))
+        .route(
+            "/identities/{id}",
+            axum::routing::delete(oidc::delete_identity),
         )
         .route("/invites", post(create_invite))
         .route("/system", get(system))
@@ -305,7 +315,7 @@ async fn list_passkeys(
                 "name": p.name,
                 "createdAt": p.created_at,
                 "lastUsedAt": p.last_used_at,
-                "current": p.id == s.passkey_id,
+                "current": s.principal == Principal::Passkey(p.id.clone()),
             })
         })
         .collect();
@@ -338,7 +348,7 @@ async fn delete_passkey(
 ) -> ApiResult<impl IntoResponse> {
     let id = unb64(&id).map_err(ApiError::bad_request)?;
     app.db
-        .delete_passkey(&id)?
+        .delete_passkey(&id, app.oidc.as_ref().map(|o| o.issuer()))?
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
     Ok(Json(json!({ "ok": true })))
 }

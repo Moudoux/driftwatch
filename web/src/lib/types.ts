@@ -76,6 +76,31 @@ export interface AuthStatus {
   setupRequired: boolean;
   rpId: string;
   version: string;
+  /** False once passkey sign-in is turned off and single sign-on is linked. */
+  passkeyLogin: boolean;
+  /** Present when single sign-on (OpenID Connect) is configured. */
+  oidc: { label: string } | null;
+}
+
+export interface Identity {
+  id: number;
+  name: string;
+  subject: string;
+  issuer: string;
+  /** Belongs to the currently configured issuer. */
+  active: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+  current: boolean;
+}
+
+export interface SsoInfo {
+  enabled: boolean;
+  label: string;
+  issuer: string | null;
+  redirectUrl: string | null;
+  passkeyLogin: boolean;
+  identities: Identity[];
 }
 
 /** Events from /api/logs, mirroring `LogEvent` in the Rust code. */

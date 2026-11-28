@@ -1,5 +1,9 @@
-//! SQLite storage for the control server: CA, agents, passkeys, sessions and
-//! invites. Queries are tiny, so a mutex-guarded connection is plenty.
+//! SQLite storage for the control server: CA, agents, passkeys, linked OIDC
+//! identities, sessions and invites. Queries are tiny, so a mutex-guarded
+//! connection is plenty.
+//!
+//! The schema only ever grows with `CREATE TABLE IF NOT EXISTS`, so opening an
+//! older database adds the new tables and leaves existing rows untouched.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -30,6 +34,23 @@ pub struct PasskeyRow {
     pub sign_count: u32,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdentityRow {
+    pub id: i64,
+    pub issuer: String,
+    pub subject: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+/// Who a session belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Principal {
+    Passkey(Vec<u8>),
+    Identity(i64),
 }
 
 pub fn now() -> i64 {
@@ -67,6 +88,24 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS invites (
     token_hash BLOB PRIMARY KEY,
     expires_at INTEGER NOT NULL
+);
+-- OpenID Connect identities linked to the owner, keyed by (issuer, sub).
+CREATE TABLE IF NOT EXISTS oidc_identities (
+    id           INTEGER PRIMARY KEY,
+    issuer       TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER,
+    UNIQUE (issuer, subject)
+);
+-- Sessions started through single sign-on. Kept apart from `sessions`, whose
+-- passkey_id column is NOT NULL, so that table needs no migration.
+CREATE TABLE IF NOT EXISTS oidc_sessions (
+    token_hash  BLOB PRIMARY KEY,
+    identity_id INTEGER NOT NULL REFERENCES oidc_identities(id) ON DELETE CASCADE,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL
 );
 "#;
 
@@ -242,12 +281,23 @@ impl Db {
         )? > 0)
     }
 
-    /// Deletes a passkey (and its sessions) unless it is the last one.
-    pub fn delete_passkey(&self, id: &[u8]) -> Result<Result<(), &'static str>> {
+    /// Deletes a passkey (and its sessions) unless it is the last way to sign
+    /// in. Identities only count when they belong to `issuer`, the currently
+    /// configured provider.
+    pub fn delete_passkey(
+        &self,
+        id: &[u8],
+        issuer: Option<&str>,
+    ) -> Result<Result<(), &'static str>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let count: i64 = tx.query_row("SELECT COUNT(*) FROM passkeys", [], |r| r.get(0))?;
-        if count <= 1 {
+        let identities: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM oidc_identities WHERE issuer = ?1",
+            [issuer.unwrap_or_default()],
+            |r| r.get(0),
+        )?;
+        if count <= 1 && identities == 0 {
             return Ok(Err("you cannot delete your last passkey"));
         }
         let n = tx.execute("DELETE FROM passkeys WHERE id = ?1", [id])?;
@@ -277,22 +327,148 @@ impl Db {
         Ok(())
     }
 
-    /// Returns the passkey id of a valid session.
-    pub fn session(&self, token_hash: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub fn create_identity_session(
+        &self,
+        token_hash: &[u8],
+        identity_id: i64,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        let now = now();
+        let c = self.conn();
+        c.execute("DELETE FROM oidc_sessions WHERE expires_at < ?1", [now])?;
+        c.execute(
+            "INSERT INTO oidc_sessions (token_hash, identity_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, identity_id, now, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    /// Returns who a valid session belongs to.
+    pub fn session(&self, token_hash: &[u8]) -> Result<Option<Principal>> {
+        let c = self.conn();
+        let now = now();
+        let passkey: Option<Vec<u8>> = c
+            .query_row(
+                "SELECT passkey_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = passkey {
+            return Ok(Some(Principal::Passkey(id)));
+        }
+        let identity: Option<i64> = c
+            .query_row(
+                "SELECT identity_id FROM oidc_sessions WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(identity.map(Principal::Identity))
+    }
+
+    pub fn delete_session(&self, token_hash: &[u8]) -> Result<()> {
+        let c = self.conn();
+        c.execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+        c.execute(
+            "DELETE FROM oidc_sessions WHERE token_hash = ?1",
+            [token_hash],
+        )?;
+        Ok(())
+    }
+
+    // ---- OIDC identities ----
+
+    fn identity_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IdentityRow> {
+        Ok(IdentityRow {
+            id: r.get(0)?,
+            issuer: r.get(1)?,
+            subject: r.get(2)?,
+            name: r.get(3)?,
+            created_at: r.get(4)?,
+            last_used_at: r.get(5)?,
+        })
+    }
+
+    pub fn identities(&self) -> Result<Vec<IdentityRow>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, issuer, subject, name, created_at, last_used_at FROM oidc_identities ORDER BY created_at",
+        )?;
+        let rows = st
+            .query_map([], Self::identity_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn identity_count(&self, issuer: &str) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT COUNT(*) FROM oidc_identities WHERE issuer = ?1",
+            [issuer],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Looks up a linked identity by issuer and subject (never by email).
+    pub fn identity(&self, issuer: &str, subject: &str) -> Result<Option<IdentityRow>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT passkey_id FROM sessions WHERE token_hash = ?1 AND expires_at > ?2",
-                params![token_hash, now()],
-                |r| r.get(0),
+                "SELECT id, issuer, subject, name, created_at, last_used_at FROM oidc_identities WHERE issuer = ?1 AND subject = ?2",
+                params![issuer, subject],
+                Self::identity_from_row,
             )
             .optional()?)
     }
 
-    pub fn delete_session(&self, token_hash: &[u8]) -> Result<()> {
-        self.conn()
-            .execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+    /// Links an identity, or refreshes its display name if it is already
+    /// linked. Returns its id.
+    pub fn link_identity(&self, issuer: &str, subject: &str, name: &str) -> Result<i64> {
+        let now = now();
+        Ok(self.conn().query_row(
+            "INSERT INTO oidc_identities (issuer, subject, name, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(issuer, subject) DO UPDATE SET name = excluded.name, last_used_at = excluded.last_used_at
+             RETURNING id",
+            params![issuer, subject, name, now],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn identity_used(&self, id: i64, name: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE oidc_identities SET name = ?2, last_used_at = ?3 WHERE id = ?1",
+            params![id, name, now()],
+        )?;
         Ok(())
+    }
+
+    /// Unlinks an identity (and ends its sessions) unless that would leave no
+    /// way to sign in. Only identities of `issuer` count as a way to sign in.
+    pub fn delete_identity(
+        &self,
+        id: i64,
+        issuer: Option<&str>,
+    ) -> Result<Result<(), &'static str>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let passkeys: i64 = tx.query_row("SELECT COUNT(*) FROM passkeys", [], |r| r.get(0))?;
+        let others: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM oidc_identities WHERE issuer = ?1 AND id != ?2",
+            params![issuer.unwrap_or_default(), id],
+            |r| r.get(0),
+        )?;
+        if passkeys == 0 && others == 0 {
+            return Ok(Err(
+                "you cannot unlink your last way to sign in; add a passkey first",
+            ));
+        }
+        let n = tx.execute("DELETE FROM oidc_identities WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(if n > 0 {
+            Ok(())
+        } else {
+            Err("no such identity")
+        })
     }
 
     // ---- invites ----
@@ -326,5 +502,43 @@ impl Db {
             "DELETE FROM invites WHERE token_hash = ?1 AND expires_at > ?2",
             params![token_hash, now()],
         )? > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A database from before single sign-on keeps its CA, passkeys and
+    /// sessions when it is opened by this version.
+    #[test]
+    fn upgrade_keeps_existing_rows() {
+        let dir = std::env::temp_dir().join(format!("driftwatch-db-{}", now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("driftwatch.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE passkeys (id BLOB PRIMARY KEY, name TEXT NOT NULL, public_key BLOB NOT NULL,
+                     sign_count INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, last_used_at INTEGER);
+                 CREATE TABLE sessions (token_hash BLOB PRIMARY KEY,
+                     passkey_id BLOB NOT NULL REFERENCES passkeys(id) ON DELETE CASCADE,
+                     created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+                 INSERT INTO meta VALUES ('ca_cert', 'CERT');
+                 INSERT INTO passkeys VALUES (x'01', 'Laptop', x'02', 5, 1, NULL);
+                 INSERT INTO sessions VALUES (x'aa', x'01', 1, 99999999999);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.meta_get("ca_cert").unwrap().as_deref(), Some("CERT"));
+        assert_eq!(db.passkeys().unwrap()[0].sign_count, 5);
+        assert_eq!(
+            db.session(&[0xaa]).unwrap(),
+            Some(Principal::Passkey(vec![1]))
+        );
+        assert!(db.identities().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
