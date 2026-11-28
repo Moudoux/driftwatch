@@ -130,7 +130,7 @@ pub(super) fn current_session(app: &AppState, headers: &HeaderMap) -> Option<Ses
     })
 }
 
-fn session_cookie(app: &AppState, token: &str, max_age: i64) -> String {
+pub(super) fn session_cookie(app: &AppState, token: &str, max_age: i64) -> String {
     format!(
         "{}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
         cookie_name(app),
@@ -152,21 +152,24 @@ pub(super) fn start_session(app: &AppState, principal: &Principal) -> Result<Str
 }
 
 /// Whether passkeys may be used to sign in. Turning them off only takes
-/// effect once single sign-on is configured and an identity is linked, so a
-/// fresh install can't lock itself out.
+/// effect once single sign-on is a working way in: an identity is linked, or
+/// auto-register lets the provider's users in without one. So a fresh
+/// install can't lock itself out.
 pub(super) fn passkey_login_enabled(app: &AppState) -> Result<bool, ApiError> {
     if app.cfg.oidc.passkey_login {
         return Ok(true);
     }
     Ok(match &app.oidc {
-        Some(o) => app.db.identity_count(o.issuer())? == 0,
+        Some(o) => !o.auto_register() && app.db.identity_count(o.issuer())? == 0,
         None => true,
     })
 }
 
 /// No passkey and no usable linked identity yet: only an invite gets you in.
+/// With auto-register on, single sign-on gets you in without any setup.
 fn setup_required(app: &AppState) -> Result<bool, ApiError> {
     let identities = match &app.oidc {
+        Some(o) if o.auto_register() => return Ok(false),
         Some(o) => app.db.identity_count(o.issuer())?,
         None => 0,
     };

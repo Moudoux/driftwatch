@@ -67,6 +67,11 @@ services:
       # DRIFTWATCH_OIDC_CLIENT_ID: driftwatch
       # DRIFTWATCH_OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
       # DRIFTWATCH_OIDC_BUTTON_LABEL: Sign in with Pocket ID
+      # Let anyone the provider allows sign in without linking first (limit
+      # the client to the right users/groups in the provider), optionally
+      # also checking the ID token's groups claim.
+      # DRIFTWATCH_OIDC_AUTO_REGISTER: "true"
+      # DRIFTWATCH_OIDC_ALLOWED_GROUPS: driftwatch-admins
       # Provider certificate from a private CA? Mount the CA (see volumes).
       # DRIFTWATCH_OIDC_CA_FILE: /etc/driftwatch/oidc-ca.pem
       # Only offer single sign-on once it is linked (invite still works).

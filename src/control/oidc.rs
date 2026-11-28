@@ -5,7 +5,10 @@
 //! `exp`, `nonce`).
 //!
 //! An identity is keyed by (issuer, `sub`) and is only accepted once it is
-//! linked: from the settings page while signed in, or through an invite link.
+//! linked: from the settings page while signed in, through an invite link, or
+//! (with `DRIFTWATCH_OIDC_AUTO_REGISTER=true`) automatically on its first
+//! sign-in. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` additionally requires one of the
+//! listed groups in the ID token's `groups` claim.
 //!
 //! The flow's secrets (state, nonce, PKCE verifier) stay in memory on the
 //! server, like the passkey challenges. The browser only carries an opaque,
@@ -26,14 +29,18 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use openidconnect::core::{
-    CoreAuthenticationFlow, CoreClient, CoreClientAuthMethod, CoreProviderMetadata,
+    CoreAuthDisplay, CoreAuthPrompt, CoreAuthenticationFlow, CoreClientAuthMethod,
+    CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreRevocableToken, CoreRevocationErrorResponse,
+    CoreTokenIntrospectionResponse, CoreTokenType,
 };
 use openidconnect::{
-    AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest, HttpResponse, IssuerUrl, Nonce,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
+    AdditionalClaims, AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret,
+    CsrfToken, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
+    HttpResponse, IdTokenFields, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, Scope, StandardErrorResponse, StandardTokenResponse, TokenResponse,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_rustls::TlsConnector;
@@ -53,7 +60,45 @@ const MAX_BODY: usize = 1 << 20;
 
 pub const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
 
-type Client = CoreClient<
+/// The non-standard `groups` claim. Most providers (Pocket ID, Authelia,
+/// Keycloak with a mapper) send an array of names; a single string is
+/// accepted too.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GroupClaims {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<Groups>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Groups {
+    Many(Vec<String>),
+    One(String),
+}
+
+impl AdditionalClaims for GroupClaims {}
+
+type IdFields = IdTokenFields<
+    GroupClaims,
+    EmptyExtraTokenFields,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJwsSigningAlgorithm,
+>;
+
+/// `CoreClient` with the `groups` claim, after discovery set its endpoints.
+type OidcClient = openidconnect::Client<
+    GroupClaims,
+    CoreAuthDisplay,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJsonWebKey,
+    CoreAuthPrompt,
+    StandardErrorResponse<CoreErrorResponseType>,
+    StandardTokenResponse<IdFields, CoreTokenType>,
+    CoreTokenIntrospectionResponse,
+    CoreRevocableToken,
+    CoreRevocationErrorResponse,
     EndpointSet,
     EndpointNotSet,
     EndpointNotSet,
@@ -78,7 +123,7 @@ struct Flow {
     nonce: Nonce,
     verifier: PkceCodeVerifier,
     purpose: Purpose,
-    client: Arc<Client>,
+    client: Arc<OidcClient>,
     expires: Instant,
 }
 
@@ -87,6 +132,8 @@ struct Flow {
 pub struct Verified {
     pub subject: String,
     pub name: String,
+    /// The `groups` claim, empty if the provider sent none.
+    pub groups: Vec<String>,
 }
 
 /// Why a callback was rejected. `code()` is what the UI gets to show.
@@ -104,6 +151,8 @@ pub enum Rejection {
     NotLinked,
     /// The invite was used up or expired in the meantime.
     Invite,
+    /// Not in any of `DRIFTWATCH_OIDC_ALLOWED_GROUPS`.
+    Groups,
 }
 
 impl Rejection {
@@ -115,6 +164,7 @@ impl Rejection {
             Rejection::Failed(_) => "failed",
             Rejection::NotLinked => "not_linked",
             Rejection::Invite => "invite",
+            Rejection::Groups => "groups",
         }
     }
 }
@@ -124,9 +174,11 @@ pub struct Oidc {
     client_id: ClientId,
     client_secret: ClientSecret,
     scopes: Vec<String>,
+    allowed_groups: Vec<String>,
+    auto_register: bool,
     redirect: RedirectUrl,
     http: HttpClient,
-    provider: tokio::sync::Mutex<Option<(Instant, Arc<Client>)>>,
+    provider: tokio::sync::Mutex<Option<(Instant, Arc<OidcClient>)>>,
     flows: Mutex<HashMap<String, Flow>>,
 }
 
@@ -188,13 +240,28 @@ impl Oidc {
             .filter(|s| !s.is_empty() && *s != "openid")
             .map(String::from)
             .collect();
-        scopes.dedup();
+        let allowed_groups: Vec<String> = cfg
+            .allowed_groups
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+            .map(String::from)
+            .collect();
+        if !allowed_groups.is_empty() {
+            scopes.push("groups".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        scopes.retain(|s| seen.insert(s.clone()));
         Ok(Some(Oidc {
             // Kept exactly as configured: `iss` must match it byte for byte.
             issuer: IssuerUrl::new(issuer.to_string())?,
             client_id: ClientId::new(client_id.to_string()),
             client_secret: ClientSecret::new(client_secret.to_string()),
             scopes,
+            allowed_groups,
+            auto_register: cfg.auto_register,
             redirect: RedirectUrl::new(format!("{public_origin}{CALLBACK_PATH}"))?,
             http: HttpClient { tls },
             provider: Default::default(),
@@ -210,9 +277,23 @@ impl Oidc {
         self.redirect.as_str()
     }
 
+    /// Unknown identities are linked on their first sign-in.
+    pub fn auto_register(&self) -> bool {
+        self.auto_register
+    }
+
+    pub fn allowed_groups(&self) -> &[String] {
+        &self.allowed_groups
+    }
+
+    /// With allowed groups configured, the identity needs at least one.
+    fn group_ok(&self, groups: &[String]) -> bool {
+        self.allowed_groups.is_empty() || groups.iter().any(|g| self.allowed_groups.contains(g))
+    }
+
     /// The discovered client, refreshed every few minutes so rotated signing
     /// keys are picked up.
-    async fn client(&self) -> Result<Arc<Client>> {
+    async fn client(&self) -> Result<Arc<OidcClient>> {
         let mut cached = self.provider.lock().await;
         if let Some((at, c)) = cached.as_ref()
             && at.elapsed() < PROVIDER_TTL
@@ -230,7 +311,7 @@ impl Oidc {
                 m.contains(&CoreClientAuthMethod::ClientSecretPost)
                     && !m.contains(&CoreClientAuthMethod::ClientSecretBasic)
             });
-        let mut client = CoreClient::from_provider_metadata(
+        let mut client: OidcClient = OidcClient::from_provider_metadata(
             meta,
             self.client_id.clone(),
             Some(self.client_secret.clone()),
@@ -346,11 +427,17 @@ impl Oidc {
                     .map(|n| n.as_str().to_string())
             })
             .unwrap_or_else(|| subject.clone());
+        let groups = match &claims.additional_claims().groups {
+            Some(Groups::Many(g)) => g.clone(),
+            Some(Groups::One(g)) => vec![g.clone()],
+            None => Vec::new(),
+        };
         Ok((
             flow.purpose,
             Verified {
                 subject,
                 name: auth::clean_name(&name, "Single sign-on"),
+                groups,
             },
         ))
     }
@@ -376,11 +463,16 @@ pub enum Outcome {
     Linked,
 }
 
-/// Applies a verified identity: only linked identities may sign in, and
-/// linking needs a live session or an unused invite.
+/// Applies a verified identity: only linked identities may sign in (unknown
+/// ones are linked first when auto-register is on), and linking needs a live
+/// session or an unused invite. Allowed groups, when set, gate every purpose:
+/// an identity outside them could never sign in, so it isn't linked either.
 pub fn finish(app: &AppState, purpose: &Purpose, who: &Verified) -> Result<Outcome, Rejection> {
     let oidc = app.oidc.as_ref().ok_or(Rejection::Expired)?;
     let issuer = oidc.issuer();
+    if !oidc.group_ok(&who.groups) {
+        return Err(Rejection::Groups);
+    }
     let internal = |e: anyhow::Error| {
         tracing::error!("single sign-on: {e:#}");
         Rejection::Failed("internal error".into())
@@ -391,11 +483,32 @@ pub fn finish(app: &AppState, purpose: &Purpose, who: &Verified) -> Result<Outco
     };
     match purpose {
         Purpose::Login => {
-            let row = app
-                .db
-                .identity(issuer, &who.subject)
-                .map_err(internal)?
-                .ok_or(Rejection::NotLinked)?;
+            let row = app.db.identity(issuer, &who.subject).map_err(internal)?;
+            let Some(row) = row else {
+                if !oidc.auto_register() {
+                    return Err(Rejection::NotLinked);
+                }
+                // Link and start the session in one transaction.
+                let token = auth::random_token();
+                app.db
+                    .register_identity(
+                        issuer,
+                        &who.subject,
+                        &who.name,
+                        &hash(&token),
+                        auth::SESSION_TTL,
+                    )
+                    .map_err(internal)?;
+                tracing::info!(
+                    "linked single sign-on identity '{}' on first sign-in (auto-register)",
+                    who.name
+                );
+                return Ok(Outcome::SignedIn(auth::session_cookie(
+                    app,
+                    &token,
+                    auth::SESSION_TTL,
+                )));
+            };
             app.db.identity_used(row.id, &who.name).map_err(internal)?;
             tracing::info!("signed in with single sign-on as '{}'", who.name);
             Ok(Outcome::SignedIn(session(row.id)?))
@@ -623,6 +736,8 @@ pub async fn list_identities(
         "issuer": issuer,
         "redirectUrl": app.oidc.as_ref().map(|o| o.redirect_url()),
         "passkeyLogin": auth::passkey_login_enabled(&app)?,
+        "autoRegister": app.oidc.as_ref().is_some_and(|o| o.auto_register()),
+        "allowedGroups": app.oidc.as_ref().map(|o| o.allowed_groups()).unwrap_or_default(),
         "identities": list,
     })))
 }
@@ -632,8 +747,9 @@ pub async fn delete_identity(
     Path(id): Path<i64>,
 ) -> Result<impl IntoResponse, ApiError> {
     let issuer = app.oidc.as_ref().map(|o| o.issuer());
+    let sso_open = app.oidc.as_ref().is_some_and(|o| o.auto_register());
     app.db
-        .delete_identity(id, issuer)?
+        .delete_identity(id, issuer, sso_open)?
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
     tracing::info!("unlinked single sign-on identity {id}");
     Ok(Json(json!({ "ok": true })))
@@ -763,10 +879,15 @@ mod tests {
     const CLIENT_ID: &str = "driftwatch-test";
     const CLIENT_SECRET: &str = "test-secret";
 
+    #[derive(Default)]
     struct Grant {
         challenge: String,
         nonce: String,
         sub: String,
+        /// The `groups` claim to put in the ID token, if any.
+        groups: Option<serde_json::Value>,
+        /// Sign the ID token with this `iss` instead of the provider's own.
+        iss: Option<String>,
     }
 
     struct Provider {
@@ -783,12 +904,16 @@ mod tests {
                     "x": b64(&b[1..33]), "y": b64(&b[33..65]) })
         }
 
-        fn id_token(&self, sub: &str, nonce: &str) -> String {
+        fn id_token(&self, g: &Grant) -> String {
             let header = b64(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
             let now = super::super::db::now();
-            let claims = json!({ "iss": self.issuer, "sub": sub, "aud": CLIENT_ID,
-                "iat": now, "exp": now + 300, "nonce": nonce,
-                "preferred_username": format!("{sub}-name") });
+            let mut claims = json!({ "iss": g.iss.as_deref().unwrap_or(&self.issuer),
+                "sub": g.sub, "aud": CLIENT_ID,
+                "iat": now, "exp": now + 300, "nonce": g.nonce,
+                "preferred_username": format!("{}-name", g.sub) });
+            if let Some(groups) = &g.groups {
+                claims["groups"] = groups.clone();
+            }
             let input = format!("{header}.{}", b64(claims.to_string().as_bytes()));
             let sig: p256::ecdsa::Signature = self.key.sign(input.as_bytes());
             format!("{input}.{}", b64(&sig.to_bytes()))
@@ -826,7 +951,7 @@ mod tests {
         }
         Json(
             json!({ "access_token": "at", "token_type": "Bearer", "expires_in": 60,
-                     "id_token": p.id_token(&grant.sub, &grant.nonce) }),
+                     "id_token": p.id_token(&grant) }),
         )
         .into_response()
     }
@@ -975,15 +1100,30 @@ mod tests {
         sub: &str,
         nonce: Option<&str>,
     ) -> CallbackQuery {
-        let code = auth::random_token();
-        p.grants.lock().unwrap().insert(
-            code.clone(),
+        authorize_with(
+            p,
+            params,
             Grant {
-                challenge: params["code_challenge"].clone(),
-                nonce: nonce.unwrap_or(&params["nonce"]).to_string(),
                 sub: sub.into(),
+                nonce: nonce.unwrap_or(&params["nonce"]).to_string(),
+                ..Default::default()
             },
-        );
+        )
+    }
+
+    /// Like `authorize`, with full control over the ID token's claims. The
+    /// code challenge (and nonce, if left empty) come from `params`.
+    fn authorize_with(
+        p: &Provider,
+        params: &HashMap<String, String>,
+        mut grant: Grant,
+    ) -> CallbackQuery {
+        let code = auth::random_token();
+        grant.challenge = params["code_challenge"].clone();
+        if grant.nonce.is_empty() {
+            grant.nonce = params["nonce"].clone();
+        }
+        p.grants.lock().unwrap().insert(code.clone(), grant);
         CallbackQuery {
             code: Some(code),
             state: Some(params["state"].clone()),
@@ -1238,7 +1378,7 @@ mod tests {
         assert!(
             t.app
                 .db
-                .delete_identity(id, Some("https://a.example"))
+                .delete_identity(id, Some("https://a.example"), false)
                 .unwrap()
                 .is_err()
         );
@@ -1246,10 +1386,171 @@ mod tests {
         assert!(
             t.app
                 .db
-                .delete_identity(id, Some("https://a.example"))
+                .delete_identity(id, Some("https://a.example"), false)
                 .unwrap()
                 .is_ok()
         );
+    }
+
+    /// Signs in as `sub` with optional groups; returns the redirect target and
+    /// the session cookie, if any.
+    async fn sign_in(
+        p: &Provider,
+        t: &TestApp,
+        sub: &str,
+        groups: Option<serde_json::Value>,
+    ) -> (String, Option<String>) {
+        let (flow, params) = start(t, "login", None, &[]).await;
+        let grant = Grant {
+            sub: sub.into(),
+            groups,
+            ..Default::default()
+        };
+        let (target, cookies) = back(t, &[&flow], authorize_with(p, &params, grant)).await;
+        (target, session_cookie(&cookies))
+    }
+
+    #[tokio::test]
+    async fn auto_register_off_keeps_unlinked_identities_out() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "false"]);
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/?sso_error=not_linked#/");
+        assert_eq!(session, None);
+        assert!(t.app.db.identities().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_register_links_on_first_sign_in() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        let session = session.expect("session cookie");
+        let ids = t.app.db.identities().unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            (ids[0].issuer.as_str(), ids[0].subject.as_str()),
+            (p.issuer.as_str(), "alice")
+        );
+        let token = session.trim_start_matches("dw_session=");
+        assert_eq!(
+            t.app.db.session(&hash(token)).unwrap(),
+            Some(Principal::Identity(ids[0].id))
+        );
+
+        // The second sign-in reuses the identity.
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert!(session.is_some());
+        assert_eq!(t.app.db.identities().unwrap().len(), 1);
+
+        // Unlinking is allowed even with no passkey, and it isn't a block:
+        // the next sign-in links the identity again.
+        assert!(
+            t.app
+                .db
+                .delete_identity(ids[0].id, Some(&p.issuer), true)
+                .unwrap()
+                .is_ok()
+        );
+        let (target, _) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert_eq!(t.app.db.identities().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn auto_register_refuses_tokens_from_another_issuer() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let (flow, params) = start(&t, "login", None, &[]).await;
+        let grant = Grant {
+            sub: "alice".into(),
+            iss: Some("https://evil.example".into()),
+            ..Default::default()
+        };
+        let (target, cookies) = back(&t, &[&flow], authorize_with(&p, &params, grant)).await;
+        assert_eq!(target, "/?sso_error=failed#/");
+        assert_eq!(session_cookie(&cookies), None);
+        assert!(t.app.db.identities().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn identity_linked_at_another_issuer_is_not_accepted() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &[]);
+        t.app
+            .db
+            .link_identity("https://other.example", "alice", "alice")
+            .unwrap();
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/?sso_error=not_linked#/");
+        assert_eq!(session, None);
+    }
+
+    #[tokio::test]
+    async fn allowed_groups_gate_auto_register_and_sign_in() {
+        let p = provider().await;
+        let t = test_app(
+            &p.issuer,
+            &[
+                "--oidc-auto-register",
+                "true",
+                "--oidc-allowed-groups",
+                "admins, ops",
+            ],
+        );
+        // The groups scope is requested.
+        let (_, params) = start(&t, "login", None, &[]).await;
+        assert!(params["scope"].split(' ').any(|s| s == "groups"));
+
+        // No groups claim, or only other groups: refused, nothing linked.
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/?sso_error=groups#/");
+        assert_eq!(session, None);
+        let (target, session) = sign_in(&p, &t, "alice", Some(json!(["users"]))).await;
+        assert_eq!(target, "/?sso_error=groups#/");
+        assert_eq!(session, None);
+        assert!(t.app.db.identities().unwrap().is_empty());
+
+        // One matching group is enough (a single string works too).
+        let (target, session) = sign_in(&p, &t, "alice", Some(json!(["users", "ops"]))).await;
+        assert_eq!(target, "/#/");
+        assert!(session.is_some());
+        let (target, _) = sign_in(&p, &t, "bob", Some(json!("admins"))).await;
+        assert_eq!(target, "/#/");
+        assert_eq!(t.app.db.identities().unwrap().len(), 2);
+
+        // A linked identity that left the groups can't sign in any more.
+        let (target, session) = sign_in(&p, &t, "alice", Some(json!(["users"]))).await;
+        assert_eq!(target, "/?sso_error=groups#/");
+        assert_eq!(session, None);
+    }
+
+    #[tokio::test]
+    async fn allowed_groups_apply_without_auto_register() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-allowed-groups", "admins"]);
+        t.app.db.link_identity(&p.issuer, "alice", "alice").unwrap();
+        let (target, _) = sign_in(&p, &t, "alice", Some(json!(["users"]))).await;
+        assert_eq!(target, "/?sso_error=groups#/");
+        let (target, session) = sign_in(&p, &t, "alice", Some(json!(["admins"]))).await;
+        assert_eq!(target, "/#/");
+        assert!(session.is_some());
+        // In the group but not linked, and auto-register is off.
+        let (target, _) = sign_in(&p, &t, "bob", Some(json!(["admins"]))).await;
+        assert_eq!(target, "/?sso_error=not_linked#/");
+    }
+
+    #[tokio::test]
+    async fn passkey_login_off_applies_at_once_with_auto_register() {
+        let p = provider().await;
+        let t = test_app(
+            &p.issuer,
+            &["--passkey-login", "false", "--oidc-auto-register", "true"],
+        );
+        assert!(t.app.db.identities().unwrap().is_empty());
+        assert!(!auth::passkey_login_enabled(&t.app).unwrap());
     }
 
     #[test]
@@ -1289,5 +1590,20 @@ mod tests {
             "https://logs.example/api/auth/oidc/callback"
         );
         assert_eq!(o.scopes, ["profile", "email"]);
+        assert!(!o.auto_register());
+        let o = parse(&[
+            "--oidc-issuer",
+            "https://auth.example",
+            "--oidc-client-id",
+            "a",
+            "--oidc-client-secret",
+            "b",
+            "--oidc-allowed-groups",
+            " admins,,ops ",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(o.allowed_groups(), ["admins", "ops"]);
+        assert_eq!(o.scopes, ["profile", "email", "groups"]);
     }
 }

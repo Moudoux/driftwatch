@@ -348,7 +348,11 @@ async fn delete_passkey(
 ) -> ApiResult<impl IntoResponse> {
     let id = unb64(&id).map_err(ApiError::bad_request)?;
     app.db
-        .delete_passkey(&id, app.oidc.as_ref().map(|o| o.issuer()))?
+        .delete_passkey(
+            &id,
+            app.oidc.as_ref().map(|o| o.issuer()),
+            app.oidc.as_ref().is_some_and(|o| o.auto_register()),
+        )?
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
     Ok(Json(json!({ "ok": true })))
 }

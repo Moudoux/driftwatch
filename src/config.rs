@@ -235,8 +235,32 @@ pub struct OidcConfig {
     )]
     pub button_label: String,
 
+    /// Link an identity that isn't linked yet on its first sign-in, so anyone
+    /// the provider lets through gets in. Off by default: then only identities
+    /// linked from the settings page or through an invite can sign in.
+    #[arg(
+        long = "oidc-auto-register",
+        env = "DRIFTWATCH_OIDC_AUTO_REGISTER",
+        default_value_t = false,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(),
+        global = true
+    )]
+    pub auto_register: bool,
+
+    /// Comma-separated group names. When set, signing in (and auto-linking)
+    /// needs at least one of them in the ID token's `groups` claim, and the
+    /// `groups` scope is requested.
+    #[arg(
+        long = "oidc-allowed-groups",
+        env = "DRIFTWATCH_OIDC_ALLOWED_GROUPS",
+        global = true
+    )]
+    pub allowed_groups: Option<String>,
+
     /// Allow signing in with a passkey. Set to false to only offer single
-    /// sign-on; this takes effect once an OIDC identity is linked.
+    /// sign-on; this takes effect once an OIDC identity is linked, or right
+    /// away with DRIFTWATCH_OIDC_AUTO_REGISTER=true.
     #[arg(
         long = "passkey-login",
         env = "DRIFTWATCH_PASSKEY_LOGIN",

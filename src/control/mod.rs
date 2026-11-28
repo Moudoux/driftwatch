@@ -131,6 +131,26 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
             o.issuer(),
             o.redirect_url()
         );
+        if !o.allowed_groups().is_empty() {
+            tracing::info!(
+                "single sign-on requires one of the groups: {}",
+                o.allowed_groups().join(", ")
+            );
+        }
+        if o.auto_register() {
+            tracing::warn!(
+                "DRIFTWATCH_OIDC_AUTO_REGISTER is on: anyone the provider lets through can sign in; restrict access in the provider{}",
+                if o.allowed_groups().is_empty() {
+                    " or set DRIFTWATCH_OIDC_ALLOWED_GROUPS"
+                } else {
+                    ""
+                }
+            );
+        }
+    } else if cfg.oidc.auto_register || cfg.oidc.allowed_groups.is_some() {
+        tracing::warn!(
+            "DRIFTWATCH_OIDC_AUTO_REGISTER / DRIFTWATCH_OIDC_ALLOWED_GROUPS have no effect without DRIFTWATCH_OIDC_ISSUER"
+        );
     }
 
     let search_domain = cfg
@@ -175,13 +195,14 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         Some(o) => state.db.identity_count(o.issuer())?,
         None => 0,
     };
-    if state.db.passkey_count()? == 0 && identities == 0 {
+    let sso_open = state.oidc.as_ref().is_some_and(|o| o.auto_register());
+    if state.db.passkey_count()? == 0 && identities == 0 && !sso_open {
         tracing::info!(
             "no passkeys registered yet; create a sign-up link with: docker exec -it <container> driftwatch invite"
         );
     }
     if !cfg.oidc.passkey_login {
-        if identities == 0 {
+        if identities == 0 && !sso_open {
             tracing::warn!(
                 "DRIFTWATCH_PASSKEY_LOGIN=false has no effect until a single sign-on identity is linked"
             );

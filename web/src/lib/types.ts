@@ -100,6 +100,10 @@ export interface SsoInfo {
   issuer: string | null;
   redirectUrl: string | null;
   passkeyLogin: boolean;
+  /** Unknown identities are linked on their first sign-in. */
+  autoRegister: boolean;
+  /** Sign-in needs one of these groups (empty: no restriction). */
+  allowedGroups: string[];
   identities: Identity[];
 }
 

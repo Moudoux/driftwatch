@@ -283,11 +283,13 @@ impl Db {
 
     /// Deletes a passkey (and its sessions) unless it is the last way to sign
     /// in. Identities only count when they belong to `issuer`, the currently
-    /// configured provider.
+    /// configured provider; `sso_open` (auto-register on) means single sign-on
+    /// always is a way in.
     pub fn delete_passkey(
         &self,
         id: &[u8],
         issuer: Option<&str>,
+        sso_open: bool,
     ) -> Result<Result<(), &'static str>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -297,7 +299,7 @@ impl Db {
             [issuer.unwrap_or_default()],
             |r| r.get(0),
         )?;
-        if count <= 1 && identities == 0 {
+        if count <= 1 && identities == 0 && !sso_open {
             return Ok(Err("you cannot delete your last passkey"));
         }
         let n = tx.execute("DELETE FROM passkeys WHERE id = ?1", [id])?;
@@ -434,6 +436,35 @@ impl Db {
         )?)
     }
 
+    /// Links an identity and starts a session for it in one transaction
+    /// (auto-register on first sign-in). Returns the identity's id.
+    pub fn register_identity(
+        &self,
+        issuer: &str,
+        subject: &str,
+        name: &str,
+        token_hash: &[u8],
+        ttl_secs: i64,
+    ) -> Result<i64> {
+        let now = now();
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let id: i64 = tx.query_row(
+            "INSERT INTO oidc_identities (issuer, subject, name, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT(issuer, subject) DO UPDATE SET name = excluded.name, last_used_at = excluded.last_used_at
+             RETURNING id",
+            params![issuer, subject, name, now],
+            |r| r.get(0),
+        )?;
+        tx.execute("DELETE FROM oidc_sessions WHERE expires_at < ?1", [now])?;
+        tx.execute(
+            "INSERT INTO oidc_sessions (token_hash, identity_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![token_hash, id, now, now + ttl_secs],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
     pub fn identity_used(&self, id: i64, name: &str) -> Result<()> {
         self.conn().execute(
             "UPDATE oidc_identities SET name = ?2, last_used_at = ?3 WHERE id = ?1",
@@ -443,11 +474,13 @@ impl Db {
     }
 
     /// Unlinks an identity (and ends its sessions) unless that would leave no
-    /// way to sign in. Only identities of `issuer` count as a way to sign in.
+    /// way to sign in. Only identities of `issuer` count as a way to sign in;
+    /// `sso_open` (auto-register on) means single sign-on always is one.
     pub fn delete_identity(
         &self,
         id: i64,
         issuer: Option<&str>,
+        sso_open: bool,
     ) -> Result<Result<(), &'static str>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
@@ -457,7 +490,7 @@ impl Db {
             params![issuer.unwrap_or_default(), id],
             |r| r.get(0),
         )?;
-        if passkeys == 0 && others == 0 {
+        if passkeys == 0 && others == 0 && !sso_open {
             return Ok(Err(
                 "you cannot unlink your last way to sign in; add a passkey first",
             ));

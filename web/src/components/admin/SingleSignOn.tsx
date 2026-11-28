@@ -57,9 +57,11 @@ export function SingleSignOn() {
       <SectionHeader
         title="Single sign-on"
         description={
-          info.enabled
-            ? "OpenID Connect accounts linked here can sign in. Other accounts at the provider are refused."
-            : "Single sign-on is not configured (DRIFTWATCH_OIDC_ISSUER), so these links are unused."
+          !info.enabled
+            ? "Single sign-on is not configured (DRIFTWATCH_OIDC_ISSUER), so these links are unused."
+            : info.autoRegister
+              ? "Anyone the provider lets through can sign in and is linked here on first sign-in. Who that is is set in the provider."
+              : "OpenID Connect accounts linked here can sign in. Other accounts at the provider are refused."
         }
         actions={
           info.enabled && (
@@ -101,12 +103,29 @@ export function SingleSignOn() {
         <p className="text-[13px] text-fg-muted">No account is linked yet.</p>
       )}
 
+      {info.enabled && info.allowedGroups.length > 0 && (
+        <p className="text-xs leading-relaxed text-fg-faint">
+          Only members of {info.allowedGroups.map((g, n) => (
+            <span key={g}>
+              {n > 0 && ", "}
+              <Code>{g}</Code>
+            </span>
+          ))}{" "}
+          can sign in.
+        </p>
+      )}
+      {info.enabled && info.autoRegister && info.identities.length > 0 && (
+        <p className="text-xs leading-relaxed text-fg-faint">
+          Unlinking signs that account out, but it is linked again the next time it signs in. To keep someone out,
+          remove their access in the provider.
+        </p>
+      )}
       {info.enabled && (
         <p className="text-xs leading-relaxed text-fg-faint">
           {info.passkeyLogin ? (
             <>
-              To only offer single sign-on on the login page, set <Code>DRIFTWATCH_PASSKEY_LOGIN=false</Code> once an
-              account is linked.
+              To only offer single sign-on on the login page, set <Code>DRIFTWATCH_PASSKEY_LOGIN=false</Code>
+              {info.autoRegister ? "." : " once an account is linked."}
             </>
           ) : (
             <>Passkey sign-in is turned off. An invite link still works as a way back in.</>

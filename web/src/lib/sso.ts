@@ -17,6 +17,7 @@ const MESSAGES: Record<string, string> = {
   provider: "The provider didn't complete the sign-in (it was cancelled or denied).",
   failed: "Single sign-on failed. The control server's log has the details.",
   invite: "This invite link was already used or has expired.",
+  groups: "Your single sign-on account isn't in a group that is allowed to use Driftwatch.",
 };
 
 function take(): { linked: boolean; error: string | null } {
