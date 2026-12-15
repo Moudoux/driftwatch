@@ -159,8 +159,11 @@ fn roots(ca_pem: &str) -> Result<RootCertStore> {
     Ok(roots)
 }
 
+/// aws-lc-rs, whose default key exchange groups put the hybrid post-quantum
+/// X25519MLKEM768 first. Both ends of an agent link use it, so they agree on
+/// it without a HelloRetryRequest; a peer without it falls back to X25519.
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 /// TLS config for ordinary HTTPS (the OpenID Connect issuer): the built-in
@@ -236,11 +239,78 @@ pub fn agent_id_from_cert(cert_pem: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use rustls::NamedGroup;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
     use super::*;
+
+    /// A CA, an agent and a control certificate issued by the previous
+    /// release (rcgen and rustls on ring), as a deployed fleet has them. They
+    /// are test-only keys made for this purpose, not used anywhere else.
+    mod legacy {
+        pub const CA_CERT: &str = include_str!("pki/testdata/ca.crt");
+        pub const CA_KEY: &str = include_str!("pki/testdata/ca.key");
+        pub const AGENT_CERT: &str = include_str!("pki/testdata/agent.crt");
+        pub const AGENT_KEY: &str = include_str!("pki/testdata/agent.key");
+        pub const AGENT_FINGERPRINT: &str = include_str!("pki/testdata/agent.fingerprint");
+        pub const CONTROL_CERT: &str = include_str!("pki/testdata/control.crt");
+        pub const CONTROL_KEY: &str = include_str!("pki/testdata/control.key");
+    }
+
+    /// What one handshake agreed on, as each side saw it.
+    struct Handshake {
+        client_group: NamedGroup,
+        server_group: NamedGroup,
+        version: rustls::ProtocolVersion,
+        /// DNS names in the client certificate the agent received.
+        client_sans: Vec<String>,
+        /// Fingerprint of the certificate the control server received.
+        server_fingerprint: String,
+    }
+
+    /// Runs a control -> agent handshake over an in-memory pipe, the way
+    /// `machines.rs` connects and `agent.rs` accepts, and sends a byte each way.
+    async fn handshake(
+        client: Arc<rustls::ClientConfig>,
+        server: Arc<rustls::ServerConfig>,
+        agent_id: &str,
+    ) -> Result<Handshake> {
+        let (c, s) = tokio::io::duplex(1 << 16);
+        let name = rustls_pki_types::ServerName::try_from(agent_san(agent_id))?;
+        let server = tokio::spawn(async move {
+            let mut tls = TlsAcceptor::from(server).accept(s).await?;
+            let mut b = [0u8; 1];
+            tls.read_exact(&mut b).await?;
+            tls.write_all(&b).await?;
+            tls.flush().await?;
+            let (_, conn) = tls.get_ref();
+            let der = conn.peer_certificates().context("no client certificate")?[0].clone();
+            let group = conn.negotiated_key_exchange_group().context("no group")?;
+            anyhow::Ok((group.name(), dns_sans(der.as_ref())?))
+        });
+        let mut tls = TlsConnector::from(client).connect(name, c).await?;
+        tls.write_all(b"x").await?;
+        tls.flush().await?;
+        let mut b = [0u8; 1];
+        tls.read_exact(&mut b).await?;
+        let (_, conn) = tls.get_ref();
+        let client_group = conn.negotiated_key_exchange_group().context("no group")?;
+        let version = conn.protocol_version().context("no version")?;
+        let server_fingerprint = fingerprint(conn.peer_certificates().unwrap()[0].as_ref());
+        let client_group = client_group.name();
+        let (server_group, client_sans) = server.await??;
+        Ok(Handshake {
+            client_group,
+            server_group,
+            version,
+            client_sans,
+            server_fingerprint,
+        })
+    }
 
     #[test]
     fn issue_and_handshake_configs() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let (ca_cert, ca_key) = Ca::generate().unwrap();
         let ca = Ca::load(&ca_cert, &ca_key).unwrap();
         let agent = ca.issue_agent("nas").unwrap();
@@ -253,5 +323,134 @@ mod tests {
             dns_sans(der.as_ref()).unwrap(),
             vec![CONTROL_SAN.to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn agent_link_negotiates_post_quantum_key_exchange() {
+        let (ca_cert, ca_key) = Ca::generate().unwrap();
+        let ca = Ca::load(&ca_cert, &ca_key).unwrap();
+        let agent = ca.issue_agent("nas").unwrap();
+        let control = ca.issue_control().unwrap();
+        let h = handshake(
+            client_config(&ca_cert, &control.cert_pem, &control.key_pem).unwrap(),
+            server_config(&ca_cert, &agent.cert_pem, &agent.key_pem).unwrap(),
+            "nas",
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.client_group, NamedGroup::X25519MLKEM768);
+        assert_eq!(h.server_group, NamedGroup::X25519MLKEM768);
+        assert_eq!(h.version, rustls::ProtocolVersion::TLSv1_3);
+        assert_eq!(h.client_sans, [CONTROL_SAN]);
+        assert_eq!(h.server_fingerprint, agent.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn web_client_offers_post_quantum_key_exchange_first() {
+        let cfg = web_client_config(None).unwrap();
+        let groups: Vec<_> = cfg
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(groups.first(), Some(&NamedGroup::X25519MLKEM768));
+    }
+
+    #[tokio::test]
+    async fn certificates_from_the_previous_release_still_work() {
+        // The CA as stored in the database by the previous release.
+        let ca = Ca::load(legacy::CA_CERT, legacy::CA_KEY).unwrap();
+        assert_eq!(agent_id_from_cert(legacy::AGENT_CERT).unwrap(), "legacy");
+        assert_eq!(
+            fingerprint(first_cert(legacy::AGENT_CERT).unwrap().as_ref()),
+            legacy::AGENT_FINGERPRINT.trim()
+        );
+
+        // An updated control server (new control certificate from the old CA)
+        // talks to an agent still running with its old certificate and key.
+        let control = ca.issue_control().unwrap();
+        let h = handshake(
+            client_config(legacy::CA_CERT, &control.cert_pem, &control.key_pem).unwrap(),
+            server_config(legacy::CA_CERT, legacy::AGENT_CERT, legacy::AGENT_KEY).unwrap(),
+            "legacy",
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.client_group, NamedGroup::X25519MLKEM768);
+        assert_eq!(h.server_fingerprint, legacy::AGENT_FINGERPRINT.trim());
+        assert_eq!(h.client_sans, [CONTROL_SAN]);
+
+        // The old control certificate against a newly issued agent certificate.
+        let agent = ca.issue_agent("fresh").unwrap();
+        let h = handshake(
+            client_config(legacy::CA_CERT, legacy::CONTROL_CERT, legacy::CONTROL_KEY).unwrap(),
+            server_config(legacy::CA_CERT, &agent.cert_pem, &agent.key_pem).unwrap(),
+            "fresh",
+        )
+        .await
+        .unwrap();
+        assert_eq!(h.server_group, NamedGroup::X25519MLKEM768);
+        assert_eq!(h.server_fingerprint, agent.fingerprint);
+    }
+
+    #[tokio::test]
+    async fn peer_without_post_quantum_groups_falls_back_to_a_classical_group() {
+        // The previous release used ring, which offers X25519, P-256 and
+        // P-384 only. During a rolling upgrade either end may still be that.
+        let ring_like = || {
+            let mut p = rustls::crypto::aws_lc_rs::default_provider();
+            p.kx_groups = vec![
+                rustls::crypto::aws_lc_rs::kx_group::X25519,
+                rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+                rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+            ];
+            Arc::new(p)
+        };
+        let ca = Ca::load(legacy::CA_CERT, legacy::CA_KEY).unwrap();
+        let control = ca.issue_control().unwrap();
+        let new_client =
+            client_config(legacy::CA_CERT, &control.cert_pem, &control.key_pem).unwrap();
+        let new_server =
+            server_config(legacy::CA_CERT, legacy::AGENT_CERT, legacy::AGENT_KEY).unwrap();
+
+        // Old control server, updated agent.
+        let old_client = rustls::ClientConfig::builder_with_provider(ring_like())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots(legacy::CA_CERT).unwrap())
+            .with_client_auth_cert(
+                certs(legacy::CONTROL_CERT).unwrap(),
+                key(legacy::CONTROL_KEY).unwrap(),
+            )
+            .unwrap();
+        let h = handshake(Arc::new(old_client), new_server, "legacy")
+            .await
+            .unwrap();
+        assert_eq!(h.server_group, NamedGroup::X25519);
+
+        // Updated control server, old agent.
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(legacy::CA_CERT).unwrap()),
+            ring_like(),
+        )
+        .build()
+        .unwrap();
+        let mut old_server = rustls::ServerConfig::builder_with_provider(ring_like())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                certs(legacy::AGENT_CERT).unwrap(),
+                key(legacy::AGENT_KEY).unwrap(),
+            )
+            .unwrap();
+        old_server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let h = handshake(new_client, Arc::new(old_server), "legacy")
+            .await
+            .unwrap();
+        // rustls servers follow the client's order: after X25519MLKEM768 the
+        // aws-lc-rs defaults list P-384, so that is what an old agent agrees on.
+        assert_eq!(h.client_group, NamedGroup::secp384r1);
     }
 }

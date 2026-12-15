@@ -20,6 +20,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() {
+    make_undumpable();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_env("DRIFTWATCH_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
@@ -27,7 +28,9 @@ async fn main() {
         .with_target(false)
         .init();
 
-    rustls::crypto::ring::default_provider()
+    // aws-lc-rs offers the hybrid post-quantum X25519MLKEM768 key exchange
+    // first, on the agent links and to the OpenID provider alike.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("install rustls crypto provider");
 
@@ -51,6 +54,21 @@ async fn run(mut cli: Cli) -> Result<()> {
         }
     }
 }
+
+/// Keeps other processes of the same user from attaching to this one or
+/// reading its memory (the CA key, sessions, agent keys), and turns off core
+/// dumps. Linux only (the deployment); a no-op elsewhere.
+#[cfg(target_os = "linux")]
+fn make_undumpable() {
+    // SAFETY: prctl with PR_SET_DUMPABLE takes plain integer arguments.
+    let r = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+    if r != 0 {
+        eprintln!("warning: could not mark the process non-dumpable");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_undumpable() {}
 
 /// Used by the image's HEALTHCHECK (distroless has no curl): checks that the
 /// server port accepts TCP connections.

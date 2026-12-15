@@ -1,8 +1,9 @@
 //! OpenID Connect single sign-on: the authorization code flow with PKCE
 //! (S256), `state` and `nonce`, for a confidential client. Endpoints and keys
-//! are discovered from `<issuer>/.well-known/openid-configuration`; the
-//! `openidconnect` crate verifies the ID token (JWKS signature, `iss`, `aud`,
-//! `exp`, `nonce`).
+//! are discovered from `<issuer>/.well-known/openid-configuration`; `client`
+//! fetches them, exchanges the code and checks the ID token (signature against
+//! the provider's JWKS with an algorithm allowlist, `iss`, `aud`, `azp`, `exp`,
+//! `nbf`, `iat`, `nonce`, `at_hash`) with `jsonwebtoken`.
 //!
 //! An identity is keyed by (issuer, `sub`) and is only accepted once it is
 //! linked: from the settings page while signed in, through an invite link, or
@@ -16,9 +17,7 @@
 //! the top-level redirect back from the provider.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -26,24 +25,9 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use openidconnect::core::{
-    CoreAuthDisplay, CoreAuthPrompt, CoreAuthenticationFlow, CoreClientAuthMethod,
-    CoreErrorResponseType, CoreGenderClaim, CoreJsonWebKey, CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm, CoreProviderMetadata, CoreRevocableToken, CoreRevocationErrorResponse,
-    CoreTokenIntrospectionResponse, CoreTokenType,
-};
-use openidconnect::{
-    AdditionalClaims, AsyncHttpClient, AuthType, AuthorizationCode, ClientId, ClientSecret,
-    CsrfToken, EmptyExtraTokenFields, EndpointMaybeSet, EndpointNotSet, EndpointSet, HttpRequest,
-    HttpResponse, IdTokenFields, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier,
-    RedirectUrl, Scope, StandardErrorResponse, StandardTokenResponse, TokenResponse,
-};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio_rustls::TlsConnector;
 use url::Url;
 
 use super::api::ApiError;
@@ -52,60 +36,12 @@ use super::db::Principal;
 use super::{App, AppState};
 use crate::config::OidcConfig;
 
+mod client;
+
 const FLOW_TTL: Duration = Duration::from_secs(600);
 const MAX_PENDING: usize = 256;
-const PROVIDER_TTL: Duration = Duration::from_secs(300);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_BODY: usize = 1 << 20;
 
 pub const CALLBACK_PATH: &str = "/api/auth/oidc/callback";
-
-/// The non-standard `groups` claim. Most providers (Pocket ID, Authelia,
-/// Keycloak with a mapper) send an array of names; a single string is
-/// accepted too.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-pub struct GroupClaims {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    groups: Option<Groups>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-enum Groups {
-    Many(Vec<String>),
-    One(String),
-}
-
-impl AdditionalClaims for GroupClaims {}
-
-type IdFields = IdTokenFields<
-    GroupClaims,
-    EmptyExtraTokenFields,
-    CoreGenderClaim,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJwsSigningAlgorithm,
->;
-
-/// `CoreClient` with the `groups` claim, after discovery set its endpoints.
-type OidcClient = openidconnect::Client<
-    GroupClaims,
-    CoreAuthDisplay,
-    CoreGenderClaim,
-    CoreJweContentEncryptionAlgorithm,
-    CoreJsonWebKey,
-    CoreAuthPrompt,
-    StandardErrorResponse<CoreErrorResponseType>,
-    StandardTokenResponse<IdFields, CoreTokenType>,
-    CoreTokenIntrospectionResponse,
-    CoreRevocableToken,
-    CoreRevocationErrorResponse,
-    EndpointSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointNotSet,
-    EndpointMaybeSet,
-    EndpointMaybeSet,
->;
 
 /// What a finished sign-in is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,10 +56,10 @@ pub enum Purpose {
 
 struct Flow {
     state: String,
-    nonce: Nonce,
-    verifier: PkceCodeVerifier,
+    nonce: String,
+    /// The PKCE code verifier; only its S256 challenge left the server.
+    verifier: String,
     purpose: Purpose,
-    client: Arc<OidcClient>,
     expires: Instant,
 }
 
@@ -170,19 +106,16 @@ impl Rejection {
 }
 
 pub struct Oidc {
-    issuer: IssuerUrl,
-    client_id: ClientId,
-    client_secret: ClientSecret,
-    scopes: Vec<String>,
+    /// Kept exactly as configured: `iss` must match it byte for byte.
+    issuer: String,
     allowed_groups: Vec<String>,
     auto_register: bool,
-    redirect: RedirectUrl,
-    http: HttpClient,
-    provider: tokio::sync::Mutex<Option<(Instant, Arc<OidcClient>)>>,
+    redirect: String,
+    client: client::Client,
     flows: Mutex<HashMap<String, Flow>>,
 }
 
-fn is_loopback(host: &str) -> bool {
+pub(super) fn is_loopback(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost"
         || host
@@ -254,27 +187,31 @@ impl Oidc {
         }
         let mut seen = std::collections::HashSet::new();
         scopes.retain(|s| seen.insert(s.clone()));
+        let redirect = format!("{public_origin}{CALLBACK_PATH}");
+        Url::parse(&redirect).context("DRIFTWATCH_PUBLIC_URL")?;
         Ok(Some(Oidc {
-            // Kept exactly as configured: `iss` must match it byte for byte.
-            issuer: IssuerUrl::new(issuer.to_string())?,
-            client_id: ClientId::new(client_id.to_string()),
-            client_secret: ClientSecret::new(client_secret.to_string()),
-            scopes,
+            client: client::Client::new(
+                issuer.to_string(),
+                client_id.to_string(),
+                client_secret.to_string(),
+                redirect.clone(),
+                scopes,
+                tls,
+            ),
+            issuer: issuer.to_string(),
             allowed_groups,
             auto_register: cfg.auto_register,
-            redirect: RedirectUrl::new(format!("{public_origin}{CALLBACK_PATH}"))?,
-            http: HttpClient { tls },
-            provider: Default::default(),
+            redirect,
             flows: Default::default(),
         }))
     }
 
     pub fn issuer(&self) -> &str {
-        self.issuer.as_str()
+        &self.issuer
     }
 
     pub fn redirect_url(&self) -> &str {
-        self.redirect.as_str()
+        &self.redirect
     }
 
     /// Unknown identities are linked on their first sign-in.
@@ -291,40 +228,6 @@ impl Oidc {
         self.allowed_groups.is_empty() || groups.iter().any(|g| self.allowed_groups.contains(g))
     }
 
-    /// The discovered client, refreshed every few minutes so rotated signing
-    /// keys are picked up.
-    async fn client(&self) -> Result<Arc<OidcClient>> {
-        let mut cached = self.provider.lock().await;
-        if let Some((at, c)) = cached.as_ref()
-            && at.elapsed() < PROVIDER_TTL
-        {
-            return Ok(c.clone());
-        }
-        let meta = CoreProviderMetadata::discover_async(self.issuer.clone(), &self.http)
-            .await
-            .map_err(|e| anyhow::anyhow!("{}", error_chain(&e)))
-            .with_context(|| format!("OpenID Connect discovery for {}", self.issuer.as_str()))?;
-        // Use client_secret_basic unless the provider only offers _post.
-        let post_only = meta
-            .token_endpoint_auth_methods_supported()
-            .is_some_and(|m| {
-                m.contains(&CoreClientAuthMethod::ClientSecretPost)
-                    && !m.contains(&CoreClientAuthMethod::ClientSecretBasic)
-            });
-        let mut client: OidcClient = OidcClient::from_provider_metadata(
-            meta,
-            self.client_id.clone(),
-            Some(self.client_secret.clone()),
-        )
-        .set_redirect_uri(self.redirect.clone());
-        if post_only {
-            client = client.set_auth_type(AuthType::RequestBody);
-        }
-        let client = Arc::new(client);
-        *cached = Some((Instant::now(), client.clone()));
-        Ok(client)
-    }
-
     fn flows(&self) -> std::sync::MutexGuard<'_, HashMap<String, Flow>> {
         self.flows.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -332,23 +235,21 @@ impl Oidc {
     /// Starts a flow: returns the flow id (for the cookie) and the provider's
     /// authorization URL to send the browser to.
     pub async fn begin(&self, purpose: Purpose) -> Result<(String, Url), ApiError> {
-        let client = self.client().await.map_err(|e| {
-            tracing::warn!("single sign-on unavailable: {e:#}");
-            ApiError::new(
-                StatusCode::BAD_GATEWAY,
-                "the single sign-on provider is unreachable",
-            )
-        })?;
-        let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-        let mut req = client.authorize_url(
-            CoreAuthenticationFlow::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
-        );
-        for s in &self.scopes {
-            req = req.add_scope(Scope::new(s.clone()));
-        }
-        let (url, state, nonce) = req.set_pkce_challenge(challenge).url();
+        let state = auth::random_token();
+        let nonce = auth::random_token();
+        // 32 random bytes, 43 characters: RFC 7636's minimum length.
+        let verifier = auth::random_token();
+        let url = self
+            .client
+            .authorize_url(&state, &nonce, &verifier)
+            .await
+            .map_err(|e| {
+                tracing::warn!("single sign-on unavailable: {e:#}");
+                ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "the single sign-on provider is unreachable",
+                )
+            })?;
 
         let id = auth::random_token();
         let now = Instant::now();
@@ -363,11 +264,10 @@ impl Oidc {
         flows.insert(
             id.clone(),
             Flow {
-                state: state.secret().clone(),
+                state,
                 nonce,
                 verifier,
                 purpose,
-                client,
                 expires: now + FLOW_TTL,
             },
         );
@@ -395,63 +295,30 @@ impl Oidc {
         }
         let code = q
             .code
-            .clone()
+            .as_deref()
             .filter(|c| !c.is_empty())
             .ok_or_else(|| Rejection::Failed("no authorization code".into()))?;
 
-        let token = flow
+        let claims = self
             .client
-            .exchange_code(AuthorizationCode::new(code))
-            .map_err(|e| Rejection::Failed(e.to_string()))?
-            .set_pkce_verifier(flow.verifier)
-            .request_async(&self.http)
+            .exchange(code, &flow.verifier, &flow.nonce)
             .await
-            .map_err(|e| Rejection::Failed(format!("token request: {}", error_chain(&e))))?;
-        let id_token = token
-            .id_token()
-            .ok_or_else(|| Rejection::Failed("the provider returned no ID token".into()))?;
-        let verifier = flow.client.id_token_verifier();
-        let claims = id_token
-            .claims(&verifier, &flow.nonce)
-            .map_err(|e| Rejection::Failed(format!("ID token: {e}")))?;
-
-        let subject = claims.subject().as_str().to_string();
+            .map_err(|e| Rejection::Failed(format!("{e:#}")))?;
+        let groups = claims.groups();
         let name = claims
-            .preferred_username()
-            .map(|u| u.as_str().to_string())
-            .or_else(|| claims.email().map(|e| e.as_str().to_string()))
-            .or_else(|| {
-                claims
-                    .name()
-                    .and_then(|n| n.get(None))
-                    .map(|n| n.as_str().to_string())
-            })
-            .unwrap_or_else(|| subject.clone());
-        let groups = match &claims.additional_claims().groups {
-            Some(Groups::Many(g)) => g.clone(),
-            Some(Groups::One(g)) => vec![g.clone()],
-            None => Vec::new(),
-        };
+            .preferred_username
+            .or(claims.email)
+            .or(claims.name)
+            .unwrap_or_else(|| claims.sub.clone());
         Ok((
             flow.purpose,
             Verified {
-                subject,
+                subject: claims.sub,
                 name: auth::clean_name(&name, "Single sign-on"),
                 groups,
             },
         ))
     }
-}
-
-fn error_chain(e: &dyn std::error::Error) -> String {
-    let mut s = e.to_string();
-    let mut cur = e.source();
-    while let Some(c) = cur {
-        s.push_str(": ");
-        s.push_str(&c.to_string());
-        cur = c.source();
-    }
-    s
 }
 
 /// What a successful callback did.
@@ -755,104 +622,11 @@ pub async fn delete_identity(
     Ok(Json(json!({ "ok": true })))
 }
 
-// ---- HTTP client ----
-
-/// HTTPS client for the issuer: hyper over rustls (ring), with the built-in
-/// public roots plus `DRIFTWATCH_OIDC_CA_FILE`. Plain http is only allowed to
-/// loopback addresses (local testing). Redirects are not followed.
-#[derive(Clone)]
-pub struct HttpClient {
-    tls: Arc<rustls::ClientConfig>,
-}
-
-#[derive(Debug)]
-pub struct HttpError(String);
-
-impl std::fmt::Display for HttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for HttpError {}
-
-impl HttpClient {
-    async fn send(&self, req: HttpRequest) -> Result<HttpResponse> {
-        let (mut parts, body) = req.into_parts();
-        let uri = parts.uri.clone();
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => bail!("unsupported URL {uri}"),
-        };
-        let host = uri.host().context("URL has no host")?.to_string();
-        if !https && !is_loopback(&host) {
-            bail!("refusing plain http to {host}");
-        }
-        let bare = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let addr = crate::dns::resolve(&bare, port, None).await?;
-        let tcp = tokio::net::TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("connect to {host}:{port}"))?;
-
-        let authority = uri.authority().context("URL has no host")?.to_string();
-        parts.uri = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/")
-            .parse()?;
-        parts
-            .headers
-            .insert(header::HOST, HeaderValue::from_str(&authority)?);
-        parts.headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static(concat!("driftwatch/", env!("CARGO_PKG_VERSION"))),
-        );
-        let req = hyper::Request::from_parts(parts, Full::new(Bytes::from(body)));
-
-        let res = if https {
-            let name =
-                rustls_pki_types::ServerName::try_from(bare).context("invalid server name")?;
-            let tls = TlsConnector::from(self.tls.clone())
-                .connect(name, tcp)
-                .await
-                .with_context(|| format!("TLS handshake with {host}"))?;
-            crate::http::send(tls, req).await?
-        } else {
-            crate::http::send(tcp, req).await?
-        };
-        let (parts, body) = res.into_parts();
-        let body = Limited::new(body, MAX_BODY)
-            .collect()
-            .await
-            .map_err(|e| anyhow::anyhow!("read response from {host}: {e}"))?
-            .to_bytes();
-        Ok(hyper::Response::from_parts(parts, body.to_vec()))
-    }
-}
-
-impl<'c> AsyncHttpClient<'c> for HttpClient {
-    type Error = HttpError;
-    type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'c>>;
-
-    fn call(&'c self, request: HttpRequest) -> Self::Future {
-        Box::pin(async move {
-            match tokio::time::timeout(HTTP_TIMEOUT, self.send(request)).await {
-                Ok(r) => r.map_err(|e| HttpError(format!("{e:#}"))),
-                Err(_) => Err(HttpError("request timed out".into())),
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    //! End-to-end tests of the flow against an in-process mock provider that
-    //! signs ES256 ID tokens, checks client authentication and PKCE.
+    //! End-to-end tests of the flow against an in-process fake provider that
+    //! signs ID tokens (ES256 by default), checks client authentication and
+    //! PKCE, and can rotate its keys or misbehave.
 
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -864,8 +638,7 @@ mod tests {
     use axum::{Json, Router};
     use base64::Engine;
     use clap::Parser;
-    use p256::ecdsa::signature::Signer;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use url::Url;
 
@@ -873,6 +646,7 @@ mod tests {
     use super::super::db::{Db, Principal};
     use super::super::webauthn::b64;
     use super::super::{App, AppState, load_or_create_ca, machines::Registry, webauthn};
+    use super::client::tests::{TestKey, at_hash};
     use super::*;
     use crate::config::Cli;
 
@@ -888,24 +662,35 @@ mod tests {
         groups: Option<serde_json::Value>,
         /// Sign the ID token with this `iss` instead of the provider's own.
         iss: Option<String>,
+        /// Claims to set (or, with `null`, remove) in the ID token.
+        overrides: Vec<(&'static str, Value)>,
+    }
+
+    /// How the fake provider behaves; tests change it as they go.
+    struct Settings {
+        /// The signing key and its key ID; the JWKS publishes it.
+        key: (String, TestKey),
+        /// Sign with this key instead of the published one (key ID, key).
+        signer: Option<(String, TestKey)>,
+        /// The `issuer` the discovery document claims, if not its own.
+        discovery_issuer: Option<String>,
+        /// Only offer client_secret_post at the token endpoint.
+        post_only: bool,
+        jwks_fetches: usize,
     }
 
     struct Provider {
         issuer: String,
-        key: p256::ecdsa::SigningKey,
+        settings: Mutex<Settings>,
         grants: Mutex<HashMap<String, Grant>>,
     }
 
     impl Provider {
-        fn jwk(&self) -> serde_json::Value {
-            let point = self.key.verifying_key().to_sec1_point(false);
-            let b = point.as_bytes();
-            json!({ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256",
-                    "x": b64(&b[1..33]), "y": b64(&b[33..65]) })
+        fn st(&self) -> std::sync::MutexGuard<'_, Settings> {
+            self.settings.lock().unwrap()
         }
 
-        fn id_token(&self, g: &Grant) -> String {
-            let header = b64(br#"{"alg":"ES256","kid":"k1","typ":"JWT"}"#);
+        fn id_token(&self, g: &Grant, access_token: &str) -> String {
             let now = super::super::db::now();
             let mut claims = json!({ "iss": g.iss.as_deref().unwrap_or(&self.issuer),
                 "sub": g.sub, "aud": CLIENT_ID,
@@ -914,10 +699,26 @@ mod tests {
             if let Some(groups) = &g.groups {
                 claims["groups"] = groups.clone();
             }
-            let input = format!("{header}.{}", b64(claims.to_string().as_bytes()));
-            let sig: p256::ecdsa::Signature = self.key.sign(input.as_bytes());
-            format!("{input}.{}", b64(&sig.to_bytes()))
+            let st = self.st();
+            let (kid, key) = st.signer.as_ref().unwrap_or(&st.key);
+            claims["at_hash"] = json!(at_hash(key, access_token));
+            for (name, value) in &g.overrides {
+                if value.is_null() {
+                    claims.as_object_mut().unwrap().remove(*name);
+                } else {
+                    claims[*name] = value.clone();
+                }
+            }
+            key.sign(kid, &claims)
         }
+    }
+
+    fn token_error() -> axum::response::Response {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_grant" })),
+        )
+            .into_response()
     }
 
     async fn token(
@@ -925,64 +726,85 @@ mod tests {
         headers: HeaderMap,
         Form(f): Form<HashMap<String, String>>,
     ) -> axum::response::Response {
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
-        let auth_ok = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            == Some(format!("Basic {basic}").as_str());
+        let auth_ok = if p.st().post_only {
+            f.get("client_id").map(String::as_str) == Some(CLIENT_ID)
+                && f.get("client_secret").map(String::as_str) == Some(CLIENT_SECRET)
+                && headers.get(header::AUTHORIZATION).is_none()
+        } else {
+            let basic = base64::engine::general_purpose::STANDARD
+                .encode(format!("{CLIENT_ID}:{CLIENT_SECRET}"));
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                == Some(format!("Basic {basic}").as_str())
+                && !f.contains_key("client_secret")
+        };
         let grant = f
             .get("code")
             .and_then(|c| p.grants.lock().unwrap().remove(c));
         let (Some(grant), true) = (grant, auth_ok) else {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_grant" })),
-            )
-                .into_response();
+            return token_error();
         };
         let verifier = f.get("code_verifier").cloned().unwrap_or_default();
-        if b64(&Sha256::digest(verifier.as_bytes())) != grant.challenge {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "invalid_grant" })),
-            )
-                .into_response();
+        if b64(&Sha256::digest(verifier.as_bytes())) != grant.challenge
+            || f.get("grant_type").map(String::as_str) != Some("authorization_code")
+            || f.get("redirect_uri").map(String::as_str)
+                != Some("http://localhost:8080/api/auth/oidc/callback")
+        {
+            return token_error();
         }
         Json(
             json!({ "access_token": "at", "token_type": "Bearer", "expires_in": 60,
-                     "id_token": p.id_token(&grant) }),
+                     "id_token": p.id_token(&grant, "at") }),
         )
         .into_response()
     }
 
     async fn provider() -> Arc<Provider> {
+        provider_with(TestKey::p256()).await
+    }
+
+    async fn provider_with(key: TestKey) -> Arc<Provider> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let mut secret = [0u8; 32];
-        rand::fill(&mut secret);
         let p = Arc::new(Provider {
             issuer: issuer.clone(),
-            key: p256::ecdsa::SigningKey::from_slice(&secret).unwrap(),
+            settings: Mutex::new(Settings {
+                key: ("k1".into(), key),
+                signer: None,
+                discovery_issuer: None,
+                post_only: false,
+                jwks_fetches: 0,
+            }),
             grants: Default::default(),
         });
-        let discovery = json!({
-            "issuer": issuer,
-            "authorization_endpoint": format!("{issuer}/authorize"),
-            "token_endpoint": format!("{issuer}/token"),
-            "jwks_uri": format!("{issuer}/jwks"),
-            "response_types_supported": ["code"],
-            "subject_types_supported": ["public"],
-            "id_token_signing_alg_values_supported": ["ES256"],
-            "token_endpoint_auth_methods_supported": ["client_secret_basic"],
-        });
-        let jwks = json!({ "keys": [p.jwk()] });
+        let discovery = |State(p): State<Arc<Provider>>| async move {
+            let st = p.st();
+            let auth = if st.post_only {
+                "client_secret_post"
+            } else {
+                "client_secret_basic"
+            };
+            Json(json!({
+                "issuer": st.discovery_issuer.as_deref().unwrap_or(&p.issuer),
+                "authorization_endpoint": format!("{}/authorize", p.issuer),
+                "token_endpoint": format!("{}/token", p.issuer),
+                "jwks_uri": format!("{}/jwks", p.issuer),
+                "response_types_supported": ["code"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["ES256", "RS256", "EdDSA"],
+                "token_endpoint_auth_methods_supported": [auth],
+            }))
+        };
+        let jwks = |State(p): State<Arc<Provider>>| async move {
+            let mut st = p.st();
+            st.jwks_fetches += 1;
+            let (kid, key) = &st.key;
+            Json(json!({ "keys": [key.jwk(kid)] }))
+        };
         let app = Router::new()
-            .route(
-                "/.well-known/openid-configuration",
-                get(move || async move { Json(discovery) }),
-            )
-            .route("/jwks", get(move || async move { Json(jwks) }))
+            .route("/.well-known/openid-configuration", get(discovery))
+            .route("/jwks", get(jwks))
             .route("/token", post(token))
             .with_state(p.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -1553,6 +1375,162 @@ mod tests {
         assert!(!auth::passkey_login_enabled(&t.app).unwrap());
     }
 
+    /// Signs in as `sub` with ID token claims changed; returns the target.
+    async fn sign_in_with(
+        p: &Provider,
+        t: &TestApp,
+        overrides: Vec<(&'static str, Value)>,
+    ) -> String {
+        let (flow, params) = start(t, "login", None, &[]).await;
+        let grant = Grant {
+            sub: "alice".into(),
+            overrides,
+            ..Default::default()
+        };
+        back(t, &[&flow], authorize_with(p, &params, grant)).await.0
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_provider_key_works() {
+        for key in [TestKey::p256(), TestKey::rsa(), TestKey::ed25519()] {
+            let alg = key.alg();
+            let p = provider_with(key).await;
+            let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+            let (target, session) = sign_in(&p, &t, "alice", None).await;
+            assert_eq!(target, "/#/", "{alg}");
+            assert!(session.is_some(), "{alg}");
+        }
+    }
+
+    #[tokio::test]
+    async fn bad_id_tokens_are_rejected_through_the_flow() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let now = super::super::db::now();
+        let cases: [(&str, Vec<(&'static str, Value)>); 10] = [
+            ("wrong audience", vec![("aud", json!("another-client"))]),
+            ("extra audience", vec![("aud", json!([CLIENT_ID, "other"]))]),
+            ("wrong issuer", vec![("iss", json!("https://evil.example"))]),
+            ("expired", vec![("exp", json!(now - 3600))]),
+            ("not yet valid", vec![("nbf", json!(now + 3600))]),
+            ("issued in the future", vec![("iat", json!(now + 3600))]),
+            ("no nonce", vec![("nonce", Value::Null)]),
+            ("no sub", vec![("sub", Value::Null)]),
+            ("no exp", vec![("exp", Value::Null)]),
+            ("wrong at_hash", vec![("at_hash", json!("AAAA"))]),
+        ];
+        for (case, overrides) in cases {
+            let target = sign_in_with(&p, &t, overrides).await;
+            assert_eq!(target, "/?sso_error=failed#/", "{case}");
+        }
+        // Signed by another key under the published key's ID.
+        p.st().signer = Some(("k1".into(), TestKey::p256()));
+        let (target, _) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/?sso_error=failed#/", "wrong key");
+        assert!(t.app.db.identities().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rotated_keys_are_fetched_again() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let (target, _) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert_eq!(p.st().jwks_fetches, 1);
+        // Keys are cached: the next sign-in doesn't fetch them.
+        let (target, _) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert_eq!(p.st().jwks_fetches, 1);
+
+        // The provider rotates to a new key with a new ID: the unknown key
+        // ID makes Driftwatch fetch the keys again, once.
+        p.st().key = ("k2".into(), TestKey::rsa());
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert!(session.is_some());
+        assert_eq!(p.st().jwks_fetches, 2);
+
+        // A token with a key ID nobody published, right after: refused,
+        // without asking the provider again (rate limit).
+        p.st().signer = Some(("k3".into(), TestKey::p256()));
+        let (target, _) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/?sso_error=failed#/");
+        assert_eq!(p.st().jwks_fetches, 2);
+    }
+
+    #[tokio::test]
+    async fn client_secret_post_is_used_when_basic_is_not_offered() {
+        let p = provider().await;
+        p.st().post_only = true;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let (target, session) = sign_in(&p, &t, "alice", None).await;
+        assert_eq!(target, "/#/");
+        assert!(session.is_some());
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_refusal_is_reported() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &["--oidc-auto-register", "true"]);
+        let (flow, params) = start(&t, "login", None, &[]).await;
+        // A code the provider never issued.
+        let q = CallbackQuery {
+            code: Some("made-up".into()),
+            state: Some(params["state"].clone()),
+            ..Default::default()
+        };
+        let (target, cookies) = back(&t, &[&flow], q).await;
+        assert_eq!(target, "/?sso_error=failed#/");
+        assert_eq!(session_cookie(&cookies), None);
+
+        // The right code, but a PKCE verifier for another challenge.
+        let (flow, params) = start(&t, "login", None, &[]).await;
+        let mut other = params.clone();
+        other.insert("code_challenge".into(), b64(&Sha256::digest(b"other")));
+        let q = authorize(&p, &other, "alice", Some(&params["nonce"]));
+        let (target, _) = back(&t, &[&flow], q).await;
+        assert_eq!(target, "/?sso_error=failed#/");
+        assert!(t.app.db.identities().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn discovery_for_another_issuer_is_refused() {
+        let p = provider().await;
+        p.st().discovery_issuer = Some("https://evil.example".into());
+        let t = test_app(&p.issuer, &[]);
+        let req: BeginRequest = serde_json::from_value(json!({ "mode": "login" })).unwrap();
+        let err = begin(State(t.app.clone()), HeaderMap::new(), Json(req))
+            .await
+            .expect_err("must fail");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn unreachable_provider_is_reported() {
+        // Port 9 on loopback: nothing listens there.
+        let t = test_app("http://127.0.0.1:9", &[]);
+        let req: BeginRequest = serde_json::from_value(json!({ "mode": "login" })).unwrap();
+        let err = begin(State(t.app.clone()), HeaderMap::new(), Json(req))
+            .await
+            .expect_err("must fail");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn authorization_url_carries_fresh_secrets() {
+        let p = provider().await;
+        let t = test_app(&p.issuer, &[]);
+        let (_, a) = start(&t, "login", None, &[]).await;
+        let (_, b) = start(&t, "login", None, &[]).await;
+        assert_eq!(a["client_id"], CLIENT_ID);
+        for k in ["state", "nonce", "code_challenge"] {
+            assert_ne!(a[k], b[k], "{k}");
+            assert!(a[k].len() >= 43, "{k}");
+        }
+        assert!(!a.contains_key("code_verifier"));
+        assert!(!a.contains_key("client_secret"));
+    }
+
     #[test]
     fn config_validation() {
         let parse = |args: &[&str]| {
@@ -1589,7 +1567,7 @@ mod tests {
             o.redirect_url(),
             "https://logs.example/api/auth/oidc/callback"
         );
-        assert_eq!(o.scopes, ["profile", "email"]);
+        assert_eq!(o.client.scopes(), ["profile", "email"]);
         assert!(!o.auto_register());
         let o = parse(&[
             "--oidc-issuer",
@@ -1604,6 +1582,6 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(o.allowed_groups(), ["admins", "ops"]);
-        assert_eq!(o.scopes, ["profile", "email", "groups"]);
+        assert_eq!(o.client.scopes(), ["profile", "email", "groups"]);
     }
 }

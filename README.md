@@ -23,10 +23,10 @@ The control server opens connections to the agents; agents never connect out. An
 | Concern | How it is handled |
 | --- | --- |
 | Network exposure | Agents listen only inside a Tailscale sidecar's network namespace and publish nothing on the host. The UI is served either by your own HTTPS reverse proxy (published only on `127.0.0.1:8080` for it) or on the tailnet with Tailscale Serve. |
-| Agent ⇄ control trust | TLS 1.3 mutual auth. The control server is a CA. Agent certificates carry `serverAuth` and the SAN `<id>.agent.driftwatch`; the control certificate carries `clientAuth` and `control.driftwatch`. |
+| Agent ⇄ control trust | TLS 1.3 mutual auth with the hybrid post-quantum key exchange X25519MLKEM768 (rustls on aws-lc-rs; no OpenSSL). The control server is a CA. Agent certificates carry `serverAuth` and the SAN `<id>.agent.driftwatch`; the control certificate carries `clientAuth` and `control.driftwatch`. |
 | Stolen agent credentials | An agent certificate cannot connect to other agents (wrong key usage and SAN). The control server also **pins each agent's certificate fingerprint**, so *Reissue certificate* revokes the old one immediately. |
 | Web UI auth | WebAuthn passkeys (discoverable credentials, user verification required), and optionally OpenID Connect. Sessions are `HttpOnly`, `SameSite=Strict`, `__Host-` cookies. State-changing requests must come from the UI's own origin. |
-| Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. The ID token's signature (JWKS), `iss`, `aud`, `exp` and `nonce` are verified with the [`openidconnect`](https://crates.io/crates/openidconnect) crate. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. With `DRIFTWATCH_OIDC_AUTO_REGISTER=true` (off by default) an unknown identity is linked on its first sign-in instead, so **the provider decides who gets in**: limit the client to the right users or groups there. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` adds a check of the ID token's `groups` claim on every sign-in. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
+| Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. A small built-in client does discovery and the code exchange and checks the ID token with [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken): the signature against the provider's JWKS (fetched again when a token names an unknown key ID), an algorithm allowlist (never `none`; HMAC only with the client secret), `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce` and `at_hash`. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. With `DRIFTWATCH_OIDC_AUTO_REGISTER=true` (off by default) an unknown identity is linked on its first sign-in instead, so **the provider decides who gets in**: limit the client to the right users or groups there. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` adds a check of the ID token's `groups` claim on every sign-in. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
 | First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
 | Docker access | Agents only issue `GET` requests (list, inspect, logs). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
@@ -124,7 +124,7 @@ Short agent addresses such as `driftwatch-nas` are expanded with your tailnet do
 
 ## Development
 
-Requirements: Rust (stable, 1.88 or newer), Node 24 and pnpm.
+Requirements: Rust 1.100 (`rust-toolchain.toml` pins 1.100.1; rustup installs it), a C compiler (AWS-LC and SQLite are built from source), Node 26 and pnpm.
 
 ```sh
 # UI
@@ -139,6 +139,7 @@ cargo run
 (cd web && pnpm build) && cargo build --release
 
 cargo test && cargo clippy --all-targets
+scripts/audit.sh                              # cargo audit; any warning fails
 ```
 
 For a rootless Docker setup, point `DRIFTWATCH_LOCAL_DOCKER` / `DRIFTWATCH_DOCKER` at `unix:///run/user/$UID/docker.sock`.
@@ -155,7 +156,8 @@ src/
     mod.rs         control startup and state
     api.rs         JSON + SSE API
     auth.rs        sessions, invites, passkey ceremonies
-    oidc.rs        OpenID Connect sign-in, identity linking, issuer HTTP client
+    oidc.rs        OpenID Connect sign-in flow and identity linking
+    oidc/client.rs discovery, JWKS, code exchange, ID token checks, issuer HTTP client
     webauthn.rs    WebAuthn verification (ES256 / EdDSA / RS256)
     machines.rs    agent client, polling, resilient log streams
     db.rs          SQLite
@@ -166,7 +168,7 @@ deploy/            example compose files
 
 ## CI
 
-- **CI** (`.github/workflows/ci.yml`): UI typecheck and build, `cargo fmt`, `clippy -D warnings` and tests.
+- **CI** (`.github/workflows/ci.yml`): UI typecheck and build, `cargo fmt`, `clippy -D warnings`, tests, and `cargo audit -D warnings` (`scripts/audit.sh`).
 - **Build & publish** (`.github/workflows/release.yml`): multi-arch image to GHCR on every push to `main` (`latest`, `sha-…`) and on `v*` tags (semver tags). Tags also create a GitHub release with `driftwatch-linux-amd64` / `-arm64` binaries. The Rust code is cross-compiled on the runner, so the arm64 build needs no emulation.
 
 ## License

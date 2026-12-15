@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-11-28_
+_Last updated: 2026-12-15_
 
 ## Done and verified locally
 
@@ -15,8 +15,9 @@ _Last updated: 2026-11-28_
   - Generated agent/control compose snippets pass `docker compose config`.
 - nginx / LAN deployment: default `deploy/control/compose.yaml` publishes 127.0.0.1:8080 for a reverse proxy; `deploy/control/nginx.conf` example; SSE sends `X-Accel-Buffering: no`; `DRIFTWATCH_TAILNET` expands short agent names.
 
-- OpenID Connect single sign-on (`src/control/oidc.rs`): `cargo test` runs the full flow against an in-process mock provider (ES256 ID tokens, client_secret_basic, PKCE check): unlinked identity rejected, linking from a passkey session and via invite, state and nonce mismatch, single-use flows, provider errors, the `DRIFTWATCH_PASSKEY_LOGIN` toggle, and opening a pre-SSO database. The passkey e2e script still passes with OIDC configured.
+- OpenID Connect single sign-on (`src/control/oidc.rs`, `oidc/client.rs`; in-house client on `jsonwebtoken`, no `openidconnect` crate since 2026-12): `cargo test` runs the full flow against an in-process mock provider (ES256, RS256 and EdDSA ID tokens, client_secret_basic and _post, PKCE check, key rotation with JWKS refetch, every bad-claim case, discovery for another issuer, unreachable provider): unlinked identity rejected, linking from a passkey session and via invite, state and nonce mismatch, single-use flows, provider errors, the `DRIFTWATCH_PASSKEY_LOGIN` toggle, and opening a pre-SSO database. The passkey e2e script still passes with OIDC configured.
 
+- Security baseline (2026-12): rustls on aws-lc-rs with X25519MLKEM768 on the agent links (tested), certificates from the ring-based release still handshake (fixtures in `src/pki/testdata`), `cargo audit -D warnings` clean and in CI, non-dumpable process, Rust 1.100.1.
 - GitHub Actions: CI and the multi-arch (amd64 + arm64) image build pass; the image is on GHCR. (The parallel arch builds once raced on the shared cargo cache; the cache mount is now `sharing=locked`.)
 
 ## Not verified yet

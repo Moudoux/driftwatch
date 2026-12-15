@@ -5,7 +5,7 @@
 # the arm64 image on an amd64 runner needs no emulation.
 
 # ---- web UI ----
-FROM --platform=$BUILDPLATFORM node:24-alpine AS web
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
 RUN npm install -g pnpm@12.20.0
 COPY web/package.json web/pnpm-lock.yaml ./
@@ -14,7 +14,9 @@ COPY web/ ./
 RUN pnpm build
 
 # ---- Rust binary ----
-FROM --platform=$BUILDPLATFORM rust:1-bookworm AS build
+# The same Rust as rust-toolchain.toml. AWS-LC (rustls's crypto) and the
+# bundled SQLite are C, so the target's gcc and libc headers are needed too.
+FROM --platform=$BUILDPLATFORM rust:1.100.1-trixie AS build
 ARG TARGETARCH
 ARG BUILDARCH
 RUN set -eux; \
@@ -51,7 +53,8 @@ FROM scratch AS binary
 COPY --from=build /driftwatch /driftwatch
 
 # ---- runtime ----
-FROM gcr.io/distroless/cc-debian12 AS runtime
+# Debian 13, like the build stage, so the glibc matches.
+FROM gcr.io/distroless/cc-debian13 AS runtime
 COPY --from=build /driftwatch /usr/local/bin/driftwatch
 ENV DRIFTWATCH_DATA_DIR=/data
 EXPOSE 7443 8080
