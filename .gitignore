@@ -5,3 +5,5 @@ web/dist
 *.db-wal
 *.db-shm
 .env
+# Test fixtures: databases written by earlier releases.
+!src/control/testdata/**/*.db

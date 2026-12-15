@@ -1,0 +1,235 @@
+diff --git a/src/control/webauthn.rs b/src/control/webauthn.rs
+index b375ac9..2df78b9 100644
+--- a/src/control/webauthn.rs
++++ b/src/control/webauthn.rs
+@@ -439,4 +439,230 @@ mod tests {
+                 .is_err()
+         );
+     }
++
++    // TEMPORARY: writes src/control/testdata/legacy-passkeys with the code
++    // above, before it is replaced by webauthn-rs. Run once with
++    // `cargo test generate_legacy_fixtures -- --ignored`, then delete.
++    #[test]
++    #[ignore]
++    fn generate_legacy_fixtures() {
++        use aws_lc_rs::encoding::AsDer;
++        use aws_lc_rs::rand::SystemRandom;
++        use aws_lc_rs::signature::{
++            ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair, RSA_PKCS1_SHA256,
++            RsaKeyPair,
++        };
++
++        const FLAG_BE: u8 = 0x08;
++        const FLAG_BS: u8 = 0x10;
++        let rng = SystemRandom::new();
++        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("src/control/testdata/legacy-passkeys");
++        std::fs::create_dir_all(&dir).unwrap();
++        let db_path = dir.join("driftwatch.db");
++        let _ = std::fs::remove_file(&db_path);
++        let db = super::super::db::Db::open(&db_path).unwrap();
++        // As control::run does on first start.
++        let mut h = [0u8; 16];
++        rand::fill(&mut h);
++        db.meta_set("user_handle", &b64(&h)).unwrap();
++
++        fn der_len(d: &[u8], i: &mut usize) -> usize {
++            let b = d[*i];
++            *i += 1;
++            if b < 0x80 {
++                return b as usize;
++            }
++            let mut n = 0;
++            for _ in 0..(b & 0x7f) {
++                n = (n << 8) | d[*i] as usize;
++                *i += 1;
++            }
++            n
++        }
++        // PKCS#1 RSAPublicKey: SEQUENCE { INTEGER n, INTEGER e }
++        fn rsa_n_e(d: &[u8]) -> (Vec<u8>, Vec<u8>) {
++            let mut i = 1;
++            der_len(d, &mut i);
++            let mut int = || {
++                assert_eq!(d[i], 0x02);
++                i += 1;
++                let l = der_len(d, &mut i);
++                let mut v = &d[i..i + l];
++                i += l;
++                while v.len() > 1 && v[0] == 0 {
++                    v = &v[1..];
++                }
++                v.to_vec()
++            };
++            let n = int();
++            let e = int();
++            (n, e)
++        }
++        fn cbor(v: &Value) -> Vec<u8> {
++            let mut out = Vec::new();
++            ciborium::into_writer(v, &mut out).unwrap();
++            out
++        }
++
++        enum Key {
++            Ec(EcdsaKeyPair),
++            Rsa(RsaKeyPair),
++            Ed(Ed25519KeyPair),
++        }
++        impl Key {
++            fn sign(&self, rng: &SystemRandom, msg: &[u8]) -> Vec<u8> {
++                match self {
++                    Key::Ec(k) => k.sign(rng, msg).unwrap().as_ref().to_vec(),
++                    Key::Ed(k) => k.sign(msg).as_ref().to_vec(),
++                    Key::Rsa(k) => {
++                        let mut s = vec![0; k.public_modulus_len()];
++                        k.sign(&RSA_PKCS1_SHA256, rng, msg, &mut s).unwrap();
++                        s
++                    }
++                }
++            }
++        }
++
++        let rp = rp();
++        let mut manifest = Vec::new();
++        // (name, kind, extra flags, sign-ins to do with the old code: counters)
++        let cases: [(&str, &str, u8, &[u32]); 5] = [
++            ("Synced ES256", "es256", FLAG_BE | FLAG_BS, &[0, 0]),
++            ("Hardware ES256", "es256", 0, &[6, 7]),
++            ("RS256 2048", "rs256-2048", 0, &[3]),
++            ("Ed25519", "ed25519", 0, &[2]),
++            ("RS256 3072", "rs256-3072", 0, &[]),
++        ];
++        for (n, (name, kind, extra, logins)) in cases.into_iter().enumerate() {
++            let (key, pkcs8, cose) = match kind {
++                "es256" => {
++                    let doc = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
++                        .unwrap()
++                        .to_pkcs8v1()
++                        .unwrap();
++                    let k = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, doc.as_ref())
++                        .unwrap();
++                    let p = k.public_key().as_ref().to_vec();
++                    let cose = Value::Map(vec![
++                        (Value::from(1), Value::from(2)),
++                        (Value::from(3), Value::from(ES256)),
++                        (Value::from(-1), Value::from(1)),
++                        (Value::from(-2), Value::Bytes(p[1..33].to_vec())),
++                        (Value::from(-3), Value::Bytes(p[33..65].to_vec())),
++                    ]);
++                    (Key::Ec(k), doc.as_ref().to_vec(), cose)
++                }
++                "ed25519" => {
++                    let k = Ed25519KeyPair::generate().unwrap();
++                    let doc = k.to_pkcs8v1().unwrap().as_ref().to_vec();
++                    let cose = Value::Map(vec![
++                        (Value::from(1), Value::from(1)),
++                        (Value::from(3), Value::from(EDDSA)),
++                        (Value::from(-1), Value::from(6)),
++                        (Value::from(-2), Value::Bytes(k.public_key().as_ref().to_vec())),
++                    ]);
++                    (Key::Ed(k), doc, cose)
++                }
++                _ => {
++                    let size = if kind == "rs256-2048" {
++                        aws_lc_rs::rsa::KeySize::Rsa2048
++                    } else {
++                        aws_lc_rs::rsa::KeySize::Rsa3072
++                    };
++                    let k = RsaKeyPair::generate(size).unwrap();
++                    let doc = AsDer::<aws_lc_rs::encoding::Pkcs8V1Der>::as_der(&k)
++                        .unwrap()
++                        .as_ref()
++                        .to_vec();
++                    let (nn, e) = rsa_n_e(k.public_key().as_ref());
++                    let cose = Value::Map(vec![
++                        (Value::from(1), Value::from(3)),
++                        (Value::from(3), Value::from(RS256)),
++                        (Value::from(-1), Value::Bytes(nn)),
++                        (Value::from(-2), Value::Bytes(e)),
++                    ]);
++                    (Key::Rsa(k), doc, cose)
++                }
++            };
++            let cose = cbor(&cose);
++            let cred_id = format!("legacy-credential-{n}").into_bytes();
++
++            // Registration through the old code, as auth::register_finish does.
++            let challenge = auth_random();
++            let ad = auth_data(
++                "localhost",
++                FLAG_UP | FLAG_UV | FLAG_AT | extra,
++                0,
++                Some((&cred_id, &cose)),
++            );
++            let att = cbor(&Value::Map(vec![
++                (Value::from("fmt"), Value::from("none")),
++                (Value::from("attStmt"), Value::Map(vec![])),
++                (Value::from("authData"), Value::Bytes(ad)),
++            ]));
++            let reg = RegistrationCredential {
++                raw_id: b64(&cred_id),
++                kind: "public-key".into(),
++                response: RegistrationResponse {
++                    client_data_json: b64(&client_data("webauthn.create", &challenge)),
++                    attestation_object: b64(&att),
++                },
++            };
++            let new = rp.verify_registration(&challenge, &reg).unwrap();
++            assert_eq!(new.public_key, cose);
++            db.insert_passkey(&new.id, name, &new.public_key, new.sign_count)
++                .unwrap();
++
++            // Sign-ins through the old code, as auth::login_finish does.
++            for &count in logins {
++                let challenge = auth_random();
++                let ad = auth_data("localhost", FLAG_UP | FLAG_UV | extra, count, None);
++                let cd = client_data("webauthn.get", &challenge);
++                let mut msg = ad.clone();
++                msg.extend_from_slice(&Sha256::digest(&cd));
++                let assertion = AssertionCredential {
++                    raw_id: b64(&cred_id),
++                    kind: "public-key".into(),
++                    response: AssertionResponse {
++                        client_data_json: b64(&cd),
++                        authenticator_data: b64(&ad),
++                        signature: b64(&key.sign(&rng, &msg)),
++                    },
++                };
++                let pk = db.passkey(&cred_id).unwrap().unwrap();
++                let c = rp
++                    .verify_assertion(&challenge, &assertion, &pk.public_key, pk.sign_count)
++                    .unwrap();
++                db.passkey_used(&cred_id, c).unwrap();
++            }
++            let last = logins.last().copied().unwrap_or(0);
++            assert_eq!(db.passkey(&cred_id).unwrap().unwrap().sign_count, last);
++            manifest.push(json!({
++                "name": name,
++                "kind": kind,
++                "credentialId": b64(&cred_id),
++                "backupEligible": extra & FLAG_BE != 0,
++                "backupState": extra & FLAG_BS != 0,
++                "signCount": last,
++                "pkcs8": b64(&pkcs8),
++            }));
++        }
++        drop(db);
++        // Fold the WAL into the main file so the fixture is one file.
++        let c = rusqlite::Connection::open(&db_path).unwrap();
++        c.pragma_update(None, "journal_mode", "DELETE").unwrap();
++        drop(c);
++        std::fs::write(
++            dir.join("keys.json"),
++            serde_json::to_string_pretty(&json!({ "rpId": "localhost", "origin": "http://localhost:8080", "passkeys": manifest })).unwrap() + "\n",
++        )
++        .unwrap();
++    }
++
++    fn auth_random() -> Vec<u8> {
++        let mut b = vec![0u8; 32];
++        rand::fill(&mut b[..]);
++        b
++    }
+ }

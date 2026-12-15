@@ -847,11 +847,7 @@ mod tests {
         let tls =
             crate::pki::client_config(&ca.cert_pem, &control.cert_pem, &control.key_pem).unwrap();
         let app = Arc::new(AppState {
-            rp: webauthn::RelyingParty {
-                id: "localhost".into(),
-                origin: "http://localhost:8080".into(),
-                name: "Driftwatch".into(),
-            },
+            rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
             secure_cookies: false,
             search_domain: None,
             challenges: Default::default(),
@@ -980,10 +976,7 @@ mod tests {
 
     /// A passkey session, as if signed in with a passkey.
     fn passkey_session(t: &TestApp) -> String {
-        t.app
-            .db
-            .insert_passkey(b"pk1", "Laptop", b"key", 0)
-            .unwrap();
+        t.app.db.insert_passkey(b"pk1", "Laptop", "{}").unwrap();
         let token = auth::random_token();
         t.app
             .db
@@ -1204,7 +1197,7 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
-        t.app.db.insert_passkey(b"pk", "Laptop", b"k", 0).unwrap();
+        t.app.db.insert_passkey(b"pk", "Laptop", "{}").unwrap();
         assert!(
             t.app
                 .db

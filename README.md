@@ -158,7 +158,7 @@ src/
     auth.rs        sessions, invites, passkey ceremonies
     oidc.rs        OpenID Connect sign-in flow and identity linking
     oidc/client.rs discovery, JWKS, code exchange, ID token checks, issuer HTTP client
-    webauthn.rs    WebAuthn verification (ES256 / EdDSA / RS256)
+    webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams
     db.rs          SQLite
     snippets.rs    generated compose files

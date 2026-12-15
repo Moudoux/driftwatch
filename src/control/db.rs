@@ -30,8 +30,14 @@ pub struct AgentRow {
 pub struct PasskeyRow {
     pub id: Vec<u8>,
     pub name: String,
+    /// COSE public key; set only for passkeys registered before webauthn-rs.
     pub public_key: Vec<u8>,
+    /// The counter of the last sign-in. webauthn-rs keeps its own in
+    /// `credential`; this one is what a passkey from before webauthn-rs
+    /// starts from.
     pub sign_count: u32,
+    /// webauthn-rs's `Passkey` as JSON, once registered or converted.
+    pub credential: Option<String>,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
 }
@@ -98,6 +104,13 @@ CREATE TABLE IF NOT EXISTS oidc_identities (
     created_at   INTEGER NOT NULL,
     last_used_at INTEGER,
     UNIQUE (issuer, subject)
+);
+-- webauthn-rs's Passkey (JSON, public key only) for each passkey. Passkeys
+-- registered before webauthn-rs have no row here until their first sign-in
+-- converts them; `passkeys.public_key` holds their COSE key.
+CREATE TABLE IF NOT EXISTS passkey_credentials (
+    passkey_id BLOB PRIMARY KEY REFERENCES passkeys(id) ON DELETE CASCADE,
+    passkey    TEXT NOT NULL
 );
 -- Sessions started through single sign-on. Kept apart from `sessions`, whose
 -- passkey_id column is NOT NULL, so that table needs no migration.
@@ -219,15 +232,16 @@ impl Db {
             name: r.get(1)?,
             public_key: r.get(2)?,
             sign_count: r.get(3)?,
-            created_at: r.get(4)?,
-            last_used_at: r.get(5)?,
+            credential: r.get(4)?,
+            created_at: r.get(5)?,
+            last_used_at: r.get(6)?,
         })
     }
 
     pub fn passkeys(&self) -> Result<Vec<PasskeyRow>> {
         let c = self.conn();
         let mut st = c.prepare(
-            "SELECT id, name, public_key, sign_count, created_at, last_used_at FROM passkeys ORDER BY created_at",
+            "SELECT p.id, p.name, p.public_key, p.sign_count, c.passkey, p.created_at, p.last_used_at FROM passkeys p LEFT JOIN passkey_credentials c ON c.passkey_id = p.id ORDER BY p.created_at",
         )?;
         let rows = st
             .query_map([], Self::passkey_from_row)?
@@ -245,32 +259,45 @@ impl Db {
         Ok(self
             .conn()
             .query_row(
-                "SELECT id, name, public_key, sign_count, created_at, last_used_at FROM passkeys WHERE id = ?1",
+                "SELECT p.id, p.name, p.public_key, p.sign_count, c.passkey, p.created_at, p.last_used_at FROM passkeys p LEFT JOIN passkey_credentials c ON c.passkey_id = p.id WHERE p.id = ?1",
                 [id],
                 Self::passkey_from_row,
             )
             .optional()?)
     }
 
-    pub fn insert_passkey(
-        &self,
-        id: &[u8],
-        name: &str,
-        public_key: &[u8],
-        sign_count: u32,
-    ) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO passkeys (id, name, public_key, sign_count, created_at, last_used_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![id, name, public_key, sign_count, now()],
+    /// Stores a new passkey; `credential` is webauthn-rs's `Passkey` as JSON.
+    /// `public_key` stays empty: only passkeys from before webauthn-rs use it.
+    pub fn insert_passkey(&self, id: &[u8], name: &str, credential: &str) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO passkeys (id, name, public_key, sign_count, created_at, last_used_at) VALUES (?1, ?2, x'', 0, ?3, ?3)",
+            params![id, name, now()],
         )?;
+        tx.execute(
+            "INSERT INTO passkey_credentials (passkey_id, passkey) VALUES (?1, ?2)",
+            params![id, credential],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn passkey_used(&self, id: &[u8], sign_count: u32) -> Result<()> {
-        self.conn().execute(
+    /// Records a sign-in: the new counter and the updated (or, for a passkey
+    /// from before webauthn-rs, newly converted) `Passkey` JSON.
+    pub fn passkey_used(&self, id: &[u8], sign_count: u32, credential: &str) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
             "UPDATE passkeys SET sign_count = ?2, last_used_at = ?3 WHERE id = ?1",
             params![id, sign_count, now()],
         )?;
+        tx.execute(
+            "INSERT INTO passkey_credentials (passkey_id, passkey) VALUES (?1, ?2)
+             ON CONFLICT (passkey_id) DO UPDATE SET passkey = excluded.passkey",
+            params![id, credential],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

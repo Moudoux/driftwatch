@@ -166,12 +166,19 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
                 .map(|(_, tailnet)| format!("{tailnet}.ts.net"))
         });
 
+    let rp = webauthn::RelyingParty::new(&public.host, &public.origin)?;
+    // Passkeys from before webauthn-rs are converted on their first sign-in.
+    // Say now which ones can't be, rather than at a failed sign-in.
+    for p in db.passkeys()? {
+        if p.credential.is_none()
+            && let Err(e) = webauthn::legacy_key(&p.public_key)
+        {
+            tracing::warn!("passkey '{}' can't be used to sign in: {e}", p.name);
+        }
+    }
+
     let state = Arc::new(AppState {
-        rp: webauthn::RelyingParty {
-            id: public.host.clone(),
-            origin: public.origin.clone(),
-            name: "Driftwatch".into(),
-        },
+        rp,
         secure_cookies: public.https,
         search_domain,
         challenges: Default::default(),

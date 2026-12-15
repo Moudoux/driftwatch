@@ -6,7 +6,7 @@ Live Docker logs from many machines in one web UI. One Rust binary runs as an **
 
 ```sh
 cargo build                                   # build.rs creates a placeholder web/dist if the UI isn't built
-cargo test                                    # unit tests: docker log decoder, PKI, WebAuthn round trip, slugs, OIDC flow against a mock provider, DB upgrade
+cargo test                                    # unit tests: docker log decoder, PKI, WebAuthn round trip + pre-webauthn-rs passkeys, slugs, OIDC flow against a mock provider, DB upgrade
 cargo clippy --all-targets --locked -- -D warnings   # CI fails on any warning
 cargo fmt --check
 scripts/audit.sh                              # cargo audit -D warnings; CI fails on any advisory, unmaintained or yanked crate
@@ -22,7 +22,7 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - `src/agent.rs`: mTLS server (`/v1/info`, `/v1/containers`, `/v1/logs` NDJSON). Only accepts client certs carrying the `control.driftwatch` SAN.
 - `src/docker.rs`: read-only Docker Engine client over hyper (unix socket or tcp). `follow()` survives container restarts and resumes with `since`.
 - `src/pki.rs`: the control server's CA (rcgen) and rustls configs. Agent certs: SAN `<id>.agent.driftwatch`, EKU serverAuth. Control cert: EKU clientAuth, regenerated on every start.
-- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `oidc.rs` OpenID Connect flow + identity linking, `oidc/client.rs` the hand-written relying party (discovery, JWKS with refetch on unknown `kid`, PKCE S256, alg allowlist, ID token checks with `jsonwebtoken`) and issuer HTTPS client (hyper + rustls, webpki-roots plus `DRIFTWATCH_OIDC_CA_FILE`), `webauthn.rs` verification, `machines.rs` agent client + poller + reconnecting streams, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
+- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `oidc.rs` OpenID Connect flow + identity linking, `oidc/client.rs` the hand-written relying party (discovery, JWKS with refetch on unknown `kid`, PKCE S256, alg allowlist, ID token checks with `jsonwebtoken`) and issuer HTTPS client (hyper + rustls, webpki-roots plus `DRIFTWATCH_OIDC_CA_FILE`), `webauthn.rs` passkey ceremonies on webauthn-rs (discoverable sign-in, conversion of passkeys stored before webauthn-rs), `machines.rs` agent client + poller + reconnecting streams, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
 - `web/src/`: `App.tsx` (auth gate, 5 s machine polling), `components/LogViewer.tsx` (EventSource, batched ingest, incremental filtering), `lib/virtual.ts` (append-optimised virtualizer), `index.css` (light/dark design tokens; use semantic classes like `bg-canvas`, `text-fg-muted`, `border-line`), `Sidebar.tsx`, `admin/*`, `lib/*`.
 
 ## Invariants (don't break these)
@@ -39,14 +39,16 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - The log SSE stream sends `X-Accel-Buffering: no` for reverse proxies and ends with an `end` event so EventSource doesn't reconnect and replay.
 - Container names, not ids, are used in UI routes, so compose-recreated containers keep their URL.
 - TLS is rustls on **aws-lc-rs** everywhere (installed as the process default in `main.rs`), so X25519MLKEM768 is offered first; `pki.rs` tests prove the agent link negotiates it. No ring provider and no OpenSSL: `cargo tree -i ring --target all -e normal` and `cargo tree -i openssl-sys` must stay empty. aws-lc-sys is C, so builders need gcc for the target (the Dockerfile installs the cross gcc).
+- **Passkeys stored by earlier releases must keep working.** Before webauthn-rs only the COSE key and counter were stored (`passkeys.public_key`, `sign_count`); webauthn-rs's `Passkey` JSON lives in `passkey_credentials`. A passkey without a row there is converted on its first sign-in, taking backup eligibility/state from that assertion (webauthn-rs rejects a BE change, and it was never stored). `src/control/testdata/legacy-passkeys` holds a database made by the old code; `webauthn.rs` tests sign in with it. Ed25519 and non-2048-bit RSA passkeys can't be verified by webauthn-rs 0.6 and are logged at startup.
 - Certificates and keys issued by earlier releases must keep working: `src/pki/testdata` holds a CA, agent and control cert made by the ring-based release, and `pki.rs` tests handshake with them.
 - The process is non-dumpable (`prctl(PR_SET_DUMPABLE, 0)` at startup).
 
 ## Dependencies
 
-Several crates are newer majors than older training data: rcgen 0.14 (`Issuer`, feature `aws_lc_rs`), rand 0.10 (`rand::fill`), p256 0.14 / ecdsa 0.17, ed25519-dalek 3, rsa 0.10 (`rsa::PublicKey`, `BoxedUint`, feature `pkcs1v15`), jsonwebtoken 12 (feature `aws_lc_rs`), sha2 0.11, base64 0.23, axum 0.8 (`/{param}` routes), TypeScript 7, Vite 8, Tailwind 4, lucide-react 1.x. Read the source in `~/.cargo/registry/src/*/` before guessing an API.
+Several crates are newer majors than older training data: rcgen 0.14 (`Issuer`, feature `aws_lc_rs`), rand 0.10 (`rand::fill`), webauthn-rs 0.6 (RustCrypto through crypto-glue, no OpenSSL), jsonwebtoken 12 (feature `aws_lc_rs`), sha2 0.11, base64 0.23, axum 0.8 (`/{param}` routes), TypeScript 7, Vite 8, Tailwind 4, lucide-react 1.x. Read the source in `~/.cargo/registry/src/*/` before guessing an API.
 
-- Every dependency has `default-features = false` with the features it needs listed. p256 / ed25519-dalek / rsa are only for passkey signature checks (`webauthn.rs`); aws-lc-rs is a dev-dependency for the fake OpenID provider's keys.
+- Every dependency has `default-features = false` with the features it needs listed. webauthn-rs has only `conditional-ui` (for `start_discoverable_authentication`; the UI sends an empty `allowCredentials`); serde_cbor_2 is the version webauthn-rs-core uses, to parse stored COSE keys with its own parser. aws-lc-rs is a dev-dependency for test signing keys (fake OpenID provider, software passkeys).
+- `.cargo/audit.toml` may only ignore advisories without a fixed release, each with its reason (today: chrono, locked through serde_with but never built).
 - No `openidconnect` / `oauth2` crates (they pulled an `rsa` with RUSTSEC-2023-0071 and the unmaintained `chrono`).
 - Updates take releases more than 7 days old, except ones that fix an advisory or replace a yanked version.
 

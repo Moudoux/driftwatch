@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 
 use super::api::ApiError;
 use super::db::{Db, Principal};
-use super::webauthn::{AssertionCredential, RegistrationCredential, b64, unb64};
+use super::webauthn::{
+    DiscoverableAuthentication, PasskeyRegistration, PublicKeyCredential,
+    RegisterPublicKeyCredential, Stored, b64, unb64,
+};
 use super::{App, AppState};
 
 pub(super) const SESSION_TTL: i64 = 30 * 24 * 3600;
@@ -25,12 +28,14 @@ const CHALLENGE_TTL: Duration = Duration::from_secs(300);
 const MAX_PENDING: usize = 256;
 
 enum Ceremony {
-    Login,
-    Register { invite_hash: Option<Vec<u8>> },
+    Login(DiscoverableAuthentication),
+    Register {
+        state: PasskeyRegistration,
+        invite_hash: Option<Vec<u8>>,
+    },
 }
 
 struct Pending {
-    challenge: Vec<u8>,
     ceremony: Ceremony,
     expires: Instant,
 }
@@ -39,7 +44,7 @@ struct Pending {
 pub struct Challenges(Mutex<HashMap<String, Pending>>);
 
 impl Challenges {
-    fn insert(&self, ceremony: Ceremony) -> Result<(String, Vec<u8>), ApiError> {
+    fn insert(&self, ceremony: Ceremony) -> Result<String, ApiError> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, p| p.expires > now);
@@ -50,16 +55,14 @@ impl Challenges {
             ));
         }
         let id = random_token();
-        let challenge = random_bytes();
         map.insert(
             id.clone(),
             Pending {
-                challenge: challenge.clone(),
                 ceremony,
                 expires: now + CHALLENGE_TTL,
             },
         );
-        Ok((id, challenge))
+        Ok(id)
     }
 
     fn take(&self, id: &str) -> Option<Pending> {
@@ -244,17 +247,16 @@ fn require_passkey_login(app: &AppState) -> Result<(), ApiError> {
 
 pub async fn login_begin(State(app): State<App>) -> Result<impl IntoResponse, ApiError> {
     require_passkey_login(&app)?;
-    let (id, challenge) = app.challenges.insert(Ceremony::Login)?;
-    Ok(Json(
-        json!({ "challengeId": id, "options": app.rp.request_options(&challenge) }),
-    ))
+    let (options, state) = app.rp.start_login().map_err(ApiError::internal)?;
+    let id = app.challenges.insert(Ceremony::Login(state))?;
+    Ok(Json(json!({ "challengeId": id, "options": options })))
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginFinish {
     challenge_id: String,
-    credential: AssertionCredential,
+    credential: PublicKeyCredential,
 }
 
 pub async fn login_finish(
@@ -262,31 +264,33 @@ pub async fn login_finish(
     Json(body): Json<LoginFinish>,
 ) -> Result<Response, ApiError> {
     require_passkey_login(&app)?;
-    let pending = app
-        .challenges
-        .take(&body.challenge_id)
-        .filter(|p| matches!(p.ceremony, Ceremony::Login))
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "sign-in attempt expired, please try again",
-            )
-        })?;
-    let id = unb64(&body.credential.raw_id).map_err(ApiError::bad_request)?;
+    let Some(Pending {
+        ceremony: Ceremony::Login(state),
+        ..
+    }) = app.challenges.take(&body.challenge_id)
+    else {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "sign-in attempt expired, please try again",
+        ));
+    };
+    let id = body.credential.raw_id.clone();
     let pk = app.db.passkey(&id)?.ok_or_else(|| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "this passkey is not registered here",
         )
     })?;
-    let count = app
+    let stored = match &pk.credential {
+        Some(json) => Stored::Passkey(json),
+        None => Stored::Legacy {
+            cose: &pk.public_key,
+            sign_count: pk.sign_count,
+        },
+    };
+    let (passkey, count) = app
         .rp
-        .verify_assertion(
-            &pending.challenge,
-            &body.credential,
-            &pk.public_key,
-            pk.sign_count,
-        )
+        .finish_login(&body.credential, state, stored)
         .map_err(|e| {
             tracing::warn!("passkey sign-in failed: {e:#}");
             ApiError::new(
@@ -294,7 +298,11 @@ pub async fn login_finish(
                 format!("passkey verification failed: {e}"),
             )
         })?;
-    app.db.passkey_used(&id, count)?;
+    if pk.credential.is_none() {
+        tracing::info!("converted passkey '{}' to the webauthn-rs format", pk.name);
+    }
+    let json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
+    app.db.passkey_used(&id, count, &json)?;
     let cookie = start_session(&app, &Principal::Passkey(id))?;
     tracing::info!("signed in with passkey '{}'", pk.name);
     Ok(([(header::SET_COOKIE, cookie)], Json(json!({ "ok": true }))).into_response())
@@ -333,11 +341,14 @@ pub async fn register_begin(
     let user_handle =
         unb64(&app.db.meta_get("user_handle")?.unwrap_or_default()).map_err(ApiError::internal)?;
     let exclude: Vec<Vec<u8>> = app.db.passkeys()?.into_iter().map(|p| p.id).collect();
-    let (id, challenge) = app.challenges.insert(Ceremony::Register { invite_hash })?;
-    Ok(Json(json!({
-        "challengeId": id,
-        "options": app.rp.creation_options(&challenge, &user_handle, &exclude),
-    })))
+    let (options, state) = app
+        .rp
+        .start_registration(&user_handle, exclude)
+        .map_err(ApiError::internal)?;
+    let id = app
+        .challenges
+        .insert(Ceremony::Register { state, invite_hash })?;
+    Ok(Json(json!({ "challengeId": id, "options": options })))
 }
 
 #[derive(Deserialize)]
@@ -345,7 +356,7 @@ pub async fn register_begin(
 pub struct RegisterFinish {
     challenge_id: String,
     name: String,
-    credential: RegistrationCredential,
+    credential: RegisterPublicKeyCredential,
 }
 
 pub async fn register_finish(
@@ -359,16 +370,16 @@ pub async fn register_finish(
             "registration expired, please try again",
         )
     })?;
-    let Ceremony::Register { invite_hash } = pending.ceremony else {
+    let Ceremony::Register { state, invite_hash } = pending.ceremony else {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "wrong ceremony"));
     };
     let session = current_session(&app, &headers);
     if session.is_none() && invite_hash.is_none() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "sign in required"));
     }
-    let cred = app
+    let passkey = app
         .rp
-        .verify_registration(&pending.challenge, &body.credential)
+        .finish_registration(&body.credential, &state)
         .map_err(|e| {
             tracing::warn!("passkey registration failed: {e:#}");
             ApiError::new(
@@ -385,12 +396,13 @@ pub async fn register_finish(
         ));
     }
     let name = clean_name(&body.name, "Passkey");
-    app.db
-        .insert_passkey(&cred.id, &name, &cred.public_key, cred.sign_count)?;
+    let id = passkey.cred_id().to_vec();
+    let json = serde_json::to_string(&passkey).map_err(ApiError::internal)?;
+    app.db.insert_passkey(&id, &name, &json)?;
     tracing::info!("registered passkey '{name}'");
     let mut res = Json(json!({ "ok": true })).into_response();
     if session.is_none() {
-        let cookie = start_session(&app, &Principal::Passkey(cred.id))?;
+        let cookie = start_session(&app, &Principal::Passkey(id))?;
         res.headers_mut().insert(
             header::SET_COOKIE,
             cookie.parse().map_err(ApiError::internal)?,
