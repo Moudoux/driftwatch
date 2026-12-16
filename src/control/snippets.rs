@@ -44,7 +44,7 @@ fn agent_compose(
         r#"# Driftwatch agent "{name}"
 services:
   driftwatch-tailscale:
-    image: tailscale/tailscale:latest
+    image: tailscale/tailscale:v1.106@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     hostname: {host}
     environment:
       TS_AUTHKEY: {authkey}
@@ -140,7 +140,7 @@ fn control_reverse_proxy(image: &str, public: &str) -> String {
 # Tailscale is only used to reach the agents on other machines.
 services:
   tailscale:
-    image: tailscale/tailscale:latest
+    image: tailscale/tailscale:v1.106@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     hostname: driftwatch
     environment:
       TS_AUTHKEY: ${{TS_AUTHKEY}}
@@ -191,7 +191,7 @@ fn control_tailscale_serve(image: &str, rp_id: &str, public: &str) -> String {
         r#"# Driftwatch control server, served on your tailnet with Tailscale Serve.
 services:
   tailscale:
-    image: tailscale/tailscale:latest
+    image: tailscale/tailscale:v1.106@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     hostname: {host}
     environment:
       TS_AUTHKEY: ${{TS_AUTHKEY}}
