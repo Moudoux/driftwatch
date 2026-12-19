@@ -34,7 +34,7 @@ export function Overview({ machines, loaded }: { machines: Machine[]; loaded: bo
         </div>
       </PageHeader>
 
-      <div className="px-5 py-6 sm:px-8">
+      <div className="px-5 pb-12 pt-6 sm:px-8">
         {!loaded ? (
           <div className="flex justify-center py-12">
             <Spinner />
@@ -53,7 +53,7 @@ export function Overview({ machines, loaded }: { machines: Machine[]; loaded: bo
             </EmptyState>
           </Card>
         ) : (
-          <div className="grid gap-4 xl:grid-cols-2">
+          <div className="grid items-start gap-4 xl:grid-cols-2">
             {machines.map((m) => (
               <MachineCard key={m.id} m={m} />
             ))}
@@ -69,7 +69,7 @@ function MachineCard({ m }: { m: Machine }) {
   const running = m.containers.filter((c) => c.state === "running").length;
   return (
     <Card className="overflow-hidden">
-      <div className="flex items-start gap-3 px-4 py-3.5">
+      <div className="flex items-start gap-3 px-5 py-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <StatusDot online={m.online} />
@@ -104,9 +104,9 @@ function MachineCard({ m }: { m: Machine }) {
           )}
         </div>
       </div>
-      {!m.online && m.error && <div className="border-t border-line px-4 py-2.5 text-xs text-bad">{m.error}</div>}
+      {!m.online && m.error && <div className="border-t border-line px-5 py-3 text-xs text-bad">{m.error}</div>}
       {m.online && (
-        <div className="border-t border-line px-4 py-3.5">
+        <div className="border-t border-line px-5 py-4">
           <HostUsage m={m} />
         </div>
       )}
@@ -117,7 +117,7 @@ function MachineCard({ m }: { m: Machine }) {
               <a
                 key={g.project}
                 href={href({ name: "project", machine: m.id, project: g.project })}
-                className="flex h-9 items-center gap-3 border-b border-line px-4 text-[13px] transition-colors duration-75 last:border-b-0 hover:bg-hover"
+                className="flex h-9 items-center gap-3 border-b border-line px-5 text-[13px] transition-colors duration-75 last:border-b-0 hover:bg-hover"
               >
                 <span className="truncate font-medium text-fg">{g.project}</span>
                 <span className="flex min-w-0 flex-1 items-center gap-1">
@@ -134,7 +134,7 @@ function MachineCard({ m }: { m: Machine }) {
                 </span>
               </a>
             ) : (
-              <div key="loose" className="flex flex-wrap gap-1 px-4 py-2.5">
+              <div key="loose" className="flex flex-wrap gap-1 px-5 py-3">
                 {g.containers.map((c) => (
                   <a
                     key={c.id}

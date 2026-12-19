@@ -144,7 +144,8 @@ struct Watcher {
     ids: Vec<String>,
     version: u64,
     task: JoinHandle<()>,
-    /// The last line's time, to resume from.
+    /// The last line's time (or just before the start, before any), to
+    /// resume after.
     last_t: Arc<AtomicI64>,
 }
 
@@ -570,13 +571,12 @@ impl Engine {
             {
                 return;
             }
-            Some(w) => match w.last_t.load(Ordering::Relaxed) {
-                0 => now_micros(),
-                t => t,
-            },
+            // After the last line it saw (`since` is inclusive), or where it
+            // started if it saw none, so nothing is matched twice or missed.
+            Some(w) => w.last_t.load(Ordering::Relaxed) + 1,
             None => now_micros(),
         };
-        let last_t = Arc::new(AtomicI64::new(0));
+        let last_t = Arc::new(AtomicI64::new(since - 1));
         let names: HashMap<String, String> = targets.into_iter().collect();
         let machine = st.machine.clone();
         let hits = self.hits.clone();

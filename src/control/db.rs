@@ -715,12 +715,19 @@ impl Db {
         if n >= max {
             return Ok(None);
         }
+        // Never the id of a deleted rule (SQLite reuses the highest one): the
+        // history would show what that rule sent as the new one's.
+        let id: i64 = tx.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM notify_rules), 0),
+                        COALESCE((SELECT MAX(rule_id) FROM notify_log), 0)) + 1",
+            [],
+            |r| r.get(0),
+        )?;
         let now = now();
         tx.execute(
-            "INSERT INTO notify_rules (spec, created_at, updated_at) VALUES (?1, ?2, ?2)",
-            params![spec, now],
+            "INSERT INTO notify_rules (id, spec, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+            params![id, spec, now],
         )?;
-        let id = tx.last_insert_rowid();
         tx.commit()?;
         Ok(Some(id))
     }
@@ -938,6 +945,30 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A deleted rule's id isn't given to the next one, which would inherit
+    /// its history.
+    #[test]
+    fn rule_ids_are_not_reused() {
+        let dir = std::env::temp_dir().join(format!("driftwatch-db-ids-{}", now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("driftwatch.db")).unwrap();
+        let a = db.insert_notify_rule("{}", 10).unwrap().unwrap();
+        let b = db.insert_notify_rule("{}", 10).unwrap().unwrap();
+        assert!(b > a);
+        db.insert_notify_log(Some(b), "t", "b", 3).unwrap();
+        assert!(db.delete_notify_rule(b).unwrap());
+        let c = db.insert_notify_rule("{}", 10).unwrap().unwrap();
+        assert!(c > b, "{c} reuses {b}");
+        // One that sent nothing may come back: nothing refers to it.
+        assert!(db.delete_notify_rule(c).unwrap());
+        assert_eq!(db.insert_notify_rule("{}", 10).unwrap().unwrap(), c);
+        assert!(
+            db.insert_notify_rule("{}", 2).unwrap().is_none(),
+            "the cap holds"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// A database from before single sign-on keeps its CA, passkeys and
     /// sessions when it is opened by this version.

@@ -38,7 +38,7 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
           ))}
         </nav>
       </PageHeader>
-      <div className="max-w-4xl px-5 py-6 sm:px-8">
+      <div className="max-w-4xl px-5 pb-12 pt-8 sm:px-8">
         {tab === "agents" && <Agents onChanged={onChanged} />}
         {tab === "notifications" && <Notifications />}
         {tab === "mcp" && <Mcp />}
@@ -56,7 +56,7 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid gap-1 px-4 py-3 text-[13px] sm:grid-cols-[160px_1fr] sm:gap-4">
+    <div className="grid gap-1 px-5 py-3 text-[13px] sm:grid-cols-[160px_1fr] sm:gap-4">
       <dt className="text-fg-faint">{label}</dt>
       <dd className="min-w-0 break-all text-fg">{children}</dd>
     </div>
@@ -80,8 +80,8 @@ function System() {
       </div>
     );
   return (
-    <div className="space-y-8">
-      <div className="space-y-3">
+    <div className="space-y-10">
+      <div className="space-y-4">
         <SectionHeader title="System" description="About this control server." />
         <Card>
           <dl className="divide-y divide-line">
@@ -98,7 +98,7 @@ function System() {
           </dl>
         </Card>
       </div>
-      <div className="space-y-3">
+      <div className="space-y-4">
         <SectionHeader
           title="Control server compose file"
           description="For reference or a reinstall. Tailscale Serve terminates HTTPS with a certificate for your tailnet name and proxies to Driftwatch."

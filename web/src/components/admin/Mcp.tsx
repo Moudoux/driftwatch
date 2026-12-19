@@ -91,7 +91,7 @@ export function Mcp() {
           </Button>
         }
       />
-      <Card className="flex flex-wrap items-center gap-3 px-4 py-3">
+      <Card className="flex flex-wrap items-center gap-3 px-5 py-3">
         <span className="text-xs text-fg-faint">Endpoint</span>
         <code className="min-w-0 flex-1 break-all font-mono text-[13px] text-fg">{data.endpoint}</code>
         <CopyButton text={data.endpoint} />
@@ -108,7 +108,7 @@ export function Mcp() {
             {data.keys.map((k) => {
               const scope = scopeSummary(k.permissions.machines, k.permissions.containers, machines);
               return (
-                <li key={k.id} className="flex items-center gap-3 px-4 py-3">
+                <li key={k.id} className="flex items-center gap-3 px-5 py-3.5">
                   <KeyRound className="size-4 shrink-0 text-fg-faint" />
                   <div className={k.expired ? "min-w-0 flex-1 opacity-50" : "min-w-0 flex-1"}>
                     <div className="flex flex-wrap items-center gap-2">
@@ -277,8 +277,8 @@ function KeyDialog({
           />
         </div>
 
-        <Field label="It may">
-          <div className="space-y-2.5 rounded-md border border-line p-3">
+        <Field group label="It may">
+          <div className="space-y-3 rounded-md border border-line bg-panel p-4">
             <Checkbox checked disabled onChange={() => {}} label="List machines and containers, with their state" />
             <Checkbox
               checked={p.logs}
@@ -287,10 +287,10 @@ function KeyDialog({
               hint="get_logs and search_logs. Searching runs on the machine, so only the matches travel."
             />
             {p.logs && (
-              <div className="flex items-center gap-2 pl-6 text-[13px] text-fg-muted">
-                Going back
+              <div className="flex flex-wrap items-center gap-2 pl-6 text-[13px] text-fg-muted">
+                <span className="whitespace-nowrap">Going back</span>
                 <Select
-                  className="w-40"
+                  className="h-8 w-40 text-[13px]"
                   value={p.logHours ?? ""}
                   onChange={(e) => set({ logHours: e.target.value ? Number(e.target.value) : null })}
                 >

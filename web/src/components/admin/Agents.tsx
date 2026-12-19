@@ -109,7 +109,7 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
         ) : (
           <ul className="divide-y divide-line">
             {entries.map(({ agent: a, status: s }) => (
-              <li key={a.id} className="flex items-center gap-3 px-4 py-3">
+              <li key={a.id} className="flex items-center gap-3 px-5 py-3.5">
                 <StatusDot online={s.online} />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-baseline gap-x-2">

@@ -1,7 +1,21 @@
-import { Bell, BellOff, Container, FileSearch, Pencil, Plus, Send, Server, Trash2, Unplug } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Bell,
+  CheckCircle2,
+  Container,
+  FileSearch,
+  KeyRound,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Send,
+  Server,
+  Trash2,
+  Unplug,
+} from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
-import { relativeTime } from "../../lib/format";
+import { formatDate, relativeTime } from "../../lib/format";
 import type { Machine, NotificationSettings, RuleKind, RuleSpec, SentNotification } from "../../lib/types";
 import {
   Badge,
@@ -9,6 +23,7 @@ import {
   Card,
   Checkbox,
   Code,
+  cx,
   EmptyState,
   ErrorNote,
   Field,
@@ -20,9 +35,10 @@ import {
   Segmented,
   Select,
   Spinner,
+  Switch,
   Toggle,
 } from "../ui";
-import { ContainerScope, MachineScope, scopeSummary, useMachines } from "./Scope";
+import { ContainerScope, MachineScope, scopeOk, scopeSummary, useMachines, validPattern } from "./Scope";
 
 const PRIORITIES = [
   { value: 1, label: "1 · Noise" },
@@ -34,68 +50,57 @@ const PRIORITIES = [
 
 const ERROR_PATTERN = String.raw`\b(error|panic|fatal|exception)\b`;
 
-const PRESETS: { id: string; label: string; icon: React.ReactNode; spec: () => RuleSpec }[] = [
-  {
-    id: "offline",
-    label: "A machine goes offline",
-    icon: <Server className="size-3.5" />,
-    spec: () => ({
-      name: "Machine offline",
-      enabled: true,
-      priority: 5,
-      machines: null,
-      containers: null,
-      kind: { type: "machineOffline", afterSecs: 120, recovery: true },
-    }),
-  },
-  {
-    id: "crash",
-    label: "A container crashes",
-    icon: <Container className="size-3.5" />,
-    spec: () => ({
-      name: "Container crashed",
-      enabled: true,
-      priority: 4,
-      machines: null,
-      containers: null,
-      kind: { type: "container", stopped: true, onlyFailures: true, unhealthy: true, restarting: true, recovery: true },
-    }),
-  },
-  {
-    id: "errors",
-    label: "Errors in the logs",
-    icon: <FileSearch className="size-3.5" />,
-    spec: () => ({
-      name: "Errors",
-      enabled: true,
-      priority: 3,
-      machines: null,
-      containers: null,
-      kind: {
-        type: "log",
-        filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: false, exclude: "", streams: "any" },
-        cooldownSecs: 600,
-        includeLine: true,
-      },
-    }),
-  },
+type KindType = RuleKind["type"];
+
+/** A new rule of each type, as the type switch in the dialog starts it. */
+const DEFAULTS: Record<KindType, () => { name: string; priority: number; kind: RuleKind }> = {
+  machineOffline: () => ({
+    name: "Machine offline",
+    priority: 5,
+    kind: { type: "machineOffline", afterSecs: 120, recovery: true },
+  }),
+  container: () => ({
+    name: "Container crashed",
+    priority: 4,
+    kind: { type: "container", stopped: true, onlyFailures: true, unhealthy: true, restarting: true, recovery: true },
+  }),
+  log: () => ({
+    name: "Errors",
+    priority: 3,
+    kind: {
+      type: "log",
+      filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: false, exclude: "", streams: "any" },
+      cooldownSecs: 600,
+      includeLine: true,
+    },
+  }),
+};
+
+function newRule(type: KindType, patch?: Partial<RuleSpec>): RuleSpec {
+  return { enabled: true, machines: null, containers: null, ...DEFAULTS[type](), ...patch };
+}
+
+const KIND_ICON: Record<KindType, typeof Server> = {
+  machineOffline: Server,
+  container: Container,
+  log: FileSearch,
+};
+
+const PRESETS: { id: string; label: string; icon: ReactNode; spec: () => RuleSpec }[] = [
+  { id: "offline", label: "A machine goes offline", icon: <Server className="size-3.5" />, spec: () => newRule("machineOffline") },
+  { id: "crash", label: "A container crashes", icon: <Container className="size-3.5" />, spec: () => newRule("container") },
+  { id: "errors", label: "Errors in the logs", icon: <FileSearch className="size-3.5" />, spec: () => newRule("log") },
   {
     id: "text",
     label: "A log line contains…",
-    icon: <FileSearch className="size-3.5" />,
-    spec: () => ({
-      name: "",
-      enabled: true,
-      priority: 3,
-      machines: null,
-      containers: null,
-      kind: {
-        type: "log",
-        filter: { pattern: "", regex: false, caseSensitive: false, exclude: "", streams: "any" },
-        cooldownSecs: 300,
-        includeLine: true,
-      },
-    }),
+    icon: <Plus className="size-3.5" />,
+    spec: () => {
+      const r = newRule("log", { name: "" });
+      if (r.kind.type === "log") {
+        r.kind = { ...r.kind, filter: { ...r.kind.filter, pattern: "", regex: false }, cooldownSecs: 300 };
+      }
+      return r;
+    },
   },
 ];
 
@@ -107,87 +112,139 @@ function secs(n: number): string {
   return `${Math.round(n / 86400)} d`;
 }
 
-function kindSummary(k: RuleKind): string {
+function kindSummary(k: RuleKind): ReactNode {
   switch (k.type) {
     case "machineOffline":
-      return `Offline for ${secs(k.afterSecs)}${k.recovery ? ", and back" : ""}`;
+      return `Unreachable ${k.afterSecs === 0 ? "at all" : `for ${secs(k.afterSecs)}`}${k.recovery ? ", and when it's back" : ""}`;
     case "container": {
       const what = [
         k.stopped && (k.onlyFailures ? "crashes" : "stops"),
         k.restarting && "restarts",
         k.unhealthy && "turns unhealthy",
-      ].filter(Boolean);
-      return `Container ${what.join(", ")}${k.recovery ? ", and recovers" : ""}`;
+      ].filter(Boolean) as string[];
+      const list = what.length > 1 ? `${what.slice(0, -1).join(", ")} or ${what[what.length - 1]}` : what[0];
+      return `A container ${list}${k.recovery ? ", and when it recovers" : ""}`;
     }
     case "log": {
       const f = k.filter;
       const stream = f.streams === "any" ? "" : ` on ${f.streams}`;
-      return `${f.regex ? "Matches" : "Contains"} ${f.pattern}${stream} · quiet for ${secs(k.cooldownSecs)}`;
+      return (
+        <>
+          {f.regex ? "A line matches " : "A line contains "}
+          <code className="font-mono text-fg-muted">{f.pattern}</code>
+          {stream} · then quiet for {secs(k.cooldownSecs)}
+        </>
+      );
     }
   }
+}
+
+function priorityTone(p: number) {
+  return p >= 5 ? "bad" : p >= 4 ? "warn" : "neutral";
+}
+
+/** Why the rules don't fire, if they don't. */
+function inactiveReason(s: NotificationSettings): string | null {
+  if (!s.available) return "Notifications are off on this server, so these rules don't fire.";
+  if (!s.token) return "Connect a Switchboard source above: until then these rules don't fire.";
+  if (!s.enabled) return "Sending is switched off above, so these rules don't fire.";
+  return null;
 }
 
 export function Notifications() {
   const [settings, setSettings] = useState<NotificationSettings | null>(null);
   const [history, setHistory] = useState<SentNotification[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ id: number | null; spec: RuleSpec } | null>(null);
   const [deleting, setDeleting] = useState<{ id: number; name: string } | null>(null);
+  const [busyRule, setBusyRule] = useState<number | null>(null);
   const machines = useMachines();
 
-  const load = useCallback(() => {
-    api
-      .notifications()
-      .then(setSettings)
-      .catch((e) => setError(e.message));
+  const loadHistory = useCallback(() => {
     api
       .notificationHistory()
       .then(setHistory)
-      .catch(() => setHistory([]));
+      .catch(() => setHistory((h) => h ?? []));
   }, []);
+  const load = useCallback(() => {
+    api
+      .notifications()
+      .then((s) => {
+        setSettings(s);
+        setLoadError(null);
+      })
+      .catch((e) => setLoadError(e.message));
+    loadHistory();
+  }, [loadHistory]);
   useEffect(load, [load]);
-
-  const run = async (fn: () => Promise<unknown>) => {
-    setError(null);
-    try {
-      await fn();
-      load();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
+  // What is sent arrives from the server on its own.
+  useEffect(() => {
+    const t = setInterval(() => document.visibilityState === "visible" && loadHistory(), 15_000);
+    return () => clearInterval(t);
+  }, [loadHistory]);
 
   if (!settings)
-    return error ? (
-      <ErrorNote error={error} />
+    return loadError ? (
+      <ErrorNote error={loadError} />
     ) : (
       <div className="flex justify-center py-12">
         <Spinner />
       </div>
     );
 
+  const setRule = (id: number, spec: RuleSpec) =>
+    setSettings((s) => s && { ...s, rules: s.rules.map((r) => (r.id === id ? { id, spec } : r)) });
+
+  const toggleRule = async (id: number, spec: RuleSpec, enabled: boolean) => {
+    setError(null);
+    setBusyRule(id);
+    setRule(id, { ...spec, enabled });
+    try {
+      await api.updateRule(id, { ...spec, enabled });
+    } catch (e) {
+      setRule(id, spec);
+      setError(`Couldn't turn "${spec.name}" ${enabled ? "on" : "off"}: ${(e as Error).message}`);
+    } finally {
+      setBusyRule(null);
+    }
+  };
+
+  const full = settings.rules.length >= settings.maxRules;
+  const inactive = inactiveReason(settings);
+  const ruleNames = new Map(settings.rules.map((r) => [r.id, r.spec?.name]));
+
   return (
     <div className="space-y-10">
       <Connection settings={settings} onChanged={load} />
-      <ErrorNote error={error} />
 
-      <div className="space-y-4">
+      <section className="space-y-4">
         <SectionHeader
           title="Rules"
-          description="What to be told about, where, and how loudly. Every rule has its own machines, containers and priority."
+          description="What to be told about, where, and how loudly. Each rule has its own machines, containers and priority."
         />
-        <div className="flex flex-wrap gap-2">
-          {PRESETS.map((p) => (
-            <Button
-              key={p.id}
-              icon={p.id === "text" ? <Plus className="size-3.5" /> : p.icon}
-              onClick={() => setEditing({ id: null, spec: p.spec() })}
-              disabled={settings.rules.length >= settings.maxRules}
-            >
-              {p.label}
-            </Button>
-          ))}
+        <div className="space-y-2">
+          <div className="text-xs font-medium text-fg-muted">New rule</div>
+          <div className="flex flex-wrap gap-2">
+            {PRESETS.map((p) => (
+              <Button key={p.id} icon={p.icon} onClick={() => setEditing({ id: null, spec: p.spec() })} disabled={full}>
+                {p.label}
+              </Button>
+            ))}
+          </div>
+          {full && (
+            <p className="text-xs text-fg-faint">
+              That's the most rules there can be ({settings.maxRules}). Delete one to add another.
+            </p>
+          )}
         </div>
+        {inactive && settings.rules.length > 0 && (
+          <div className="flex items-start gap-2.5 rounded-md border border-warn/30 bg-warn/5 px-3.5 py-2.5 text-[13px] text-fg-muted">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warn" />
+            {inactive}
+          </div>
+        )}
+        <ErrorNote error={error} />
         <Card className="overflow-hidden">
           {settings.rules.length === 0 ? (
             <EmptyState icon={<Bell className="size-5" />} title="No rules yet">
@@ -201,12 +258,14 @@ export function Notifications() {
                     key={id}
                     spec={spec}
                     machines={machines}
-                    onToggle={(enabled) => run(() => api.updateRule(id, { ...spec, enabled }))}
+                    busy={busyRule === id}
+                    onToggle={(enabled) => toggleRule(id, spec, enabled)}
                     onEdit={() => setEditing({ id, spec })}
                     onDelete={() => setDeleting({ id, name: spec.name })}
                   />
                 ) : (
-                  <li key={id} className="flex items-center gap-3 px-4 py-3">
+                  <li key={id} className="flex items-center gap-3 px-5 py-3.5">
+                    <AlertTriangle className="size-4 shrink-0 text-warn" />
                     <span className="flex-1 text-[13px] text-fg-muted">
                       Rule {id} was saved by a newer release and can't be read here. It never fires.
                     </span>
@@ -223,16 +282,17 @@ export function Notifications() {
             </ul>
           )}
         </Card>
-        <p className="text-xs leading-relaxed text-fg-faint">
+        <p className="max-w-2xl text-xs leading-relaxed text-fg-faint">
           Machines and containers are checked at every poll, whether anyone has this page open or not. For log rules,
           Driftwatch follows the logs of the running containers they cover, and only while notifications are on.
         </p>
-      </div>
+      </section>
 
-      <History history={history} />
+      <History history={history} ruleNames={ruleNames} onRefresh={loadHistory} />
 
       {editing && (
         <RuleDialog
+          key={editing.id ?? "new"}
           initial={editing.spec}
           isNew={editing.id === null}
           machines={machines}
@@ -246,7 +306,12 @@ export function Notifications() {
         />
       )}
       {deleting && (
-        <Modal open onClose={() => setDeleting(null)} title={`Delete "${deleting.name}"?`}>
+        <Modal
+          open
+          onClose={() => setDeleting(null)}
+          title={`Delete "${deleting.name}"?`}
+          description="It stops at once. Notifications it already sent stay in the history."
+        >
           <ModalActions>
             <Button variant="ghost" onClick={() => setDeleting(null)}>
               Cancel
@@ -254,10 +319,16 @@ export function Notifications() {
             <Button
               variant="danger"
               icon={<Trash2 className="size-3.5" />}
-              onClick={() => {
-                const id = deleting.id;
+              onClick={async () => {
+                const { id } = deleting;
                 setDeleting(null);
-                run(() => api.deleteRule(id));
+                setError(null);
+                try {
+                  await api.deleteRule(id);
+                } catch (e) {
+                  setError((e as Error).message);
+                }
+                load();
               }}
             >
               Delete rule
@@ -271,11 +342,23 @@ export function Notifications() {
 
 function Connection({ settings, onChanged }: { settings: NotificationSettings; onChanged: () => void }) {
   const [token, setToken] = useState("");
+  const [replacing, setReplacing] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  // The switches move at once; the server's answer settles them.
+  const [enabled, setEnabled] = useState(settings.enabled);
+  const [link, setLink] = useState(settings.link);
+  useEffect(() => setEnabled(settings.enabled), [settings.enabled]);
+  useEffect(() => setLink(settings.link), [settings.link]);
+  useEffect(() => {
+    if (!note) return;
+    const t = setTimeout(() => setNote(null), 6000);
+    return () => clearTimeout(t);
+  }, [note]);
 
-  const run = async (what: string, fn: () => Promise<unknown>, done?: string) => {
+  const run = async (what: string, fn: () => Promise<unknown>, done?: string, undo?: () => void) => {
     setBusy(what);
     setError(null);
     setNote(null);
@@ -284,41 +367,48 @@ function Connection({ settings, onChanged }: { settings: NotificationSettings; o
       if (done) setNote(done);
       onChanged();
     } catch (e) {
+      undo?.();
       setError((e as Error).message);
     } finally {
       setBusy(null);
     }
   };
 
+  const connected = !!settings.token;
+  const showForm = !connected || replacing;
+
   return (
-    <div className="space-y-4">
+    <section className="space-y-4">
       <SectionHeader
         title="Switchboard"
         description="Driftwatch sends its notifications to a Switchboard source, which routes them on to Discord, your phone and so on."
       />
       {!settings.available ? (
-        <Card className="px-4 py-3 text-[13px] leading-relaxed text-fg-muted">
+        <Card className="px-5 py-4 text-[13px] leading-relaxed text-fg-muted">
           Notifications are off on this server. Set <Code>DRIFTWATCH_SWITCHBOARD_URL</Code> to Switchboard's address
           (such as <Code>http://switchboard:8080</Code>) in the control server's compose file, then come back here to
           add a source token.
         </Card>
       ) : (
         <Card className="divide-y divide-line">
-          <div className="flex flex-wrap items-center gap-3 px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-[13px] font-medium text-fg">
-                {settings.token ? (
-                  <>
-                    Connected <Badge tone="ok">sb_…{settings.token.hint}</Badge>
-                  </>
-                ) : (
-                  "Not connected"
-                )}
-              </div>
-              <div className="mt-0.5 break-all text-xs text-fg-faint">{settings.url}</div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-3 px-5 py-4">
+            <div
+              className={cx(
+                "flex size-8 shrink-0 items-center justify-center rounded-md border",
+                connected ? "border-ok/30 text-ok" : "border-line-strong text-fg-faint",
+              )}
+            >
+              {connected ? <CheckCircle2 className="size-4" /> : <Unplug className="size-4" />}
             </div>
-            {settings.token && (
-              <>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-fg">
+                {connected ? "Connected" : "Not connected"}
+                {settings.token && <Badge className="font-mono">sb_…{settings.token.hint}</Badge>}
+              </div>
+              <div className="mt-0.5 break-all font-mono text-xs text-fg-faint">{settings.url}</div>
+            </div>
+            {connected && (
+              <div className="flex flex-wrap gap-2">
                 <Button
                   icon={<Send className="size-3.5" />}
                   loading={busy === "test"}
@@ -326,60 +416,93 @@ function Connection({ settings, onChanged }: { settings: NotificationSettings; o
                 >
                   Send a test
                 </Button>
+                {!replacing && (
+                  <Button variant="ghost" icon={<KeyRound className="size-3.5" />} onClick={() => setReplacing(true)}>
+                    Replace token
+                  </Button>
+                )}
                 <Button
                   variant="ghost"
                   icon={<Unplug className="size-3.5" />}
                   loading={busy === "disconnect"}
-                  onClick={() => run("disconnect", api.removeSwitchboardToken)}
+                  onClick={() => setDisconnecting(true)}
                 >
                   Disconnect
                 </Button>
-              </>
+              </div>
             )}
           </div>
-          <form
-            className="flex flex-wrap items-end gap-2 px-4 py-3"
-            onSubmit={(e) => {
-              e.preventDefault();
-              run(
-                "connect",
-                async () => {
-                  await api.setSwitchboardToken(token);
-                  setToken("");
-                },
-                "Connected: Switchboard took the hello message.",
-              );
-            }}
-          >
-            <div className="min-w-[16rem] flex-1">
+          {showForm && (
+            <form
+              className="px-5 py-4"
+              onSubmit={(e) => {
+                e.preventDefault();
+                run(
+                  "connect",
+                  async () => {
+                    await api.setSwitchboardToken(token);
+                    setToken("");
+                    setReplacing(false);
+                  },
+                  "Connected: Switchboard took the hello message.",
+                );
+              }}
+            >
               <Field
-                label={settings.token ? "Replace the token" : "Source token"}
+                label={connected ? "New source token" : "Source token"}
                 hint="In Switchboard, add a source for Driftwatch, save the graph and make a token. It is stored here and never shown again."
               >
-                <Input
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="sb_…"
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                />
+                <div className="flex flex-wrap gap-2">
+                  <Input
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoFocus={replacing}
+                    placeholder="sb_…"
+                    className="min-w-[14rem] flex-1 [&_input]:font-mono"
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                  />
+                  <Button type="submit" variant="primary" loading={busy === "connect"} disabled={!token.trim()}>
+                    {connected ? "Replace" : "Connect"}
+                  </Button>
+                  {replacing && (
+                    <Button
+                      variant="ghost"
+                      onClick={() => {
+                        setReplacing(false);
+                        setToken("");
+                      }}
+                    >
+                      Cancel
+                    </Button>
+                  )}
+                </div>
               </Field>
-            </div>
-            <Button type="submit" variant="primary" loading={busy === "connect"} disabled={!token.trim()}>
-              Connect
-            </Button>
-          </form>
-          <div className="space-y-3 px-4 py-3">
+            </form>
+          )}
+          <div className="space-y-4 px-5 py-4">
             <Toggle
-              checked={settings.enabled}
-              onChange={(enabled) => run("enabled", () => api.updateNotificationSettings({ enabled }))}
+              checked={enabled}
+              disabled={!connected || busy === "enabled"}
+              onChange={(v) => {
+                setEnabled(v);
+                run("enabled", () => api.updateNotificationSettings({ enabled: v }), undefined, () => setEnabled(!v));
+              }}
               label="Send notifications"
-              hint="Off: nothing is looked at or sent, and the token and rules stay as they are."
+              hint={
+                connected
+                  ? "Off: nothing is looked at or sent, and the token and rules stay as they are."
+                  : "Connect a source first."
+              }
             />
             <Toggle
-              checked={settings.link}
-              onChange={(link) => run("link", () => api.updateNotificationSettings({ link }))}
+              checked={link}
+              disabled={!connected || busy === "link"}
+              onChange={(v) => {
+                setLink(v);
+                run("link", () => api.updateNotificationSettings({ link: v }), undefined, () => setLink(!v));
+              }}
               label="Link to Driftwatch"
               hint="Each notification links to the machine or container's page here."
             />
@@ -387,52 +510,92 @@ function Connection({ settings, onChanged }: { settings: NotificationSettings; o
         </Card>
       )}
       <ErrorNote error={error} />
-      {note && <p className="text-[13px] text-ok">{note}</p>}
-    </div>
+      {note && (
+        <p className="flex items-center gap-1.5 text-[13px] text-ok">
+          <CheckCircle2 className="size-3.5" />
+          {note}
+        </p>
+      )}
+      {disconnecting && (
+        <Modal
+          open
+          onClose={() => setDisconnecting(false)}
+          title="Disconnect from Switchboard?"
+          description="Nothing is sent until a token is added again. The token can't be shown again, so you'll need it from Switchboard (or a new one). The rules stay."
+        >
+          <ModalActions>
+            <Button variant="ghost" onClick={() => setDisconnecting(false)}>
+              Cancel
+            </Button>
+            <Button
+              variant="danger"
+              icon={<Unplug className="size-3.5" />}
+              onClick={() => {
+                setDisconnecting(false);
+                setReplacing(false);
+                run("disconnect", api.removeSwitchboardToken);
+              }}
+            >
+              Disconnect
+            </Button>
+          </ModalActions>
+        </Modal>
+      )}
+    </section>
   );
 }
 
 function RuleRow({
   spec,
   machines,
+  busy,
   onToggle,
   onEdit,
   onDelete,
 }: {
   spec: RuleSpec;
   machines: Machine[] | null;
+  busy: boolean;
   onToggle: (enabled: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
 }) {
   const scope = scopeSummary(spec.machines, spec.containers, machines);
-  const Icon = spec.kind.type === "machineOffline" ? Server : spec.kind.type === "container" ? Container : FileSearch;
+  const Icon = KIND_ICON[spec.kind.type];
   return (
-    <li className="flex items-center gap-3 px-4 py-3">
-      <Icon className={spec.enabled ? "size-4 shrink-0 text-fg-faint" : "size-4 shrink-0 text-fg-faint opacity-40"} />
-      <div className={spec.enabled ? "min-w-0 flex-1" : "min-w-0 flex-1 opacity-50"}>
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="truncate text-[13px] font-medium text-fg">{spec.name}</span>
-          <Badge tone={spec.priority >= 5 ? "bad" : spec.priority >= 4 ? "warn" : "neutral"}>P{spec.priority}</Badge>
+    <li className="group flex items-center gap-4 px-5 py-3.5">
+      <Icon className={cx("size-4 shrink-0 text-fg-faint", !spec.enabled && "opacity-40")} />
+      <button
+        type="button"
+        onClick={onEdit}
+        className={cx("min-w-0 flex-1 rounded text-left", !spec.enabled && "opacity-50")}
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[13px] font-medium text-fg group-hover:underline">{spec.name}</span>
+          <Badge tone={priorityTone(spec.priority)}>P{spec.priority}</Badge>
           {!spec.enabled && <Badge>Off</Badge>}
         </div>
-        <div className="mt-0.5 truncate text-xs text-fg-faint" title={kindSummary(spec.kind)}>
-          {kindSummary(spec.kind)}
-        </div>
+        <div className="mt-1 truncate text-xs text-fg-faint">{kindSummary(spec.kind)}</div>
         <div className="mt-0.5 truncate text-xs text-fg-faint">
           {scope.machines}
           {spec.kind.type !== "machineOffline" && <> · {scope.containers}</>}
         </div>
+      </button>
+      <div className="flex shrink-0 items-center gap-1">
+        <Switch
+          checked={spec.enabled}
+          disabled={busy}
+          onChange={onToggle}
+          label={spec.enabled ? `Turn "${spec.name}" off` : `Turn "${spec.name}" on`}
+          className="mr-2"
+        />
+        <IconButton label="Edit" onClick={onEdit}>
+          <Pencil className="size-3.5" />
+        </IconButton>
+        <IconButton label="Delete" onClick={onDelete} className="hover:!text-bad">
+          <Trash2 className="size-3.5" />
+        </IconButton>
       </div>
-      <IconButton label={spec.enabled ? "Turn off" : "Turn on"} onClick={() => onToggle(!spec.enabled)}>
-        {spec.enabled ? <Bell className="size-3.5" /> : <BellOff className="size-3.5" />}
-      </IconButton>
-      <IconButton label="Edit" onClick={onEdit}>
-        <Pencil className="size-3.5" />
-      </IconButton>
-      <IconButton label="Delete" onClick={onDelete} className="hover:!text-bad">
-        <Trash2 className="size-3.5" />
-      </IconButton>
     </li>
   );
 }
@@ -442,6 +605,28 @@ const COOLDOWNS = [10, 60, 300, 600, 900, 3600, 21600, 86400];
 
 function choices(list: number[], current: number) {
   return [...new Set([...list, current])].sort((a, b) => a - b);
+}
+
+const TYPES: { value: KindType; title: string; hint: string }[] = [
+  { value: "machineOffline", title: "A machine is offline", hint: "Driftwatch can't reach it" },
+  { value: "container", title: "A container changes", hint: "Stops, restarts, unhealthy" },
+  { value: "log", title: "A log line matches", hint: "Text or a regex" },
+];
+
+/** What keeps the rule from being saved, in words, if anything. */
+function problem(spec: RuleSpec): string | null {
+  if (!spec.name.trim()) return "Give the rule a name.";
+  const k = spec.kind;
+  if (k.type === "container" && !(k.stopped || k.restarting || k.unhealthy))
+    return "Choose what to be told about: it stops, restarts, or its health check fails.";
+  if (k.type === "log" && !k.filter.pattern.trim()) return "Give the text or pattern to look for.";
+  if (!scopeOk(spec.machines)) return "Choose at least one machine, or all of them.";
+  if (k.type !== "machineOffline") {
+    if (!scopeOk(spec.containers)) return "Give at least one container name, or choose all of them.";
+    if (spec.containers?.some((p) => !validPattern(p)))
+      return "Container patterns may only hold letters, digits, _ . - and the wildcards * ?";
+  }
+  return null;
 }
 
 function RuleDialog({
@@ -464,41 +649,65 @@ function RuleDialog({
   const setKind = (k: RuleKind) => set({ kind: k });
   const k = spec.kind;
 
-  const changeType = (type: RuleKind["type"]) => {
+  const changeType = (type: KindType) => {
     if (type === k.type) return;
-    const preset = PRESETS.find((p) => p.spec().kind.type === type)!.spec();
-    set({ kind: preset.kind, containers: type === "machineOffline" ? null : spec.containers });
+    const was = DEFAULTS[k.type]();
+    const next = DEFAULTS[type]();
+    setSpec((s) => ({
+      ...s,
+      kind: next.kind,
+      // A name and priority still as the old type started them follow the type.
+      name: !s.name.trim() || s.name === was.name ? next.name : s.name,
+      priority: s.priority === was.priority ? next.priority : s.priority,
+      containers: type === "machineOffline" ? null : s.containers,
+    }));
+    setError(null);
   };
+
+  const dirty = JSON.stringify(spec) !== JSON.stringify(initial);
 
   return (
     <Modal
       open
       wide
+      persistent={dirty}
       onClose={onClose}
       title={isNew ? "New notification rule" : `Edit "${initial.name}"`}
       description="Notifications go to your Switchboard source, which decides where they end up."
     >
       <form
-        className="space-y-5"
+        className="space-y-6"
+        noValidate
         onSubmit={async (e) => {
           e.preventDefault();
+          const p = problem(spec);
+          if (p) {
+            setError(p);
+            return;
+          }
           setSaving(true);
           setError(null);
           try {
-            await onSave(spec);
+            await onSave({ ...spec, name: spec.name.trim() });
           } catch (err) {
             setError((err as Error).message);
             setSaving(false);
           }
         }}
       >
-        <div className="grid gap-4 sm:grid-cols-[1fr_auto]">
-          <Field label="Name" hint="The notification's title starts with it, for log rules.">
-            <Input value={spec.name} autoFocus={isNew} maxLength={64} onChange={(e) => set({ name: e.target.value })} />
+        <div className="grid gap-4 sm:grid-cols-[1fr_11rem]">
+          <Field label="Name" hint={k.type === "log" ? "Notification titles start with it." : undefined}>
+            <Input
+              value={spec.name}
+              autoFocus={isNew}
+              maxLength={64}
+              placeholder={k.type === "log" ? "Payment errors" : undefined}
+              onChange={(e) => set({ name: e.target.value })}
+            />
           </Field>
           <Field label="Priority" hint="Switchboard's 1 to 5.">
             <Select
-              className="h-8 text-[13px]"
+              className="h-8 w-full text-[13px]"
               value={spec.priority}
               onChange={(e) => set({ priority: Number(e.target.value) })}
             >
@@ -511,149 +720,182 @@ function RuleDialog({
           </Field>
         </div>
 
-        <Field label="When">
-          <Segmented
-            value={k.type}
-            onChange={changeType}
-            items={[
-              { value: "machineOffline", label: "A machine is offline" },
-              { value: "container", label: "A container changes state" },
-              { value: "log", label: "A log line matches" },
-            ]}
-          />
+        <Field group label="When">
+          <div className="grid gap-2 sm:grid-cols-3">
+            {TYPES.map((t) => {
+              const Icon = KIND_ICON[t.value];
+              const on = k.type === t.value;
+              return (
+                <button
+                  key={t.value}
+                  type="button"
+                  aria-pressed={on}
+                  onClick={() => changeType(t.value)}
+                  className={cx(
+                    "flex items-start gap-2.5 rounded-md border px-3 py-2.5 text-left transition-colors duration-100",
+                    on ? "border-accent bg-accent-soft" : "border-line-strong hover:bg-hover",
+                  )}
+                >
+                  <Icon className={cx("mt-0.5 size-3.5 shrink-0", on ? "text-accent" : "text-fg-faint")} />
+                  <span className="min-w-0">
+                    <span className="block text-[13px] font-medium text-fg">{t.title}</span>
+                    <span className="block text-xs text-fg-faint">{t.hint}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="mt-3 rounded-md border border-line bg-panel p-4">
+            {k.type === "machineOffline" && (
+              <div className="space-y-4">
+                <Field
+                  label="After it has been unreachable for"
+                  hint="So a short blip says nothing."
+                >
+                  <Select
+                    className="h-8 w-40 text-[13px]"
+                    value={k.afterSecs}
+                    onChange={(e) => setKind({ ...k, afterSecs: Number(e.target.value) })}
+                  >
+                    {choices(WAITS, k.afterSecs).map((s) => (
+                      <option key={s} value={s}>
+                        {secs(s)}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Checkbox
+                  checked={k.recovery}
+                  onChange={(recovery) => setKind({ ...k, recovery })}
+                  label="Also when it is back online"
+                />
+              </div>
+            )}
+
+            {k.type === "container" && (
+              <div className="space-y-3">
+                <Checkbox checked={k.stopped} onChange={(stopped) => setKind({ ...k, stopped })} label="It stops" />
+                <div className="pl-6">
+                  <Checkbox
+                    checked={k.stopped && k.onlyFailures}
+                    disabled={!k.stopped}
+                    onChange={(onlyFailures) => setKind({ ...k, onlyFailures })}
+                    label="Only when it fails"
+                    hint="Exit codes 0 and 143 (a clean stop, as from docker stop or a redeploy) don't count. 137 does: it is a kill, also by the out-of-memory killer."
+                  />
+                </div>
+                <Checkbox
+                  checked={k.restarting}
+                  onChange={(restarting) => setKind({ ...k, restarting })}
+                  label="It restarts"
+                  hint="Docker is restarting it, or it restarted since the last poll."
+                />
+                <Checkbox
+                  checked={k.unhealthy}
+                  onChange={(unhealthy) => setKind({ ...k, unhealthy })}
+                  label="Its health check fails"
+                />
+                <div className="border-t border-line pt-3">
+                  <Checkbox
+                    checked={k.recovery}
+                    onChange={(recovery) => setKind({ ...k, recovery })}
+                    label="Also when it runs well again"
+                    hint="After a minute up (and not unhealthy). Until then the rule doesn't repeat itself for that container."
+                  />
+                </div>
+              </div>
+            )}
+
+            {k.type === "log" && (
+              <div className="space-y-4">
+                <Field
+                  label={k.filter.regex ? "Regular expression" : "Text"}
+                  hint={
+                    k.filter.regex ? (
+                      <>
+                        Rust regex syntax, such as <Code>{String.raw`\b(error|panic)\b`}</Code>.
+                      </>
+                    ) : (
+                      "Found anywhere in the line, as typed."
+                    )
+                  }
+                >
+                  <Input
+                    className="[&_input]:font-mono"
+                    value={k.filter.pattern}
+                    spellCheck={false}
+                    autoFocus={isNew && !k.filter.pattern && !!spec.name}
+                    placeholder={k.filter.regex ? String.raw`\btimeout\b` : "connection refused"}
+                    onChange={(e) => setKind({ ...k, filter: { ...k.filter, pattern: e.target.value } })}
+                  />
+                </Field>
+                <div className="flex flex-wrap gap-x-6 gap-y-2">
+                  <Checkbox
+                    checked={k.filter.regex}
+                    onChange={(regex) => setKind({ ...k, filter: { ...k.filter, regex } })}
+                    label="Regular expression"
+                  />
+                  <Checkbox
+                    checked={k.filter.caseSensitive}
+                    onChange={(caseSensitive) => setKind({ ...k, filter: { ...k.filter, caseSensitive } })}
+                    label="Match case"
+                  />
+                </div>
+                <Field
+                  label="Except lines with"
+                  hint={`Optional. Lines that also ${k.filter.regex ? "match" : "contain"} this are skipped.`}
+                >
+                  <Input
+                    className="[&_input]:font-mono"
+                    value={k.filter.exclude}
+                    spellCheck={false}
+                    onChange={(e) => setKind({ ...k, filter: { ...k.filter, exclude: e.target.value } })}
+                  />
+                </Field>
+                <div className="flex flex-wrap gap-x-6 gap-y-4">
+                  <Field group label="Output">
+                    <Segmented
+                      className="h-8"
+                      value={k.filter.streams}
+                      onChange={(streams) => setKind({ ...k, filter: { ...k.filter, streams } })}
+                      items={[
+                        { value: "any", label: "Both" },
+                        { value: "stdout", label: "stdout" },
+                        { value: "stderr", label: "stderr" },
+                      ]}
+                    />
+                  </Field>
+                  <Field label="Then quiet for">
+                    <Select
+                      className="h-8 w-32 text-[13px]"
+                      value={k.cooldownSecs}
+                      onChange={(e) => setKind({ ...k, cooldownSecs: Number(e.target.value) })}
+                    >
+                      {choices(COOLDOWNS, k.cooldownSecs).map((s) => (
+                        <option key={s} value={s}>
+                          {secs(s)}
+                        </option>
+                      ))}
+                    </Select>
+                  </Field>
+                </div>
+                <p className="-mt-1 text-xs leading-relaxed text-fg-faint">
+                  After a notification, more matches in the same container are counted for this long and sent as one.
+                </p>
+                <div className="border-t border-line pt-4">
+                  <Checkbox
+                    checked={k.includeLine}
+                    onChange={(includeLine) => setKind({ ...k, includeLine })}
+                    label="Put the line in the notification"
+                    hint="Turn off if logs may hold secrets: notifications are kept by Switchboard and shown wherever it sends them."
+                  />
+                </div>
+              </div>
+            )}
+          </div>
         </Field>
 
-        {k.type === "machineOffline" && (
-          <div className="space-y-3 rounded-md border border-line p-3">
-            <Field label="Wait" hint="How long Driftwatch must fail to reach it first, so a short blip says nothing.">
-              <Select
-                className="h-8 w-40 text-[13px]"
-                value={k.afterSecs}
-                onChange={(e) => setKind({ ...k, afterSecs: Number(e.target.value) })}
-              >
-                {choices(WAITS, k.afterSecs).map((s) => (
-                  <option key={s} value={s}>
-                    {secs(s)}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Checkbox
-              checked={k.recovery}
-              onChange={(recovery) => setKind({ ...k, recovery })}
-              label="Also when it is back online"
-            />
-          </div>
-        )}
-
-        {k.type === "container" && (
-          <div className="space-y-2.5 rounded-md border border-line p-3">
-            <Checkbox checked={k.stopped} onChange={(stopped) => setKind({ ...k, stopped })} label="It stops" />
-            <div className="pl-6">
-              <Checkbox
-                checked={k.onlyFailures}
-                disabled={!k.stopped}
-                onChange={(onlyFailures) => setKind({ ...k, onlyFailures })}
-                label="Only when it fails"
-                hint="Exit codes 0 and 143 (a clean stop, as from docker stop or a redeploy) don't count. 137 does: it is a kill, also by the out-of-memory killer."
-              />
-            </div>
-            <Checkbox
-              checked={k.restarting}
-              onChange={(restarting) => setKind({ ...k, restarting })}
-              label="It restarts"
-              hint="Docker is restarting it, or it restarted since the last poll."
-            />
-            <Checkbox
-              checked={k.unhealthy}
-              onChange={(unhealthy) => setKind({ ...k, unhealthy })}
-              label="Its health check fails"
-            />
-            <Checkbox
-              checked={k.recovery}
-              onChange={(recovery) => setKind({ ...k, recovery })}
-              label="Also when it runs well again"
-              hint="After a minute up (and not unhealthy). Until then the rule doesn't repeat itself for that container."
-            />
-          </div>
-        )}
-
-        {k.type === "log" && (
-          <div className="space-y-4 rounded-md border border-line p-3">
-            <Field
-              label={k.filter.regex ? "Regular expression" : "Text"}
-              hint={
-                k.filter.regex
-                  ? "Rust regex syntax, such as \\b(error|panic)\\b."
-                  : "Found anywhere in the line, as typed."
-              }
-            >
-              <Input
-                className="font-mono"
-                value={k.filter.pattern}
-                spellCheck={false}
-                onChange={(e) => setKind({ ...k, filter: { ...k.filter, pattern: e.target.value } })}
-              />
-            </Field>
-            <div className="flex flex-wrap gap-x-6 gap-y-2">
-              <Checkbox
-                checked={k.filter.regex}
-                onChange={(regex) => setKind({ ...k, filter: { ...k.filter, regex } })}
-                label="Regular expression"
-              />
-              <Checkbox
-                checked={k.filter.caseSensitive}
-                onChange={(caseSensitive) => setKind({ ...k, filter: { ...k.filter, caseSensitive } })}
-                label="Match case"
-              />
-            </div>
-            <Field label="Except lines with" hint="Optional. Lines that also match this are skipped.">
-              <Input
-                className="font-mono"
-                value={k.filter.exclude}
-                spellCheck={false}
-                onChange={(e) => setKind({ ...k, filter: { ...k.filter, exclude: e.target.value } })}
-              />
-            </Field>
-            <div className="flex flex-wrap gap-6">
-              <Field label="Output">
-                <Segmented
-                  value={k.filter.streams}
-                  onChange={(streams) => setKind({ ...k, filter: { ...k.filter, streams } })}
-                  items={[
-                    { value: "any", label: "Both" },
-                    { value: "stdout", label: "stdout" },
-                    { value: "stderr", label: "stderr" },
-                  ]}
-                />
-              </Field>
-              <Field label="Then quiet for">
-                <Select
-                  className="h-7 w-32"
-                  value={k.cooldownSecs}
-                  onChange={(e) => setKind({ ...k, cooldownSecs: Number(e.target.value) })}
-                >
-                  {choices(COOLDOWNS, k.cooldownSecs).map((s) => (
-                    <option key={s} value={s}>
-                      {secs(s)}
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-            </div>
-            <p className="-mt-2 text-xs leading-relaxed text-fg-faint">
-              After a notification, more matches in the same container are counted for this long and sent as one.
-            </p>
-            <Checkbox
-              checked={k.includeLine}
-              onChange={(includeLine) => setKind({ ...k, includeLine })}
-              label="Put the line in the notification"
-              hint="Turn off if logs may hold secrets: notifications are kept by Switchboard and shown wherever it sends them."
-            />
-          </div>
-        )}
-
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid gap-5 sm:grid-cols-2">
           <MachineScope value={spec.machines} onChange={(machines) => set({ machines })} machines={machines} />
           {k.type !== "machineOffline" && (
             <ContainerScope
@@ -668,7 +910,7 @@ function RuleDialog({
         <Toggle checked={spec.enabled} onChange={(enabled) => set({ enabled })} label="Rule is on" />
         <ErrorNote error={error} />
         <ModalActions>
-          <Button type="button" variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
           <Button type="submit" variant="primary" loading={saving}>
@@ -680,38 +922,69 @@ function RuleDialog({
   );
 }
 
-function History({ history }: { history: SentNotification[] | null }) {
+function History({
+  history,
+  ruleNames,
+  onRefresh,
+}: {
+  history: SentNotification[] | null;
+  ruleNames: Map<number, string | undefined>;
+  onRefresh: () => void;
+}) {
   return (
-    <div className="space-y-4">
-      <SectionHeader title="Sent" description="The latest notifications, newest first." />
+    <section className="space-y-4">
+      <SectionHeader
+        title="Sent"
+        description="The latest notifications, newest first. Tests aren't listed."
+        actions={
+          <Button size="sm" variant="ghost" icon={<RefreshCw className="size-3.5" />} onClick={onRefresh}>
+            Refresh
+          </Button>
+        }
+      />
       <Card className="overflow-hidden">
         {history === null ? (
-          <div className="flex justify-center py-8">
+          <div className="flex justify-center py-10">
             <Spinner />
           </div>
         ) : history.length === 0 ? (
-          <EmptyState icon={<Send className="size-5" />} title="Nothing sent yet" />
+          <EmptyState icon={<Send className="size-5" />} title="Nothing sent yet">
+            What the rules send shows up here.
+          </EmptyState>
         ) : (
-          <ul className="max-h-[28rem] divide-y divide-line overflow-y-auto">
-            {history.map((n) => (
-              <li key={n.id} className="px-4 py-2.5">
-                <div className="flex items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{n.title}</span>
-                  <Badge tone={n.status === "sent" ? "ok" : n.status === "failed" ? "bad" : "neutral"}>
-                    {n.status === "failed" && n.code ? `failed: ${n.code}` : n.status}
-                  </Badge>
-                  <span className="shrink-0 text-xs text-fg-faint">{relativeTime(n.at)}</span>
-                </div>
-                {n.body && (
-                  <div className="mt-0.5 line-clamp-2 whitespace-pre-wrap break-all font-mono text-xs text-fg-muted">
-                    {n.body}
+          <ul className="max-h-[32rem] divide-y divide-line overflow-y-auto">
+            {history.map((n) => {
+              const rule = n.ruleId !== null ? ruleNames.get(n.ruleId) : undefined;
+              return (
+                <li key={n.id} className="px-5 py-3">
+                  <div className="flex items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg" title={n.title}>
+                      {n.title}
+                    </span>
+                    <Badge tone={priorityTone(n.priority)}>P{n.priority}</Badge>
+                    <Badge tone={n.status === "sent" ? "ok" : n.status === "failed" ? "bad" : "neutral"}>
+                      {n.status === "failed" && n.code ? `failed: ${n.code}` : n.status}
+                    </Badge>
+                    <span className="w-16 shrink-0 text-right text-xs text-fg-faint" title={formatDate(n.at)}>
+                      {relativeTime(n.at)}
+                    </span>
                   </div>
-                )}
-              </li>
-            ))}
+                  {n.body && (
+                    <div className="mt-1 line-clamp-3 whitespace-pre-wrap break-all font-mono text-xs leading-relaxed text-fg-muted">
+                      {n.body}
+                    </div>
+                  )}
+                  {n.ruleId !== null && (
+                    <div className="mt-1 text-xs text-fg-faint">
+                      {rule ? `Rule "${rule}"` : "A rule since deleted"}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </Card>
-    </div>
+    </section>
   );
 }

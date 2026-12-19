@@ -159,9 +159,12 @@ async fn machine_ids(app: &App) -> Vec<String> {
         .collect()
 }
 
-async fn checked(app: &App, spec: RuleSpec) -> ApiResult<String> {
+/// `also`: machine ids accepted besides those that exist.
+async fn checked(app: &App, spec: RuleSpec, also: Vec<String>) -> ApiResult<String> {
+    let mut known = machine_ids(app).await;
+    known.extend(also);
     let spec = spec
-        .validate(&machine_ids(app).await)
+        .validate(&known)
         .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
     serde_json::to_string(&spec).map_err(ApiError::internal)
 }
@@ -170,7 +173,7 @@ pub async fn create_rule(
     State(app): State<App>,
     Json(spec): Json<RuleSpec>,
 ) -> ApiResult<impl IntoResponse> {
-    let spec = checked(&app, spec).await?;
+    let spec = checked(&app, spec, Vec::new()).await?;
     let id = app
         .db
         .insert_notify_rule(&spec, MAX_RULES)?
@@ -189,7 +192,17 @@ pub async fn update_rule(
     Path(id): Path<i64>,
     Json(spec): Json<RuleSpec>,
 ) -> ApiResult<impl IntoResponse> {
-    let spec = checked(&app, spec).await?;
+    // A machine removed since keeps the rule saveable (say, to turn it off):
+    // it covers nothing, and the settings show it as removed.
+    let stored = app
+        .db
+        .notify_rules()?
+        .into_iter()
+        .find(|(i, _)| *i == id)
+        .and_then(|(_, s)| serde_json::from_str::<RuleSpec>(&s).ok())
+        .and_then(|s| s.machines)
+        .unwrap_or_default();
+    let spec = checked(&app, spec, stored).await?;
     if !app.db.update_notify_rule(id, &spec)? {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "rule not found"));
     }
@@ -349,6 +362,29 @@ mod tests {
         let (status, v) = body(e).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(v["error"], "unknown machine: elsewhere");
+
+        // A machine the rule already names may be gone: it still saves.
+        app.db
+            .update_notify_rule(
+                id,
+                &serde_json::to_string(&RuleSpec {
+                    machines: Some(vec!["removed".into()]),
+                    ..spec.clone()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let off = RuleSpec {
+            enabled: false,
+            machines: Some(vec!["removed".into()]),
+            ..spec.clone()
+        };
+        body(
+            update_rule(State(app.clone()), Path(id), Json(off))
+                .await
+                .unwrap(),
+        )
+        .await;
 
         body(delete_rule(State(app.clone()), Path(id)).await.unwrap()).await;
         assert!(app.notify.current().rules.is_empty());

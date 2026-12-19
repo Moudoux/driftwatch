@@ -254,7 +254,9 @@ impl Machine {
         }
         Box::pin(async_stream::stream! {
             let Target::Remote(client) = &self.target else { return };
-            let mut last_t: Option<i64> = since;
+            // `since` is inclusive, as for local machines; the agent is asked
+            // for what comes after the last line seen.
+            let mut last_t: Option<i64> = since.map(|t| t - 1);
             let started = crate::docker::now_micros();
             let mut first = true;
             let list = ids.join(",");

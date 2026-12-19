@@ -60,7 +60,7 @@ export function MachinePage({ m }: { m: Machine }) {
       <th
         key={by}
         aria-sort={active ? (sort.desc ? "descending" : "ascending") : undefined}
-        className={cx("px-4 py-2 font-medium", by === "name" ? "text-left" : "text-right")}
+        className={cx("px-4 py-2.5 font-medium first:pl-5 last:pr-5", by === "name" ? "text-left" : "text-right")}
       >
         <button
           type="button"
@@ -95,12 +95,12 @@ export function MachinePage({ m }: { m: Machine }) {
           )
         }
       />
-      <div className="space-y-5 px-5 py-6 sm:px-8">
+      <div className="space-y-5 px-5 pb-12 pt-6 sm:px-8">
         {!m.online && (
           <ErrorNote error={`${m.error ?? "Not reachable yet"} (last seen ${relativeTime(m.lastSeen)})`} />
         )}
         {m.online && (
-          <Card className="px-4 py-4 sm:px-5">
+          <Card className="px-5 py-4">
             <HostUsage m={m} />
           </Card>
         )}
@@ -133,7 +133,7 @@ export function MachinePage({ m }: { m: Machine }) {
 
 function Value({ top, bottom }: { top: React.ReactNode; bottom?: React.ReactNode }) {
   return (
-    <td className="whitespace-nowrap px-4 py-2 text-right align-top tabular-nums text-fg">
+    <td className="whitespace-nowrap px-4 py-2.5 text-right align-top tabular-nums text-fg last:pr-5">
       {top}
       <div className="text-xs text-fg-faint">{bottom}</div>
     </td>
@@ -146,7 +146,7 @@ function Row({ e: { c, s, size }, m }: { e: Entry; m: Machine }) {
   const h = health(c.status);
   return (
     <tr className="border-b border-line transition-colors duration-75 last:border-b-0 hover:bg-hover">
-      <td className="max-w-64 px-4 py-2 align-top">
+      <td className="max-w-64 py-2.5 pl-5 pr-4 align-top">
         <a
           href={href({ name: "container", machine: m.id, container: c.name })}
           title={`${c.name}\n${c.image}`}
