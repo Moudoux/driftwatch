@@ -16,17 +16,17 @@ clap = { version = "4.6.10", default-features = false, features = ["std", "color
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1.21", default-features = false, features = ["tokio", "server-auto", "service"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio", "server-auto", "service"] }
 # OpenID Connect ID token verification only (public keys), on aws-lc-rs.
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 # prctl(PR_SET_DUMPABLE) at startup. Already in the tree through tokio.
 libc = { version = "0.2.191", default-features = false }
 mime_guess = { version = "2.0.5", default-features = false }
-rand = { version = "0.10.4", default-features = false, features = ["std", "thread_rng"] }
+rand = { version = "0.10.5", default-features = false, features = ["std", "thread_rng"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "x509-parser", "pem", "aws_lc_rs"] }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 rust-embed = { version = "8.14.0", default-features = false }
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 # Parses passkeys stored by releases before webauthn-rs, with webauthn-rs's own
@@ -35,7 +35,7 @@ serde_cbor_2 = { version = "0.13.0", default-features = false, features = ["std"
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "formatting"] }
-tokio = { version = "1.54.1", default-features = false, features = ["full"] }
+tokio = { version = "1.54.2", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tokio-stream = { version = "0.1.19", default-features = false, features = ["time"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
@@ -43,14 +43,14 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 url = { version = "2.5.9", default-features = false, features = ["std", "serde"] }
 # Passkeys (WebAuthn). conditional-ui for the discoverable-credential sign-in
 # (empty allowCredentials) that the UI uses.
-webauthn-rs = { version = "0.6.2", default-features = false, features = ["conditional-ui"] }
+webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui"] }
 webpki-roots = { version = "1.0.12", default-features = false }
 x509-parser = { version = "0.18.1", default-features = false }
 
 [dev-dependencies]
 # Signing keys for the fake OpenID provider in the tests. Already in the tree
 # through rustls, so nothing new is built.
-aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 
 [profile.release]
 lto = "thin"

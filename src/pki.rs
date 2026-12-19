@@ -427,7 +427,9 @@ mod tests {
         let h = handshake(Arc::new(old_client), new_server, "legacy")
             .await
             .unwrap();
-        assert_eq!(h.server_group, NamedGroup::X25519);
+        // Since rustls 0.23.49 the server goes by its own ranking, which puts
+        // P-384 before X25519, not by the client's order.
+        assert_eq!(h.server_group, NamedGroup::secp384r1);
 
         // Updated control server, old agent.
         let verifier = WebPkiClientVerifier::builder_with_provider(
@@ -449,8 +451,8 @@ mod tests {
         let h = handshake(new_client, Arc::new(old_server), "legacy")
             .await
             .unwrap();
-        // rustls servers follow the client's order: after X25519MLKEM768 the
-        // aws-lc-rs defaults list P-384, so that is what an old agent agrees on.
+        // An old agent follows the client's order: after X25519MLKEM768 the
+        // aws-lc-rs defaults list P-384.
         assert_eq!(h.client_group, NamedGroup::secp384r1);
     }
 }

@@ -7,7 +7,7 @@
 # ---- web UI ----
 FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
-RUN npm install -g pnpm@12.20.0
+RUN npm install -g pnpm@12.29.0
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./

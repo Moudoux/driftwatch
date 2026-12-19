@@ -7,3 +7,5 @@ web/dist
 .env
 # Test fixtures: databases written by earlier releases.
 !src/control/testdata/**/*.db
+# pnpm puts its store here when it is sandboxed to this repo.
+.pnpm-store
