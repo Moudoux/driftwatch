@@ -185,7 +185,7 @@ impl RuleSpec {
                 if filter.pattern.trim().is_empty() {
                     bail!("give the text or pattern to look for");
                 }
-                LineFilter::new(filter)?;
+                filter.validate()?;
                 if !(MIN_COOLDOWN..=MAX_SECS).contains(cooldown_secs) {
                     bail!("the quiet time must be between {MIN_COOLDOWN} seconds and a week");
                 }

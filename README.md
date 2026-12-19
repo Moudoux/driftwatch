@@ -142,7 +142,7 @@ Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (
 | --- | --- | --- |
 | **Machine offline** | the control server can't reach a machine (or its Docker) for the wait | the wait, so a blip says nothing; also when it is back |
 | **Container** | a container stops, restarts, or its health check fails | only failures (exit codes other than 0 and 143, the codes of a clean `docker stop`; 137 counts, as the out-of-memory killer uses it); also when it has run well for a minute again |
-| **Log line** | a line contains a text, or matches a regular expression | match case; an exclude pattern; stdout, stderr or both; a quiet time after each notification, during which further matches in that container are counted and then sent as one; whether the line goes in the notification |
+| **Log line** | a line contains a text, or matches a regular expression | match case; exceptions (lines that also contain a text, or match a regex, each with its own match case, are skipped); stdout, stderr or both; a quiet time after each notification, during which further matches in that container are counted and then sent as one; whether the line goes in the notification |
 
 - Machines and containers are checked at every status poll (`DRIFTWATCH_POLL_INTERVAL`), whether the UI is open or not. Containers are compared by name, so a compose-recreated container (a new id) is not news. Each rule tells about a container once until it is well again.
 - For log rules the control server follows the logs of the running containers they cover, one stream per machine, and only while notifications are on and a token is set. It resumes from the last line after a restart of the stream.

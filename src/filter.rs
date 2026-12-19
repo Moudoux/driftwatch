@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use crate::model::StreamKind;
 
 pub const MAX_PATTERN: usize = 500;
+pub const MAX_EXCLUDES: usize = 20;
+/// The longest pattern compiled: the exclusions reach an agent as one regex.
+const MAX_COMPILED: usize = 32 * 1024;
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,33 +37,139 @@ impl Streams {
     }
 }
 
-/// What to look for in a line, as rules store it and agents receive it.
+/// What to look for in a line, as rules store it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", from = "RawFilterSpec")]
 pub struct FilterSpec {
     /// Text to find; a regular expression if `regex`. Empty matches every line.
     pub pattern: String,
     pub regex: bool,
     pub case_sensitive: bool,
-    /// Lines that also match this are skipped. Empty: none are.
-    pub exclude: String,
+    /// Lines that also match any of these are skipped.
+    pub exclude: Vec<Exclude>,
     pub streams: Streams,
+}
+
+/// A line to skip although it matches: one that contains `text` (or, if
+/// `regex`, has a match of it anywhere), each with its own switches.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Exclude {
+    pub text: String,
+    pub regex: bool,
+    pub case_sensitive: bool,
+}
+
+/// [`FilterSpec`] as stored: releases before the list kept one `exclude`
+/// string, which shared the pattern's `regex` and `case_sensitive`.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RawFilterSpec {
+    pattern: String,
+    regex: bool,
+    case_sensitive: bool,
+    exclude: RawExclude,
+    streams: Streams,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawExclude {
+    One(String),
+    List(Vec<Exclude>),
+}
+
+impl Default for RawExclude {
+    fn default() -> Self {
+        RawExclude::List(Vec::new())
+    }
+}
+
+impl From<RawFilterSpec> for FilterSpec {
+    fn from(r: RawFilterSpec) -> Self {
+        let exclude = match r.exclude {
+            RawExclude::One(text) if text.is_empty() => Vec::new(),
+            RawExclude::One(text) => vec![Exclude {
+                text,
+                regex: r.regex,
+                case_sensitive: r.case_sensitive,
+            }],
+            RawExclude::List(l) => l,
+        };
+        FilterSpec {
+            pattern: r.pattern,
+            regex: r.regex,
+            case_sensitive: r.case_sensitive,
+            exclude,
+            streams: r.streams,
+        }
+    }
+}
+
+impl FilterSpec {
+    /// The limits for a filter someone wrote (a rule, an MCP call), on top of
+    /// what [`LineFilter::new`] checks. Drops empty exclusions.
+    pub fn validate(&mut self) -> Result<()> {
+        self.exclude.retain(|e| !e.text.is_empty());
+        if self.exclude.len() > MAX_EXCLUDES {
+            bail!("give at most {MAX_EXCLUDES} exceptions");
+        }
+        if self.exclude.iter().any(|e| e.text.len() > MAX_PATTERN) {
+            bail!("an exception is longer than {MAX_PATTERN} characters");
+        }
+        LineFilter::new(self)?;
+        Ok(())
+    }
+
+    /// The pattern as a regular expression, and the exclusions as one, with
+    /// their case switches inline, for the agent's `/v1/logs/range`. Agents
+    /// from before the list read one `exclude` with the pattern's switches, so
+    /// with exclusions everything is sent as a regex. `None`: no exclusions.
+    pub fn wire_exclude(&self) -> Option<(String, String)> {
+        if self.exclude.iter().all(|e| e.text.is_empty()) {
+            return None;
+        }
+        let as_regex = |text: &str, regex: bool| {
+            if regex {
+                text.to_string()
+            } else {
+                regex::escape(text)
+            }
+        };
+        let exclude = self
+            .exclude
+            .iter()
+            .filter(|e| !e.text.is_empty())
+            .map(|e| {
+                let flags = if e.case_sensitive { "-i" } else { "i" };
+                format!("(?{flags}:{})", as_regex(&e.text, e.regex))
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        Some((as_regex(&self.pattern, self.regex), exclude))
+    }
 }
 
 /// A compiled [`FilterSpec`].
 #[derive(Debug, Clone)]
 pub struct LineFilter {
     include: Option<Regex>,
-    exclude: Option<Regex>,
+    exclude: Vec<Regex>,
     streams: Streams,
 }
 
-fn compile(pattern: &str, regex: bool, case_sensitive: bool, what: &str) -> Result<Option<Regex>> {
+fn compile(
+    pattern: &str,
+    regex: bool,
+    case_sensitive: bool,
+    what: &str,
+    max: usize,
+) -> Result<Option<Regex>> {
     if pattern.is_empty() {
         return Ok(None);
     }
-    if pattern.len() > MAX_PATTERN {
-        bail!("the {what} is longer than {MAX_PATTERN} characters");
+    if pattern.len() > max {
+        bail!("the {what} is longer than {max} characters");
     }
     let source = if regex {
         pattern.to_string()
@@ -86,14 +195,31 @@ fn compile(pattern: &str, regex: bool, case_sensitive: bool, what: &str) -> Resu
 
 impl LineFilter {
     pub fn new(spec: &FilterSpec) -> Result<Self> {
+        let include = compile(
+            &spec.pattern,
+            spec.regex,
+            spec.case_sensitive,
+            "pattern",
+            MAX_PATTERN,
+        )?;
+        let mut exclude = Vec::new();
+        for (i, e) in spec.exclude.iter().enumerate() {
+            let what = if spec.exclude.len() == 1 {
+                "exception".to_string()
+            } else {
+                format!("exception {}", i + 1)
+            };
+            exclude.extend(compile(
+                &e.text,
+                e.regex,
+                e.case_sensitive,
+                &what,
+                MAX_COMPILED,
+            )?);
+        }
         Ok(LineFilter {
-            include: compile(&spec.pattern, spec.regex, spec.case_sensitive, "pattern")?,
-            exclude: compile(
-                &spec.exclude,
-                spec.regex,
-                spec.case_sensitive,
-                "exclude pattern",
-            )?,
+            include,
+            exclude,
             streams: spec.streams,
         })
     }
@@ -101,12 +227,12 @@ impl LineFilter {
     pub fn matches(&self, stream: StreamKind, line: &str) -> bool {
         self.streams.allows(stream)
             && self.include.as_ref().is_none_or(|r| r.is_match(line))
-            && !self.exclude.as_ref().is_some_and(|r| r.is_match(line))
+            && !self.exclude.iter().any(|r| r.is_match(line))
     }
 
     /// Whether it lets every line through.
     pub fn is_empty(&self) -> bool {
-        self.include.is_none() && self.exclude.is_none() && self.streams == Streams::Any
+        self.include.is_none() && self.exclude.is_empty() && self.streams == Streams::Any
     }
 }
 
@@ -202,7 +328,10 @@ mod tests {
         let re = f(FilterSpec {
             pattern: r"\b(error|panic)\b".into(),
             regex: true,
-            exclude: "errors=0".into(),
+            exclude: vec![Exclude {
+                text: "errors=0".into(),
+                ..Default::default()
+            }],
             streams: Streams::Stderr,
             ..Default::default()
         });
@@ -233,5 +362,110 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn exclusions() {
+        let ex = |text: &str, regex: bool, case_sensitive: bool| Exclude {
+            text: text.into(),
+            regex,
+            case_sensitive,
+        };
+        let spec = FilterSpec {
+            pattern: r"\berror\b".into(),
+            regex: true,
+            exclude: vec![
+                ex("PollNetMap: unexpected EOF", false, false),
+                ex(r"retry \d+/\d+", true, false),
+                ex("Expected", false, true),
+                ex("", true, false),
+            ],
+            ..Default::default()
+        };
+        let f = LineFilter::new(&spec).unwrap();
+        let cases = [
+            ("error: pollnetmap: unexpected eof", false),
+            ("error (retry 2/5)", false),
+            ("Expected error", false),
+            ("expected error", true),
+            ("error: disk full", true),
+            ("error: retry x/5", true),
+            ("unexpected EOF", false),
+        ];
+        for (line, want) in cases {
+            assert_eq!(f.matches(StreamKind::Stdout, line), want, "{line}");
+        }
+
+        // What an agent gets must filter the same, also an agent from before
+        // the list (which read `exclude` with the pattern's switches).
+        for spec in [
+            spec.clone(),
+            FilterSpec {
+                pattern: "a.b".into(),
+                case_sensitive: true,
+                exclude: vec![ex("X.y", false, false)],
+                ..Default::default()
+            },
+        ] {
+            let q = crate::model::RangeQuery {
+                container: "c".into(),
+                limit: 5,
+                filter: spec.clone(),
+                ..Default::default()
+            };
+            let uri: axum::http::Uri = format!("/v1/logs/range?{}", q.encode()).parse().unwrap();
+            let axum::extract::Query(p) =
+                axum::extract::Query::<crate::model::RangeParams>::try_from_uri(&uri).unwrap();
+            let sent = crate::model::RangeQuery::from(p).filter;
+            assert!(sent.regex && sent.exclude.len() == 1);
+            let there = LineFilter::new(&sent).unwrap();
+            let here = LineFilter::new(&spec).unwrap();
+            for line in cases
+                .iter()
+                .map(|c| c.0)
+                .chain(["a.b", "A.B", "aXb", "a.b X.Y", "a.b x.Y"])
+            {
+                assert_eq!(
+                    there.matches(StreamKind::Stdout, line),
+                    here.matches(StreamKind::Stdout, line),
+                    "{line}"
+                );
+            }
+        }
+
+        let mut too_many = FilterSpec {
+            pattern: "x".into(),
+            exclude: vec![ex("y", false, false); MAX_EXCLUDES + 1],
+            ..Default::default()
+        };
+        assert!(too_many.validate().is_err());
+        let mut bad = FilterSpec {
+            pattern: "x".into(),
+            exclude: vec![ex("ok", false, false), ex("(", true, false)],
+            ..Default::default()
+        };
+        let e = bad.validate().unwrap_err().to_string();
+        assert!(e.contains("exception 2"), "{e}");
+    }
+
+    #[test]
+    fn stored_before_the_list() {
+        let old: FilterSpec = serde_json::from_str(
+            r#"{"pattern":"error","regex":true,"caseSensitive":true,"exclude":"E\\d","streams":"stderr"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old.exclude,
+            vec![Exclude {
+                text: r"E\d".into(),
+                regex: true,
+                case_sensitive: true
+            }]
+        );
+        assert_eq!(old.streams, Streams::Stderr);
+        let none: FilterSpec = serde_json::from_str(r#"{"pattern":"x","exclude":""}"#).unwrap();
+        assert!(none.exclude.is_empty());
+        let back: FilterSpec = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(back, old);
     }
 }

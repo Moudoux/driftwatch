@@ -172,8 +172,16 @@ export interface FilterSpec {
   pattern: string;
   regex: boolean;
   caseSensitive: boolean;
-  exclude: string;
+  /** Lines that also match any of these are skipped. */
+  exclude: Exclude[];
   streams: Streams;
+}
+
+/** Contains `text`, or with `regex` has a match of it; ignores case unless `caseSensitive`. */
+export interface Exclude {
+  text: string;
+  regex: boolean;
+  caseSensitive: boolean;
 }
 
 export type RuleKind =

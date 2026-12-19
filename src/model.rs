@@ -253,13 +253,18 @@ impl RangeQuery {
         }
         q.append_pair("limit", &self.limit.to_string());
         let f = &self.filter;
-        if !f.pattern.is_empty() {
-            q.append_pair("pattern", &f.pattern);
+        // Agents read one `exclude` regex with the pattern's switches.
+        let (pattern, exclude, regex) = match f.wire_exclude() {
+            Some((pattern, exclude)) => (pattern, exclude, true),
+            None => (f.pattern.clone(), String::new(), f.regex),
+        };
+        if !pattern.is_empty() {
+            q.append_pair("pattern", &pattern);
         }
-        if !f.exclude.is_empty() {
-            q.append_pair("exclude", &f.exclude);
+        if !exclude.is_empty() {
+            q.append_pair("exclude", &exclude);
         }
-        if f.regex {
+        if regex {
             q.append_pair("regex", "true");
         }
         if f.case_sensitive {
@@ -310,7 +315,15 @@ impl From<RangeParams> for RangeQuery {
                 pattern: p.pattern,
                 regex: p.regex,
                 case_sensitive: p.case_sensitive,
-                exclude: p.exclude,
+                exclude: if p.exclude.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::filter::Exclude {
+                        text: p.exclude,
+                        regex: p.regex,
+                        case_sensitive: p.case_sensitive,
+                    }]
+                },
                 streams: p.streams,
             },
         }

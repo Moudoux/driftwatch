@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Bell,
+  CaseSensitive,
   CheckCircle2,
   Container,
   FileSearch,
@@ -8,15 +9,24 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Regex,
   Send,
   Server,
   Trash2,
   Unplug,
+  X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
-import type { Machine, NotificationSettings, RuleKind, RuleSpec, SentNotification } from "../../lib/types";
+import type {
+  Exclude,
+  Machine,
+  NotificationSettings,
+  RuleKind,
+  RuleSpec,
+  SentNotification,
+} from "../../lib/types";
 import {
   Badge,
   Button,
@@ -69,7 +79,7 @@ const DEFAULTS: Record<KindType, () => { name: string; priority: number; kind: R
     priority: 3,
     kind: {
       type: "log",
-      filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: false, exclude: "", streams: "any" },
+      filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: false, exclude: [], streams: "any" },
       cooldownSecs: 600,
       includeLine: true,
     },
@@ -132,7 +142,9 @@ function kindSummary(k: RuleKind): ReactNode {
         <>
           {f.regex ? "A line matches " : "A line contains "}
           <code className="font-mono text-fg-muted">{f.pattern}</code>
-          {stream} · then quiet for {secs(k.cooldownSecs)}
+          {stream}
+          {f.exclude.length > 0 && `, with ${f.exclude.length === 1 ? "1 exception" : `${f.exclude.length} exceptions`}`} ·
+          then quiet for {secs(k.cooldownSecs)}
         </>
       );
     }
@@ -629,6 +641,92 @@ function problem(spec: RuleSpec): string | null {
   return null;
 }
 
+/** As the server allows (`filter::MAX_EXCLUDES`). */
+const MAX_EXCLUDES = 20;
+
+/** The lines a log rule skips although they match: a list, each with its own switches. */
+function Exceptions({ value, onChange }: { value: Exclude[]; onChange: (v: Exclude[]) => void }) {
+  // The row just added, to focus it.
+  const [added, setAdded] = useState<number | null>(null);
+  const update = (i: number, p: Partial<Exclude>) => onChange(value.map((e, j) => (j === i ? { ...e, ...p } : e)));
+  const add = () => {
+    setAdded(value.length);
+    onChange([...value, { text: "", regex: false, caseSensitive: false }]);
+  };
+  const flag = (on: boolean) =>
+    cx(
+      "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors duration-100",
+      on
+        ? "border-accent bg-accent-soft text-fg"
+        : "border-line-strong bg-raised text-fg-faint hover:bg-hover hover:text-fg",
+    );
+  return (
+    <Field
+      group
+      label="Except lines with"
+      hint={
+        value.length > 0 ? (
+          <>
+            A line is skipped if it contains any of these. Each is plain text and ignores case, unless you turn on{" "}
+            <b className="font-medium text-fg-muted">Regex</b> (Rust syntax, matched anywhere in the line) or{" "}
+            <b className="font-medium text-fg-muted">Match case</b> for it.
+          </>
+        ) : (
+          "Optional. Lines that also contain one of these texts or patterns are skipped."
+        )
+      }
+    >
+      <div className="space-y-2">
+        {value.map((e, i) => (
+          <div key={i} className="flex items-center gap-1.5">
+            <Input
+              className="min-w-0 flex-1 [&_input]:font-mono"
+              value={e.text}
+              spellCheck={false}
+              autoFocus={added === i}
+              aria-label={`Exception ${i + 1}`}
+              placeholder={e.regex ? String.raw`retry \d+/\d+` : "unexpected EOF"}
+              onChange={(ev) => update(i, { text: ev.target.value })}
+            />
+            <button
+              type="button"
+              aria-pressed={e.regex}
+              title="Regular expression (Rust syntax). Off: plain text, found anywhere in the line."
+              className={flag(e.regex)}
+              onClick={() => update(i, { regex: !e.regex })}
+            >
+              <Regex className="size-3.5" />
+              Regex
+            </button>
+            <button
+              type="button"
+              aria-pressed={e.caseSensitive}
+              title="Match upper and lower case exactly. Off: case is ignored."
+              className={flag(e.caseSensitive)}
+              onClick={() => update(i, { caseSensitive: !e.caseSensitive })}
+            >
+              <CaseSensitive className="size-3.5" />
+              Match case
+            </button>
+            <IconButton label="Remove this exception" onClick={() => onChange(value.filter((_, j) => j !== i))}>
+              <X className="size-3.5" />
+            </IconButton>
+          </div>
+        ))}
+        <Button
+          size="sm"
+          variant="ghost"
+          icon={<Plus className="size-3.5" />}
+          disabled={value.length >= MAX_EXCLUDES}
+          onClick={add}
+        >
+          {value.length === 0 ? "Add an exception" : "Add another"}
+        </Button>
+      </div>
+    </Field>
+  );
+}
+
 function RuleDialog({
   initial,
   isNew,
@@ -841,17 +939,10 @@ function RuleDialog({
                     label="Match case"
                   />
                 </div>
-                <Field
-                  label="Except lines with"
-                  hint={`Optional. Lines that also ${k.filter.regex ? "match" : "contain"} this are skipped.`}
-                >
-                  <Input
-                    className="[&_input]:font-mono"
-                    value={k.filter.exclude}
-                    spellCheck={false}
-                    onChange={(e) => setKind({ ...k, filter: { ...k.filter, exclude: e.target.value } })}
-                  />
-                </Field>
+                <Exceptions
+                  value={k.filter.exclude}
+                  onChange={(exclude) => setKind({ ...k, filter: { ...k.filter, exclude } })}
+                />
                 <div className="flex flex-wrap gap-x-6 gap-y-4">
                   <Field group label="Output">
                     <Segmented

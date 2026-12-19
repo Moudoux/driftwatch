@@ -14,7 +14,7 @@ use crate::control::App;
 use crate::control::db::now;
 use crate::control::machines::MachineView;
 use crate::docker::{MAX_RANGE_LINES, now_micros};
-use crate::filter::{FilterSpec, LineFilter, Streams, glob_match, valid_glob};
+use crate::filter::{self, Exclude, FilterSpec, Streams, glob_match, valid_glob};
 use crate::model::{ContainerInfo, LogRange, RangeQuery, StreamKind};
 
 const DEFAULT_LINES: u64 = 200;
@@ -130,7 +130,10 @@ pub fn list(perms: &Permissions) -> Vec<Value> {
                 "pattern": { "type": "string", "description": "The text to look for. Case-insensitive unless case_sensitive." },
                 "regex": { "type": "boolean", "description": "pattern (and exclude) are regular expressions (Rust regex syntax). Default false." },
                 "case_sensitive": { "type": "boolean", "description": "Default false." },
-                "exclude": { "type": "string", "description": "Skip lines that also contain this." },
+                "exclude": {
+                    "type": "array", "items": { "type": "string" }, "maxItems": filter::MAX_EXCLUDES,
+                    "description": "Skip lines that also contain (or, with regex, match) any of these. Same regex and case_sensitive as pattern."
+                },
                 "since": since,
                 "until": until,
                 "stream": stream,
@@ -509,14 +512,33 @@ async fn search_logs(app: &App, p: &Permissions, args: &Map<String, Value>) -> T
     let id = required(args, "machine")?;
     let pattern = required(args, "pattern")?;
     let limit = count(args, "limit", DEFAULT_MATCHES, MAX_MATCHES)?;
-    let filter = FilterSpec {
+    let regex = flag(args, "regex")?;
+    let case_sensitive = flag(args, "case_sensitive")?;
+    let exclude: Vec<String> = match args.get("exclude") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<_>>()
+            .ok_or_else(|| ToolError("exclude must be a text or a list of texts.".into()))?,
+        Some(_) => return err("exclude must be a text or a list of texts."),
+    };
+    let mut filter = FilterSpec {
         pattern: pattern.to_string(),
-        regex: flag(args, "regex")?,
-        case_sensitive: flag(args, "case_sensitive")?,
-        exclude: string(args, "exclude")?.unwrap_or_default().to_string(),
+        regex,
+        case_sensitive,
+        exclude: exclude
+            .into_iter()
+            .map(|text| Exclude {
+                text,
+                regex,
+                case_sensitive,
+            })
+            .collect(),
         streams: streams(args)?,
     };
-    LineFilter::new(&filter).map_err(|e| ToolError(format!("{e:#}")))?;
+    filter.validate().map_err(|e| ToolError(format!("{e:#}")))?;
     let (since, until) = range(p, args, Some(now_micros() - 3600 * 1_000_000))?;
     let view = machine_view(app, p, id).await?;
 
