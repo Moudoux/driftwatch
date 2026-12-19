@@ -390,3 +390,75 @@ export function Kbd({ children }: { children: ReactNode }) {
 export function Code({ children }: { children: ReactNode }) {
   return <code className="rounded bg-sunken px-1 py-px font-mono text-[0.92em] text-fg">{children}</code>;
 }
+
+/** An on/off switch with its label. */
+export function Toggle({
+  checked,
+  onChange,
+  label,
+  hint,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: ReactNode;
+  hint?: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <label className={cx("flex items-start gap-3", disabled ? "opacity-50" : "cursor-pointer")}>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={cx(
+          "relative mt-px inline-flex h-[18px] w-8 shrink-0 rounded-full border transition-colors duration-100",
+          checked ? "border-accent bg-accent" : "border-line-strong bg-sunken",
+        )}
+      >
+        <span
+          className={cx(
+            "absolute top-px size-3.5 rounded-full bg-white shadow-sm transition-transform duration-100",
+            checked ? "translate-x-[15px]" : "translate-x-px",
+          )}
+        />
+      </button>
+      <span className="min-w-0">
+        <span className="block text-[13px] text-fg">{label}</span>
+        {hint && <span className="mt-0.5 block text-xs leading-relaxed text-fg-faint">{hint}</span>}
+      </span>
+    </label>
+  );
+}
+
+export function Checkbox({
+  checked,
+  onChange,
+  label,
+  hint,
+  disabled,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: ReactNode;
+  hint?: ReactNode;
+  disabled?: boolean;
+}) {
+  return (
+    <label className={cx("flex items-start gap-2.5", disabled ? "opacity-50" : "cursor-pointer")}>
+      <input
+        type="checkbox"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent)]"
+      />
+      <span className="min-w-0">
+        <span className="block text-[13px] text-fg">{label}</span>
+        {hint && <span className="mt-0.5 block text-xs leading-relaxed text-fg-faint">{hint}</span>}
+      </span>
+    </label>
+  );
+}

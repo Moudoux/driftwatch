@@ -8,6 +8,8 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Passkeys, or your own single sign-on.** The web UI has no usernames or passwords. Optionally, sign in through any OpenID Connect provider (Pocket ID, Authelia, Authentik, Keycloak, …).
 - **Compose-aware.** Containers are grouped by compose project, and a whole project can be viewed as one merged, colour-tagged stream.
 - **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container.
+- **Notifications through [Switchboard](https://github.com/Moudoux/switchboard).** Rules for a machine going offline, a container crashing, restarting or turning unhealthy, or a log line matching some text, each with its own machines, containers and priority.
+- **MCP for AI agents.** Let an agent such as Claude read and search containers' logs to help you debug, with a scoped, expiring key. Read only.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
 ```
@@ -30,6 +32,8 @@ The control server opens connections to the agents; agents never connect out. An
 | Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. A small built-in client does discovery and the code exchange and checks the ID token with [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken): the signature against the provider's JWKS (fetched again when a token names an unknown key ID), an algorithm allowlist (never `none`; HMAC only with the client secret), `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce` and `at_hash`. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. With `DRIFTWATCH_OIDC_AUTO_REGISTER=true` (off by default) an unknown identity is linked on its first sign-in instead, so **the provider decides who gets in**: limit the client to the right users or groups there. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` adds a check of the ID token's `groups` claim on every sign-in. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
 | First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
 | Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
+| Notifications | Only `POST /api/v1/notify` with the source's token goes to Switchboard, at the address in `DRIFTWATCH_SWITCHBOARD_URL` (https, or http only to loopback or a container name on the same Docker network). Redirects aren't followed. The token is kept in the database and never sent back to the browser, which sees its last four characters. A log rule can leave the line itself out of the notification. |
+| MCP | `POST /mcp` takes only a bearer key (`dwmcp_…`), never a cookie, and refuses a browser `Origin` other than the UI's own. Keys are stored as SHA-256, expire within a year, are scoped to machines and container name patterns, and have separate switches for logs (optionally only the last hours), usage and notifications. Every tool is read only. Each call is logged for 30 days, under *Settings → MCP*. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
 
 ## Setup
@@ -102,6 +106,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_TAILNET` | control | from public URL | Tailnet suffix for short agent names, e.g. `tail1234.ts.net` |
 | `DRIFTWATCH_IMAGE` | control | `ghcr.io/moudoux/driftwatch:latest` | Image used in generated snippets |
 | `DRIFTWATCH_POLL_INTERVAL` | control | `10` | Seconds between agent status polls |
+| `DRIFTWATCH_SWITCHBOARD_URL` | control | – | Switchboard's address for notifications, e.g. `http://switchboard:8080`: `https://`, or `http://` to loopback or a container on the same Docker network. The source token is set in *Settings → Notifications*. https trusts the public roots plus `DRIFTWATCH_OIDC_CA_FILE`. Unset: no notifications |
 | `DRIFTWATCH_OIDC_ISSUER` | control | – | OpenID Connect issuer URL (`https`). Single sign-on is off unless this is set. Endpoints come from `<issuer>/.well-known/openid-configuration` |
 | `DRIFTWATCH_OIDC_CLIENT_ID` | control | – | Client ID registered with the provider (required with an issuer) |
 | `DRIFTWATCH_OIDC_CLIENT_SECRET` | control | – | Client secret (required with an issuer) |
@@ -126,6 +131,42 @@ The overview shows each machine's CPU, memory, disk, network and uptime. Click a
 - **Container disk** is what the container wrote to its own file system, refreshed every 5 minutes. Volumes and bind mounts aren't included.
 - Containers that share a network (`network_mode: service:…`) report the same traffic. Containers on the host's network, or with none, have no numbers of their own.
 - An agent from before this feature keeps working for logs, and the UI says it needs an update.
+
+## Notifications
+
+Set `DRIFTWATCH_SWITCHBOARD_URL` on the control server, then in [Switchboard](https://github.com/Moudoux/switchboard) add a source for Driftwatch, make a token, and paste it under *Settings → Notifications*. Driftwatch sends a hello and keeps the token only if Switchboard takes it. Settings and rules are shared by everyone who signs in.
+
+Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (all, including ones added later, or a list), and for container and log rules the containers it covers (all, or name patterns such as `cashpulse`, `ferrofluid*` or `*-db`, matched whole). There are three kinds:
+
+| Rule | Fires when | Options |
+| --- | --- | --- |
+| **Machine offline** | the control server can't reach a machine (or its Docker) for the wait | the wait, so a blip says nothing; also when it is back |
+| **Container** | a container stops, restarts, or its health check fails | only failures (exit codes other than 0 and 143, the codes of a clean `docker stop`; 137 counts, as the out-of-memory killer uses it); also when it has run well for a minute again |
+| **Log line** | a line contains a text, or matches a regular expression | match case; an exclude pattern; stdout, stderr or both; a quiet time after each notification, during which further matches in that container are counted and then sent as one; whether the line goes in the notification |
+
+- Machines and containers are checked at every status poll (`DRIFTWATCH_POLL_INTERVAL`), whether the UI is open or not. Containers are compared by name, so a compose-recreated container (a new id) is not news. Each rule tells about a container once until it is well again.
+- For log rules the control server follows the logs of the running containers they cover, one stream per machine, and only while notifications are on and a token is set. It resumes from the last line after a restart of the stream.
+- Notifications link to the machine or container's page (a switch in the settings), carry the tags `driftwatch` and the event (`machine-offline`, `container-stopped`, `log-match`, …) and `data.kind`, `data.machine`, `data.container` and `data.rule`, for routing in Switchboard. The latest 500 are listed with whether Switchboard took them.
+
+## MCP for AI agents
+
+*Settings → MCP* makes keys for the endpoint `https://<your public URL>/mcp` (MCP's Streamable HTTP, stateless). The key is shown once, with the command for Claude Code:
+
+```sh
+claude mcp add --transport http driftwatch https://logs.example.lan/mcp \
+  --header "Authorization: Bearer dwmcp_…"
+```
+
+| Tool | Needs | What it does |
+| --- | --- | --- |
+| `list_machines` | – | Machines in scope: reachable or not (with the error), last seen, OS, CPUs, memory, Docker version, containers running |
+| `list_containers` | – | Containers in scope: image, state, Docker's status (uptime, exit code, health), compose project and service |
+| `get_logs` | logs | The newest lines of a container, optionally in a time range or one stream |
+| `search_logs` | logs | Text or regex search over up to 20 containers of a machine in a time range (default the last hour), newest matches first; filtering runs on the machine |
+| `get_usage` | usage | CPU, memory, disk and network of a machine and its containers, measured over a second |
+| `list_notifications` | notifications | The notification rules and the latest notifications |
+
+Times are RFC 3339, Unix seconds or relative (`15m`, `2h`, `1d`). Reading a range of logs needs agents from this release (`/v1/logs/range`); older agents keep working for everything else, and the tools say so.
 
 ## Using the log viewer
 
@@ -163,6 +204,7 @@ For a rootless Docker setup, point `DRIFTWATCH_LOCAL_DOCKER` / `DRIFTWATCH_DOCKE
 src/
   main.rs          CLI entry: serve | invite | healthcheck | version
   agent.rs         agent mTLS server
+  filter.rs        log line patterns and container name globs
   docker.rs        read-only Docker API client and log decoder
   host.rs          the machine's own CPU, memory, disk, network, boot time
   pki.rs           CA and certificate issuing, rustls configs
@@ -171,7 +213,10 @@ src/
     api.rs         JSON + SSE API
     auth.rs        sessions, invites, passkey ceremonies
     oidc.rs        OpenID Connect sign-in flow and identity linking
-    oidc/client.rs discovery, JWKS, code exchange, ID token checks, issuer HTTP client
+    oidc/client.rs discovery, JWKS, code exchange, ID token checks
+    outbound.rs    HTTPS client for the issuer and Switchboard
+    notify/        Switchboard notifications: rules, the engine, the sender, /api/notifications
+    mcp/           the MCP server at /mcp, keys and their permissions, the tools
     webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams
     usage.rs       rates from two usage samples

@@ -6,8 +6,13 @@ mod assets;
 mod auth;
 mod db;
 mod machines;
+mod mcp;
+mod notify;
 mod oidc;
+mod outbound;
 mod snippets;
+#[cfg(test)]
+mod testing;
 mod usage;
 mod webauthn;
 
@@ -37,6 +42,7 @@ pub struct AppState {
     pub challenges: auth::Challenges,
     pub local: Option<Docker>,
     pub oidc: Option<oidc::Oidc>,
+    pub notify: notify::Notifier,
 }
 
 pub type App = Arc<AppState>;
@@ -178,7 +184,33 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         }
     }
 
+    let switchboard = cfg
+        .switchboard_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(notify::parse_switchboard_url)
+        .transpose()?;
+    // https to Switchboard trusts the same extra CA as single sign-on.
+    let extra_ca = match &cfg.oidc.ca_file {
+        Some(path) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("read DRIFTWATCH_OIDC_CA_FILE {}", path.display()))?,
+        ),
+        None => None,
+    };
+    let notify = notify::Notifier::new(
+        switchboard.clone(),
+        pki::web_client_config(extra_ca.as_deref())?,
+        &db,
+    )?;
+    match &switchboard {
+        Some(url) => tracing::info!("notifications go to Switchboard at {url}"),
+        None => tracing::info!("notifications are off: DRIFTWATCH_SWITCHBOARD_URL isn't set"),
+    }
+
     let state = Arc::new(AppState {
+        notify,
         rp,
         secure_cookies: public.https,
         search_domain,
@@ -192,6 +224,9 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
         cfg: cfg.clone(),
     });
     state.reload_machines().await?;
+    // Before the poller, so it sees the first poll.
+    notify::Notifier::spawn_sender(state.clone());
+    notify::engine::spawn(state.clone());
     tokio::spawn(
         state
             .registry
@@ -221,6 +256,13 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
 
     let app: Router = Router::new()
         .nest("/api", api::router(state.clone()))
+        .route(
+            "/mcp",
+            axum::routing::post(mcp::handle)
+                .get(mcp::method_not_allowed)
+                .delete(mcp::method_not_allowed)
+                .with_state(state.clone()),
+        )
         .fallback(assets::serve)
         .layer(axum::middleware::from_fn(assets::security_headers));
 

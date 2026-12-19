@@ -163,3 +163,98 @@ export interface SsoInfo {
 export type LogEvent =
   | { k: "l"; c: string; s: "o" | "e"; t: number; m: string }
   | { k: "s"; c: string; state: string; msg?: string };
+
+// ---- notifications (Switchboard) ----
+
+export type Streams = "any" | "stdout" | "stderr";
+
+export interface FilterSpec {
+  pattern: string;
+  regex: boolean;
+  caseSensitive: boolean;
+  exclude: string;
+  streams: Streams;
+}
+
+export type RuleKind =
+  | { type: "machineOffline"; afterSecs: number; recovery: boolean }
+  | {
+      type: "container";
+      stopped: boolean;
+      onlyFailures: boolean;
+      unhealthy: boolean;
+      restarting: boolean;
+      recovery: boolean;
+    }
+  | { type: "log"; filter: FilterSpec; cooldownSecs: number; includeLine: boolean };
+
+export interface RuleSpec {
+  name: string;
+  enabled: boolean;
+  /** 1 (noise) to 5 (urgent). */
+  priority: number;
+  /** Machine ids; null for every machine. */
+  machines: string[] | null;
+  /** Container name patterns with * and ?; null for every container. */
+  containers: string[] | null;
+  kind: RuleKind;
+}
+
+export interface NotificationSettings {
+  /** Whether DRIFTWATCH_SWITCHBOARD_URL is set. */
+  available: boolean;
+  url: string | null;
+  token: { hint: string } | null;
+  enabled: boolean;
+  link: boolean;
+  /** `spec` is null for a rule this release can't read. */
+  rules: { id: number; spec: RuleSpec | null }[];
+  maxRules: number;
+}
+
+export interface SentNotification {
+  id: number;
+  at: number;
+  ruleId: number | null;
+  title: string;
+  body: string;
+  priority: number;
+  status: "pending" | "sent" | "failed";
+  code: string | null;
+}
+
+// ---- MCP ----
+
+export interface McpPermissions {
+  machines: string[] | null;
+  containers: string[] | null;
+  logs: boolean;
+  /** How far back logs may be read; null for all. */
+  logHours: number | null;
+  usage: boolean;
+  notifications: boolean;
+}
+
+export interface McpKey {
+  id: number;
+  name: string;
+  hint: string;
+  permissions: McpPermissions;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number | null;
+  expired: boolean;
+  calls7d: number;
+}
+
+export interface McpKeys {
+  endpoint: string;
+  keys: McpKey[];
+  maxKeys: number;
+  maxDays: number;
+}
+
+export interface McpActivity {
+  entries: { id: number; at: number; tool: string; ok: boolean; summary: string }[];
+  next: number | null;
+}

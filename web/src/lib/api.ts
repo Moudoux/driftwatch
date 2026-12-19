@@ -4,7 +4,14 @@ import type {
   AuthStatus,
   Machine,
   MachineStatus,
+  McpActivity,
+  McpKey,
+  McpKeys,
+  McpPermissions,
+  NotificationSettings,
   Passkey,
+  RuleSpec,
+  SentNotification,
   SsoInfo,
   SystemInfo,
 } from "./types";
@@ -52,6 +59,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 const get = <T>(path: string) => request<T>("GET", path);
 const post = <T>(path: string, body: unknown = {}) => request<T>("POST", path, body);
 const patch = <T>(path: string, body: unknown) => request<T>("PATCH", path, body);
+const put = <T>(path: string, body: unknown) => request<T>("PUT", path, body);
 const del = <T>(path: string) => request<T>("DELETE", path);
 
 export const api = {
@@ -87,6 +95,26 @@ export const api = {
   createInvite: () => post<{ url: string; expiresAt: number }>("/invites"),
 
   system: () => get<SystemInfo>("/system"),
+
+  notifications: () => get<NotificationSettings>("/notifications"),
+  setSwitchboardToken: (token: string) => put<{ ok: true }>("/notifications/token", { token }),
+  removeSwitchboardToken: () => del<{ ok: true }>("/notifications/token"),
+  updateNotificationSettings: (s: { enabled?: boolean; link?: boolean }) =>
+    patch<{ ok: true }>("/notifications/settings", s),
+  createRule: (spec: RuleSpec) => post<{ id: number }>("/notifications/rules", spec),
+  updateRule: (id: number, spec: RuleSpec) => put<{ ok: true }>(`/notifications/rules/${id}`, spec),
+  deleteRule: (id: number) => del<{ ok: true }>(`/notifications/rules/${id}`),
+  testNotification: () => post<{ ok: true }>("/notifications/test"),
+  notificationHistory: () => get<SentNotification[]>("/notifications/history"),
+
+  mcpKeys: () => get<McpKeys>("/mcp/keys"),
+  createMcpKey: (k: { name: string; expiresAt: number; permissions: McpPermissions }) =>
+    post<{ key: McpKey; token: string }>("/mcp/keys", k),
+  updateMcpKey: (id: number, k: { name: string; permissions: McpPermissions }) =>
+    patch<{ ok: true }>(`/mcp/keys/${id}`, k),
+  revokeMcpKey: (id: number) => del<{ ok: true }>(`/mcp/keys/${id}`),
+  mcpActivity: (id: number, before?: number) =>
+    get<McpActivity>(`/mcp/keys/${id}/activity${before ? `?before=${before}` : ""}`),
 };
 
 export function logsUrl(machine: string, containers: string[], tail: number, since?: number) {

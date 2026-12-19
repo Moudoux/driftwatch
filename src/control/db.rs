@@ -1,5 +1,6 @@
 //! SQLite storage for the control server: CA, agents, passkeys, linked OIDC
-//! identities, sessions and invites. Queries are tiny, so a mutex-guarded
+//! identities, sessions, invites, notification settings and rules, and MCP
+//! keys. Queries are tiny, so a mutex-guarded
 //! connection is plenty.
 //!
 //! The schema only ever grows with `CREATE TABLE IF NOT EXISTS`, so opening an
@@ -120,7 +121,103 @@ CREATE TABLE IF NOT EXISTS oidc_sessions (
     created_at  INTEGER NOT NULL,
     expires_at  INTEGER NOT NULL
 );
+-- Notifications through Switchboard, one set for the whole account. The
+-- address is DRIFTWATCH_SWITCHBOARD_URL; the source token is only ever sent
+-- to it, never back to the browser.
+CREATE TABLE IF NOT EXISTS notify_settings (
+    id         INTEGER PRIMARY KEY CHECK (id = 1),
+    token      TEXT,
+    enabled    INTEGER NOT NULL,
+    link       INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+-- One rule each: notify::rules::RuleSpec as JSON.
+CREATE TABLE IF NOT EXISTS notify_rules (
+    id         INTEGER PRIMARY KEY,
+    spec       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+-- What was sent, newest kept. status: pending | sent | failed.
+CREATE TABLE IF NOT EXISTS notify_log (
+    id       INTEGER PRIMARY KEY,
+    at       INTEGER NOT NULL,
+    rule_id  INTEGER,
+    title    TEXT NOT NULL,
+    body     TEXT NOT NULL,
+    priority INTEGER NOT NULL,
+    status   TEXT NOT NULL,
+    code     TEXT
+);
+-- MCP keys for AI agents: only the SHA-256 of the key is stored, and each
+-- expires. permissions: mcp::keys::Permissions as JSON.
+CREATE TABLE IF NOT EXISTS mcp_keys (
+    id           INTEGER PRIMARY KEY,
+    name         TEXT NOT NULL,
+    token_hash   BLOB NOT NULL UNIQUE,
+    hint         TEXT NOT NULL,
+    permissions  TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+-- One row per tool call, kept 30 days.
+CREATE TABLE IF NOT EXISTS mcp_audit (
+    id      INTEGER PRIMARY KEY,
+    key_id  INTEGER NOT NULL REFERENCES mcp_keys(id) ON DELETE CASCADE,
+    at      INTEGER NOT NULL,
+    tool    TEXT NOT NULL,
+    ok      INTEGER NOT NULL,
+    summary TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_audit_key ON mcp_audit(key_id, id);
 "#;
+
+/// How long MCP activity is kept.
+const AUDIT_KEEP: i64 = 30 * 86_400;
+/// How many sent notifications are kept.
+const NOTIFY_LOG_KEEP: i64 = 500;
+
+#[derive(Debug, Clone)]
+pub struct NotifySettingsRow {
+    pub token: Option<String>,
+    pub enabled: bool,
+    pub link: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotifyLogRow {
+    pub id: i64,
+    pub at: i64,
+    pub rule_id: Option<i64>,
+    pub title: String,
+    pub body: String,
+    pub priority: u8,
+    pub status: String,
+    pub code: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpKeyRow {
+    pub id: i64,
+    pub name: String,
+    pub hint: String,
+    pub permissions: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_used_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAuditRow {
+    pub id: i64,
+    pub at: i64,
+    pub tool: String,
+    pub ok: bool,
+    pub summary: String,
+}
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
@@ -562,6 +659,279 @@ impl Db {
             "DELETE FROM invites WHERE token_hash = ?1 AND expires_at > ?2",
             params![token_hash, now()],
         )? > 0)
+    }
+}
+
+impl Db {
+    // ---- notifications ----
+
+    pub fn notify_settings(&self) -> Result<NotifySettingsRow> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT token, enabled, link FROM notify_settings WHERE id = 1",
+                [],
+                |r| {
+                    Ok(NotifySettingsRow {
+                        token: r.get(0)?,
+                        enabled: r.get(1)?,
+                        link: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or(NotifySettingsRow {
+                token: None,
+                enabled: true,
+                link: true,
+            }))
+    }
+
+    pub fn set_notify_settings(&self, s: &NotifySettingsRow) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO notify_settings (id, token, enabled, link, updated_at) VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET token = excluded.token, enabled = excluded.enabled,
+                 link = excluded.link, updated_at = excluded.updated_at",
+            params![s.token, s.enabled, s.link, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Every rule as (id, spec JSON), oldest first.
+    pub fn notify_rules(&self) -> Result<Vec<(i64, String)>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, spec FROM notify_rules ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// `None` if there are `max` rules already.
+    pub fn insert_notify_rule(&self, spec: &str, max: i64) -> Result<Option<i64>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM notify_rules", [], |r| r.get(0))?;
+        if n >= max {
+            return Ok(None);
+        }
+        let now = now();
+        tx.execute(
+            "INSERT INTO notify_rules (spec, created_at, updated_at) VALUES (?1, ?2, ?2)",
+            params![spec, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    pub fn update_notify_rule(&self, id: i64, spec: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE notify_rules SET spec = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, spec, now()],
+        )? > 0)
+    }
+
+    pub fn delete_notify_rule(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM notify_rules WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn insert_notify_log(
+        &self,
+        rule_id: Option<i64>,
+        title: &str,
+        body: &str,
+        priority: u8,
+    ) -> Result<i64> {
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO notify_log (at, rule_id, title, body, priority, status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
+            params![now(), rule_id, title, body, priority],
+        )?;
+        let id = c.last_insert_rowid();
+        c.execute(
+            "DELETE FROM notify_log WHERE id <= ?1",
+            [id - NOTIFY_LOG_KEEP],
+        )?;
+        Ok(id)
+    }
+
+    pub fn set_notify_log_status(&self, id: i64, status: &str, code: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE notify_log SET status = ?2, code = ?3 WHERE id = ?1",
+            params![id, status, code],
+        )?;
+        Ok(())
+    }
+
+    pub fn notify_log(&self, limit: i64) -> Result<Vec<NotifyLogRow>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, at, rule_id, title, body, priority, status, code FROM notify_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = st
+            .query_map([limit], |r| {
+                Ok(NotifyLogRow {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    rule_id: r.get(2)?,
+                    title: r.get(3)?,
+                    body: r.get(4)?,
+                    priority: r.get(5)?,
+                    status: r.get(6)?,
+                    code: r.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    // ---- MCP keys ----
+
+    fn mcp_key_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<McpKeyRow> {
+        Ok(McpKeyRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            hint: r.get(2)?,
+            permissions: r.get(3)?,
+            created_at: r.get(4)?,
+            expires_at: r.get(5)?,
+            last_used_at: r.get(6)?,
+        })
+    }
+
+    /// An unexpired key.
+    pub fn mcp_key_by_hash(&self, token_hash: &[u8]) -> Result<Option<McpKeyRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, name, hint, permissions, created_at, expires_at, last_used_at FROM mcp_keys
+                 WHERE token_hash = ?1 AND expires_at > ?2",
+                params![token_hash, now()],
+                Self::mcp_key_from_row,
+            )
+            .optional()?)
+    }
+
+    pub fn mcp_keys(&self) -> Result<Vec<McpKeyRow>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, name, hint, permissions, created_at, expires_at, last_used_at FROM mcp_keys ORDER BY created_at, id",
+        )?;
+        let rows = st
+            .query_map([], Self::mcp_key_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// `None` if there are `max` keys already. Keys expired for more than a
+    /// month are removed first.
+    pub fn insert_mcp_key(
+        &self,
+        name: &str,
+        token_hash: &[u8],
+        hint: &str,
+        permissions: &str,
+        expires_at: i64,
+        max: i64,
+    ) -> Result<Option<i64>> {
+        let now = now();
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM mcp_keys WHERE expires_at < ?1",
+            [now - AUDIT_KEEP],
+        )?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM mcp_keys", [], |r| r.get(0))?;
+        if n >= max {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO mcp_keys (name, token_hash, hint, permissions, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![name, token_hash, hint, permissions, now, expires_at],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    pub fn update_mcp_key(&self, id: i64, name: &str, permissions: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE mcp_keys SET name = ?2, permissions = ?3 WHERE id = ?1",
+            params![id, name, permissions],
+        )? > 0)
+    }
+
+    pub fn delete_mcp_key(&self, id: i64) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM mcp_keys WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    #[cfg(test)]
+    pub fn expire_mcp_keys(&self) {
+        self.conn()
+            .execute("UPDATE mcp_keys SET expires_at = 1", [])
+            .unwrap();
+    }
+
+    pub fn touch_mcp_key(&self, id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE mcp_keys SET last_used_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_mcp_audit(&self, key_id: i64, tool: &str, ok: bool, summary: &str) -> Result<()> {
+        let now = now();
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO mcp_audit (key_id, at, tool, ok, summary) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![key_id, now, tool, ok, summary],
+        )?;
+        c.execute("DELETE FROM mcp_audit WHERE at < ?1", [now - AUDIT_KEEP])?;
+        Ok(())
+    }
+
+    /// A key's calls, newest first, older than `before` (an entry id).
+    pub fn mcp_audit(
+        &self,
+        key_id: i64,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<McpAuditRow>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, at, tool, ok, summary FROM mcp_audit WHERE key_id = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+        )?;
+        let rows = st
+            .query_map(params![key_id, before.unwrap_or(i64::MAX), limit], |r| {
+                Ok(McpAuditRow {
+                    id: r.get(0)?,
+                    at: r.get(1)?,
+                    tool: r.get(2)?,
+                    ok: r.get(3)?,
+                    summary: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Calls per key in the last `secs` seconds.
+    pub fn mcp_audit_counts(&self, secs: i64) -> Result<std::collections::HashMap<i64, i64>> {
+        let c = self.conn();
+        let mut st =
+            c.prepare("SELECT key_id, COUNT(*) FROM mcp_audit WHERE at >= ?1 GROUP BY key_id")?;
+        let rows = st
+            .query_map([now() - secs], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 }
 

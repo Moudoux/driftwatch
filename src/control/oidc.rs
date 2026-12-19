@@ -846,7 +846,14 @@ mod tests {
         let control = ca.issue_control().unwrap();
         let tls =
             crate::pki::client_config(&ca.cert_pem, &control.cert_pem, &control.key_pem).unwrap();
+        let notify = crate::control::notify::Notifier::new(
+            None,
+            crate::pki::web_client_config(None).unwrap(),
+            &db,
+        )
+        .unwrap();
         let app = Arc::new(AppState {
+            notify,
             rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
             secure_cookies: false,
             search_domain: None,

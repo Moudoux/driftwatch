@@ -9,19 +9,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use axum::http::{HeaderValue, Method, Request, header};
+use axum::http::{Method, Request, header};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyAlgorithm, PublicKeyUse};
 use jsonwebtoken::{Algorithm, AlgorithmFamily, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256, Sha384, Sha512};
-use tokio_rustls::TlsConnector;
 use url::{Url, form_urlencoded};
+
+use crate::control::outbound::HttpClient;
 
 /// The discovery document and the keys are fetched again after this, so
 /// changed endpoints and rotated or withdrawn keys are picked up.
@@ -32,7 +30,6 @@ const JWKS_MIN_REFRESH: Duration = Duration::from_secs(60);
 /// Allowed clock difference to the provider for `exp`, `nbf` and `iat`.
 const LEEWAY: u64 = 60;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_BODY: usize = 1 << 20;
 
 /// The ID token algorithms accepted, if the provider announces them too.
 /// Never `none`. HMAC only ever with the client secret as the key.
@@ -158,7 +155,7 @@ impl Client {
             client_secret,
             redirect_uri,
             scopes,
-            http: HttpClient { tls },
+            http: HttpClient::new(tls, super::is_loopback, HTTP_TIMEOUT),
             cache: Default::default(),
         }
     }
@@ -485,103 +482,6 @@ fn access_token_hash(alg: Algorithm, access_token: &str) -> Result<String> {
         _ => bail!("no hash function is known for {alg:?}"),
     };
     Ok(URL_SAFE_NO_PAD.encode(&hash[..hash.len() / 2]))
-}
-
-// ---- HTTP client ----
-
-fn is_loopback(host: &str) -> bool {
-    super::is_loopback(host)
-}
-
-/// HTTPS client for the issuer: hyper over rustls (aws-lc-rs), with the
-/// built-in public roots plus `DRIFTWATCH_OIDC_CA_FILE`. Plain http is only
-/// allowed to loopback addresses (local testing). Redirects are not followed,
-/// so the client secret or a code can't be sent elsewhere.
-#[derive(Clone)]
-struct HttpClient {
-    tls: Arc<rustls::ClientConfig>,
-}
-
-impl HttpClient {
-    async fn get_json<T: DeserializeOwned>(&self, what: &str, url: &str) -> Result<T> {
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(url)
-            .header(header::ACCEPT, "application/json")
-            .body(Vec::new())?;
-        let (status, body) = self
-            .send(req)
-            .await
-            .map_err(|e| anyhow!("{what} at {url}: {e:#}"))?;
-        ensure!(status.is_success(), "{what} at {url}: HTTP {status}");
-        serde_json::from_slice(&body).map_err(|e| anyhow!("{what} at {url}: {e}"))
-    }
-
-    /// Sends a request and reads the answer, up to `MAX_BODY` bytes, within
-    /// `HTTP_TIMEOUT`.
-    async fn send(&self, req: Request<Vec<u8>>) -> Result<(axum::http::StatusCode, Bytes)> {
-        match tokio::time::timeout(HTTP_TIMEOUT, self.send_inner(req)).await {
-            Ok(r) => r,
-            Err(_) => bail!("request timed out"),
-        }
-    }
-
-    async fn send_inner(&self, req: Request<Vec<u8>>) -> Result<(axum::http::StatusCode, Bytes)> {
-        let (mut parts, body) = req.into_parts();
-        let uri = parts.uri.clone();
-        let https = match uri.scheme_str() {
-            Some("https") => true,
-            Some("http") => false,
-            _ => bail!("unsupported URL {uri}"),
-        };
-        let host = uri.host().context("URL has no host")?.to_string();
-        if !https && !is_loopback(&host) {
-            bail!("refusing plain http to {host}");
-        }
-        let bare = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_string();
-        let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
-        let addr = crate::dns::resolve(&bare, port, None).await?;
-        let tcp = tokio::net::TcpStream::connect(addr)
-            .await
-            .with_context(|| format!("connect to {host}:{port}"))?;
-
-        let authority = uri.authority().context("URL has no host")?.to_string();
-        parts.uri = uri
-            .path_and_query()
-            .map(|p| p.as_str())
-            .unwrap_or("/")
-            .parse()?;
-        parts
-            .headers
-            .insert(header::HOST, HeaderValue::from_str(&authority)?);
-        parts.headers.insert(
-            header::USER_AGENT,
-            HeaderValue::from_static(concat!("driftwatch/", env!("CARGO_PKG_VERSION"))),
-        );
-        let req = hyper::Request::from_parts(parts, Full::new(Bytes::from(body)));
-
-        let res = if https {
-            let name =
-                rustls_pki_types::ServerName::try_from(bare).context("invalid server name")?;
-            let tls = TlsConnector::from(self.tls.clone())
-                .connect(name, tcp)
-                .await
-                .with_context(|| format!("TLS handshake with {host}"))?;
-            crate::http::send(tls, req).await?
-        } else {
-            crate::http::send(tcp, req).await?
-        };
-        let status = res.status();
-        let body = Limited::new(res.into_body(), MAX_BODY)
-            .collect()
-            .await
-            .map_err(|e| anyhow!("read response from {host}: {e}"))?
-            .to_bytes();
-        Ok((status, body))
-    }
 }
 
 #[cfg(test)]

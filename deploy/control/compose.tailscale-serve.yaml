@@ -49,6 +49,10 @@ services:
       DRIFTWATCH_LOCAL: "true"
       # Resolve agent names with MagicDNS.
       DRIFTWATCH_DNS: 100.100.100.100
+      # Notifications through Switchboard (https://github.com/Moudoux/switchboard).
+      # Set the source token under Settings -> Notifications. http:// only for
+      # a container on the same Docker network, or loopback.
+      # DRIFTWATCH_SWITCHBOARD_URL: http://switchboard:8080
     volumes:
       - driftwatch-data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro

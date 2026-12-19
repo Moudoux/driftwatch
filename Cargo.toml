@@ -23,6 +23,9 @@ jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_
 libc = { version = "0.2.191", default-features = false }
 mime_guess = { version = "2.0.5", default-features = false }
 rand = { version = "0.10.5", default-features = false, features = ["std", "thread_rng"] }
+# Log line patterns (notification rules, MCP log search). Linear time; its
+# regex-automata is already in the tree through tracing-subscriber.
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "x509-parser", "pem", "aws_lc_rs"] }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"] }
 rust-embed = { version = "8.14.0", default-features = false }

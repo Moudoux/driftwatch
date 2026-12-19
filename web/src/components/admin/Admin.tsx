@@ -1,23 +1,27 @@
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
-import { href } from "../../lib/router";
+import { type AdminTab, href } from "../../lib/router";
 import type { SystemInfo } from "../../lib/types";
 import { Card, CodeBlock, cx, ErrorNote, PageHeader, SectionHeader, Spinner } from "../ui";
 import { Agents } from "./Agents";
+import { Mcp } from "./Mcp";
+import { Notifications } from "./Notifications";
 import { Passkeys } from "./Passkeys";
 import { SingleSignOn } from "./SingleSignOn";
 
-type Tab = "agents" | "passkeys" | "system";
+type Tab = AdminTab;
 
 export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
   const tabs: { id: Tab; label: string }[] = [
     { id: "agents", label: "Agents" },
+    { id: "notifications", label: "Notifications" },
+    { id: "mcp", label: "MCP" },
     { id: "passkeys", label: "Sign-in" },
     { id: "system", label: "System" },
   ];
   return (
     <div className="h-full overflow-y-auto">
-      <PageHeader title="Settings" description="Agents, sign-in and the control server.">
+      <PageHeader title="Settings" description="Agents, notifications, AI access, sign-in and the control server.">
         <nav className="-mb-px flex gap-5">
           {tabs.map((t) => (
             <a
@@ -36,6 +40,8 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
       </PageHeader>
       <div className="max-w-4xl px-5 py-6 sm:px-8">
         {tab === "agents" && <Agents onChanged={onChanged} />}
+        {tab === "notifications" && <Notifications />}
+        {tab === "mcp" && <Mcp />}
         {tab === "passkeys" && (
           <div className="space-y-10">
             <Passkeys />

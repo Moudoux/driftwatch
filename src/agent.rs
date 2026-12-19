@@ -23,7 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::{AgentConfig, decode_pem};
 use crate::docker::{self, Docker};
-use crate::model::{LogEvent, valid_container_ref};
+use crate::model::{LogEvent, RangeParams, RangeQuery, valid_container_ref};
 use crate::pki;
 
 /// How often an idle log stream sends a keep-alive event.
@@ -51,6 +51,7 @@ pub async fn run(cfg: AgentConfig) -> Result<()> {
         .route("/v1/info", get(info))
         .route("/v1/containers", get(containers))
         .route("/v1/logs", get(logs))
+        .route("/v1/logs/range", get(logs_range))
         .route("/v1/stats", get(stats))
         .route("/v1/sizes", get(sizes))
         .with_state(AgentState { docker });
@@ -142,6 +143,32 @@ async fn stats(State(s): State<AgentState>) -> Result<impl IntoResponse, AppErro
 
 async fn sizes(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
     Ok(Json(s.docker.sizes().await?))
+}
+
+/// How long one read of a range may take on the agent.
+pub const RANGE_BUDGET: Duration = Duration::from_secs(20);
+
+/// `GET /v1/logs/range`: one container's logs in a time range, filtered
+/// here so only the matches cross the network. Never answers 404: the
+/// control server takes a 404 to mean an agent from before this route.
+async fn logs_range(
+    State(s): State<AgentState>,
+    Query(p): Query<RangeParams>,
+) -> Result<Response, AppError> {
+    let q = RangeQuery::from(p);
+    if !valid_container_ref(&q.container) {
+        return Ok((StatusCode::BAD_REQUEST, "invalid container reference").into_response());
+    }
+    if let Err(e) = crate::filter::LineFilter::new(&q.filter) {
+        return Ok((StatusCode::BAD_REQUEST, format!("{e:#}")).into_response());
+    }
+    match s.docker.logs_range(&q, RANGE_BUDGET).await {
+        Ok(r) => Ok(Json(r).into_response()),
+        Err(e) if format!("{e:#}").contains("no such container") => {
+            Ok((StatusCode::BAD_REQUEST, format!("{e:#}")).into_response())
+        }
+        Err(e) => Err(AppError(e)),
+    }
 }
 
 #[derive(Deserialize)]

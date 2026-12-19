@@ -20,9 +20,11 @@ use tokio_rustls::TlsConnector;
 
 use super::db::{AgentRow, now};
 use super::usage::{self, MachineStats};
-use crate::agent::HEARTBEAT;
+use crate::agent::{HEARTBEAT, RANGE_BUDGET};
 use crate::docker::{Docker, SIZES_TIMEOUT};
-use crate::model::{ContainerInfo, ContainerSizes, HostInfo, LogEvent, StatsSample};
+use crate::model::{
+    ContainerInfo, ContainerSizes, HostInfo, LogEvent, LogRange, RangeQuery, StatsSample,
+};
 use crate::{dns, http, pki};
 
 pub type EventStream = Pin<Box<dyn Stream<Item = LogEvent> + Send>>;
@@ -221,6 +223,28 @@ impl Machine {
         }
     }
 
+    /// One container's logs in a time range, filtered on the machine.
+    pub async fn logs_range(&self, q: &RangeQuery) -> Result<LogRange> {
+        match &self.target {
+            Target::Local(d) => d.logs_range(q, RANGE_BUDGET).await,
+            Target::Remote(c) => c
+                .get_json_within(
+                    &format!("/v1/logs/range?{}", q.encode()),
+                    RANGE_BUDGET + Duration::from_secs(10),
+                )
+                .await?
+                .context("this agent is too old to read a range of logs; update its image"),
+        }
+    }
+
+    /// Usage over the next second, for when nobody has the UI open.
+    pub async fn usage_now(&self) -> Result<MachineStats> {
+        let first = self.sample().await?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let second = self.sample().await?;
+        Ok(usage::compute(Some(&first), &second))
+    }
+
     /// A never-ending (until all containers are removed or the viewer leaves)
     /// stream of log events. Remote streams reconnect after network trouble
     /// and resume from the last line received.
@@ -291,6 +315,15 @@ impl Machine {
     }
 }
 
+/// The outcome of one poll of a machine, for the notifications.
+pub struct Observation {
+    pub machine: Arc<Machine>,
+    pub online: bool,
+    pub error: Option<String>,
+    /// Empty while offline.
+    pub containers: Vec<ContainerInfo>,
+}
+
 #[derive(Default)]
 pub struct Registry {
     machines: RwLock<Vec<Arc<Machine>>>,
@@ -301,6 +334,7 @@ pub struct Registry {
     sizes_asked: Mutex<HashMap<String, Instant>>,
     last_viewed: Mutex<Option<Instant>>,
     pub wake: Notify,
+    observer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Observation>>,
 }
 
 impl Registry {
@@ -318,6 +352,15 @@ impl Registry {
             .unwrap()
             .retain(|id, _| ids.contains(id));
         self.wake.notify_one();
+    }
+
+    /// Every poll's outcome is sent here from now on.
+    pub fn observe(&self, tx: tokio::sync::mpsc::UnboundedSender<Observation>) {
+        let _ = self.observer.set(tx);
+    }
+
+    pub async fn machines(&self) -> Vec<Arc<Machine>> {
+        self.machines.read().await.clone()
     }
 
     pub async fn get(&self, id: &str) -> Option<Arc<Machine>> {
@@ -458,6 +501,18 @@ impl Registry {
                 entry.error = Some(msg);
                 entry.latency_ms = None;
             }
+        }
+        if let Some(tx) = self.observer.get() {
+            let _ = tx.send(Observation {
+                machine: m.clone(),
+                online: entry.online,
+                error: entry.error.clone(),
+                containers: if entry.online {
+                    entry.containers.clone()
+                } else {
+                    Vec::new()
+                },
+            });
         }
     }
 

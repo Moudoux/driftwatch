@@ -22,7 +22,11 @@ _Last updated: 2026-12-19_
 
 - Usage stats (2026-12-19): CPU, memory, disk, network and uptime per machine and container. Checked against `docker stats`, `free` and `df` with the agent in a hardened container (uid 1001, no capabilities, read-only, shared network namespace) behind the docker-api nginx proxy. Also an older agent with the new control server, and a proxy that refuses `stats`. The amd64 and arm64 images build and start.
 
+- Notifications through Switchboard and MCP (2026-12-19): unit and end-to-end tests (`cargo test`: rules, the engine against a fake Switchboard on loopback, the token and rule routes, the MCP endpoint with scoped keys). Also run live with rootless Docker: control with local collection plus an agent on 127.0.0.1, a fake Switchboard: log rules over the local socket and through the agent (exclude, stderr only, the quiet time's summary), a container exiting with code 1, the agent stopped and started (offline, back online), and every MCP tool through the agent's `/v1/logs/range`, with the key's machine and container scope. The Notifications and MCP pages were checked in headless Chrome.
+
 ## Not verified yet
+
+- **Notifications against the real Switchboard** on the Pi (only a fake one was used), and the rule and key dialogs in a real browser (only the pages' first view was screenshotted).
 
 - **Usage stats on the Pi and the Oracle servers**: CPU names on arm64 come from a table (unit tested), and host network through the `/sys` mounts has only been checked on the Pi with a throwaway container (2026-12-19).
 

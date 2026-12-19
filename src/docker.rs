@@ -1,6 +1,6 @@
 //! A small read-only Docker Engine API client. Only GET requests are ever made.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -15,15 +15,19 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, UnixStream};
 
+use crate::filter::LineFilter;
 use crate::host;
 use crate::http;
 use crate::model::{
     ContainerInfo, ContainerSample, ContainerSize, ContainerSizes, ContainerUsage, HostInfo,
-    LogEvent, MemUsage, NetBytes, StatsSample, StreamKind,
+    LogEvent, LogRange, MemUsage, NetBytes, RangeLine, RangeQuery, StatsSample, StreamKind,
 };
 
 /// Longest single log message forwarded; longer ones are truncated.
 const MAX_LINE: usize = 16 * 1024;
+
+/// The most lines one read of a range returns.
+pub const MAX_RANGE_LINES: u32 = 5000;
 
 /// How long Docker may take to add up the containers' disk usage.
 pub const SIZES_TIMEOUT: Duration = Duration::from_secs(120);
@@ -348,6 +352,81 @@ impl Docker {
         Ok(Some(serde_json::from_slice(&body)?))
     }
 
+    /// Reads one container's logs in a time range without following them.
+    /// Without a filter Docker's `tail` picks the newest `limit` lines; with
+    /// one every line in the range is read, until `budget` runs out, and the
+    /// newest `limit` matches are kept.
+    pub async fn logs_range(&self, q: &RangeQuery, budget: Duration) -> Result<LogRange> {
+        let filter = LineFilter::new(&q.filter)?;
+        let deadline = tokio::time::Instant::now() + budget;
+        let containers = self.containers().await?;
+        let id = resolve_ids(&containers, std::slice::from_ref(&q.container))?.remove(0);
+        let inspect = self
+            .inspect(&id)
+            .await?
+            .with_context(|| format!("no such container: {}", q.container))?;
+        let mut c = Collector {
+            filter: &filter,
+            since: q.since,
+            until: q.until,
+            limit: q.limit.clamp(1, MAX_RANGE_LINES) as usize,
+            lines: VecDeque::new(),
+            matched: 0,
+            scanned: 0,
+            last: None,
+        };
+        let ts = |t: i64| format!("{}.{:06}", t.div_euclid(1_000_000), t.rem_euclid(1_000_000));
+        let mut path = format!("/containers/{id}/logs?follow=0&stdout=1&stderr=1&timestamps=1");
+        if let Some(s) = q.since {
+            path.push_str(&format!("&since={}", ts(s)));
+        }
+        if let Some(u) = q.until {
+            path.push_str(&format!("&until={}", ts(u)));
+        }
+        if filter.is_empty() {
+            path.push_str(&format!("&tail={}", c.limit));
+        }
+        let res = tokio::time::timeout_at(deadline, self.get(&path))
+            .await
+            .context("Docker request timed out")??;
+        if !res.status().is_success() {
+            http::read_ok(res).await?;
+            bail!("Docker refused to read the logs");
+        }
+        let mut decoder = Decoder::new(inspect.config.tty);
+        let mut body = res.into_body();
+        let mut complete = true;
+        loop {
+            let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+                Err(_) => {
+                    complete = false;
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Err(e))) => bail!("read logs: {e}"),
+                Ok(Some(Ok(f))) => f,
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            for (kind, raw) in decoder.push(&data) {
+                c.push(&id, kind, &raw);
+            }
+        }
+        if complete {
+            for (kind, raw) in decoder.finish() {
+                c.push(&id, kind, &raw);
+            }
+        }
+        Ok(LogRange {
+            lines: c.lines.into(),
+            matched: c.matched,
+            scanned: c.scanned,
+            complete,
+            scanned_until: c.last,
+        })
+    }
+
     /// Follows the logs of several containers, merged into one stream.
     pub fn follow_many(
         &self,
@@ -468,6 +547,40 @@ impl Docker {
                 }
             }
         })
+    }
+}
+
+/// Keeps the newest matching lines of a range.
+struct Collector<'a> {
+    filter: &'a LineFilter,
+    since: Option<i64>,
+    until: Option<i64>,
+    limit: usize,
+    lines: VecDeque<RangeLine>,
+    matched: u64,
+    scanned: u64,
+    last: Option<i64>,
+}
+
+impl Collector<'_> {
+    fn push(&mut self, id: &str, kind: StreamKind, raw: &[u8]) {
+        let LogEvent::Line { s, t, m, .. } = to_event(id, kind, raw) else {
+            return;
+        };
+        // Docker's `since` and `until` aren't exact.
+        if self.since.is_some_and(|x| t < x) || self.until.is_some_and(|x| t >= x) {
+            return;
+        }
+        self.scanned += 1;
+        self.last = Some(t);
+        if !self.filter.matches(s, &m) {
+            return;
+        }
+        self.matched += 1;
+        self.lines.push_back(RangeLine { t, s, m });
+        if self.lines.len() > self.limit {
+            self.lines.pop_front();
+        }
     }
 }
 

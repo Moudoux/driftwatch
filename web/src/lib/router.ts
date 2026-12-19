@@ -9,12 +9,15 @@ import { useEffect, useState } from "react";
  *   #/admin/<tab>               admin
  *   #/invite/<token>            register a passkey from an invite link
  */
+export type AdminTab = "agents" | "notifications" | "mcp" | "passkeys" | "system";
+const ADMIN_TABS: AdminTab[] = ["agents", "notifications", "mcp", "passkeys", "system"];
+
 export type Route =
   | { name: "overview" }
   | { name: "machine"; machine: string }
   | { name: "container"; machine: string; container: string }
   | { name: "project"; machine: string; project: string }
-  | { name: "admin"; tab: "agents" | "passkeys" | "system" }
+  | { name: "admin"; tab: AdminTab }
   | { name: "invite"; token: string };
 
 export function parseRoute(hash: string): Route {
@@ -25,7 +28,7 @@ export function parseRoute(hash: string): Route {
     return { name: "project", machine: parts[1], project: parts[3] };
   if (parts[0] === "m" && parts[1] && !parts[2]) return { name: "machine", machine: parts[1] };
   if (parts[0] === "admin") {
-    const tab = parts[1] === "passkeys" || parts[1] === "system" ? parts[1] : "agents";
+    const tab = ADMIN_TABS.find((t) => t === parts[1]) ?? "agents";
     return { name: "admin", tab };
   }
   if (parts[0] === "invite" && parts[1]) return { name: "invite", token: parts[1] };

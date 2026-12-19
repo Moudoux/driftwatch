@@ -1,0 +1,1064 @@
+//! Turns what the poller sees, and the logs of the containers that log rules
+//! cover, into notifications.
+//!
+//! - **Machines** come from every poll (`Registry::observe`), viewed or not:
+//!   a machine rule fires once it has been unreachable for its wait, and
+//!   says so again (if asked) when it is back.
+//! - **Containers** are compared with the previous poll, by name, so a
+//!   compose-recreated container is the same one. A new id means it was
+//!   recreated, which is not news. Each rule tells about a container once,
+//!   until it has run (healthily) for [`STABLE_SECS`] again.
+//! - **Log lines** are followed only for running containers that an enabled
+//!   log rule covers, and only while notifications are on: one stream per
+//!   machine, restarted from the last line seen when that set or the rules
+//!   change. After a notification, further matches of a rule in the same
+//!   container are counted during its quiet time and sent as one.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use super::rules::{self, Kind, Rule};
+use super::{Current, Message, shorten};
+use crate::control::App;
+use crate::control::db::now;
+use crate::control::machines::{Machine, Observation};
+use crate::docker::now_micros;
+use crate::model::{ContainerInfo, LogEvent, StreamKind};
+
+/// How long a container must run (and not be unhealthy) to count as well
+/// again, so a restart loop doesn't say "running again" between crashes.
+const STABLE_SECS: u64 = 60;
+const MAX_LINE: usize = 2000;
+
+/// What a container looked like at one poll.
+#[derive(Debug, Clone)]
+struct Snap {
+    id: String,
+    state: String,
+    unhealthy: bool,
+    exit: Option<i32>,
+    uptime: Option<u64>,
+}
+
+impl Snap {
+    fn of(c: &ContainerInfo) -> Snap {
+        Snap {
+            id: c.id.clone(),
+            state: c.state.clone(),
+            unhealthy: rules::is_unhealthy(&c.status),
+            exit: rules::exit_code(&c.status),
+            uptime: rules::uptime_secs(&c.status),
+        }
+    }
+
+    fn well(&self) -> bool {
+        self.state == "running" && !self.unhealthy && self.uptime.unwrap_or(0) >= STABLE_SECS
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ContainerEvent {
+    Stopped(Option<i32>),
+    Restarting(Option<i32>),
+    Unhealthy,
+}
+
+/// What a container rule says about a change between two polls.
+fn container_event(kind: &Kind, prev: &Snap, now: &Snap) -> Option<ContainerEvent> {
+    let Kind::Container {
+        stopped,
+        only_failures,
+        unhealthy,
+        restarting,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    if prev.id != now.id {
+        return None;
+    }
+    let was_up = prev.state == "running";
+    if *stopped
+        && was_up
+        && matches!(now.state.as_str(), "exited" | "dead")
+        && (!only_failures || rules::is_failure(now.exit))
+    {
+        return Some(ContainerEvent::Stopped(now.exit));
+    }
+    if *restarting {
+        let entered = now.state == "restarting" && prev.state != "restarting";
+        // Up for less time than before: it restarted between two polls.
+        let quick = was_up
+            && now.state == "running"
+            && matches!((prev.uptime, now.uptime), (Some(a), Some(b)) if b < a);
+        if entered || quick {
+            return Some(ContainerEvent::Restarting(now.exit));
+        }
+    }
+    if *unhealthy && now.unhealthy && !prev.unhealthy {
+        return Some(ContainerEvent::Unhealthy);
+    }
+    None
+}
+
+struct MachineState {
+    machine: Arc<Machine>,
+    online: bool,
+    offline_since: Option<i64>,
+    error: Option<String>,
+    /// Machine rules that said it is offline.
+    alerted: HashSet<i64>,
+    /// By name; empty until the first poll that reached it.
+    containers: HashMap<String, Snap>,
+    /// As the last poll that reached it listed them.
+    listed: Vec<ContainerInfo>,
+}
+
+/// A log line that matched a rule.
+#[derive(Debug)]
+pub struct Hit {
+    rule_id: i64,
+    machine: String,
+    container: String,
+    stream: StreamKind,
+    line: String,
+}
+
+struct Throttle {
+    until: i64,
+    /// Matches since the last notification.
+    pending: u64,
+    last: Option<String>,
+}
+
+struct Watcher {
+    machine: Arc<Machine>,
+    ids: Vec<String>,
+    version: u64,
+    task: JoinHandle<()>,
+    /// The last line's time, to resume from.
+    last_t: Arc<AtomicI64>,
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub struct Engine {
+    app: App,
+    hits: mpsc::UnboundedSender<Hit>,
+    machines: HashMap<String, MachineState>,
+    /// (rule, machine, container) told about and not well again since.
+    container_alerts: HashSet<(i64, String, String)>,
+    throttles: HashMap<(i64, String, String), Throttle>,
+    watchers: HashMap<String, Watcher>,
+}
+
+pub fn spawn(app: App) {
+    let (obs_tx, obs_rx) = mpsc::unbounded_channel();
+    app.registry.observe(obs_tx);
+    let (engine, hits_rx) = Engine::new(app);
+    tokio::spawn(engine.run(obs_rx, hits_rx));
+}
+
+impl Engine {
+    fn new(app: App) -> (Engine, mpsc::UnboundedReceiver<Hit>) {
+        let (hits, hits_rx) = mpsc::unbounded_channel();
+        let engine = Engine {
+            app,
+            hits,
+            machines: HashMap::new(),
+            container_alerts: HashSet::new(),
+            throttles: HashMap::new(),
+            watchers: HashMap::new(),
+        };
+        (engine, hits_rx)
+    }
+
+    async fn run(
+        mut self,
+        mut obs: mpsc::UnboundedReceiver<Observation>,
+        mut hits: mpsc::UnboundedReceiver<Hit>,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        let mut ticks = 0u32;
+        let app = self.app.clone();
+        loop {
+            tokio::select! {
+                Some(o) = obs.recv() => self.observed(o),
+                Some(h) = hits.recv() => self.hit(h),
+                _ = app.notify.changed.notified() => self.rules_changed(),
+                _ = tick.tick() => {
+                    self.flush();
+                    ticks += 1;
+                    if ticks.is_multiple_of(12) {
+                        self.prune().await;
+                    }
+                }
+            }
+        }
+    }
+
+    fn observed(&mut self, o: Observation) {
+        let app = self.app.clone();
+        let origin = app.rp.origin.as_str();
+        let cur = app.notify.current();
+        let now = now();
+        let id = o.machine.id.clone();
+        let st = self
+            .machines
+            .entry(id.clone())
+            .or_insert_with(|| MachineState {
+                machine: o.machine.clone(),
+                online: o.online,
+                offline_since: None,
+                error: None,
+                alerted: HashSet::new(),
+                containers: HashMap::new(),
+                listed: Vec::new(),
+            });
+        st.machine = o.machine.clone();
+        st.online = o.online;
+        let name = o.machine.name.clone();
+        let mut out = Vec::new();
+
+        if o.online {
+            if let Some(since) = st.offline_since.take() {
+                for rule_id in std::mem::take(&mut st.alerted) {
+                    let Some(rule) = cur.rule(rule_id) else {
+                        continue;
+                    };
+                    if let Kind::MachineOffline { recovery: true, .. } = rule.spec.kind
+                        && rule.spec.enabled
+                    {
+                        out.push(Message {
+                            rule_id: Some(rule.id),
+                            title: format!("{name} is back online"),
+                            body: format!(
+                                "Driftwatch can reach it again, after {}.",
+                                duration(now - since)
+                            ),
+                            priority: rule.spec.priority.min(2),
+                            tags: vec!["driftwatch".into(), "machine-online".into()],
+                            url: None,
+                            data: json!({ "kind": "machine_online", "machine": id, "rule": rule.spec.name }),
+                        });
+                    }
+                }
+            }
+            st.error = None;
+        } else {
+            let since = *st.offline_since.get_or_insert(now);
+            st.error.clone_from(&o.error);
+            for rule in cur
+                .rules
+                .iter()
+                .filter(|r| r.spec.enabled && r.covers_machine(&id))
+            {
+                let Kind::MachineOffline { after_secs, .. } = rule.spec.kind else {
+                    continue;
+                };
+                if st.alerted.contains(&rule.id) || now - since < i64::from(after_secs) {
+                    continue;
+                }
+                let why = o
+                    .error
+                    .as_deref()
+                    .map(|e| format!(": {}", shorten(e, 400)))
+                    .unwrap_or_default();
+                let m = Message {
+                    rule_id: Some(rule.id),
+                    title: format!("{name} is offline"),
+                    body: format!("Driftwatch can't reach it{why}"),
+                    priority: rule.spec.priority,
+                    tags: vec!["driftwatch".into(), "machine-offline".into()],
+                    url: link(origin, &cur, &id, None),
+                    data: json!({ "kind": "machine_offline", "machine": id, "rule": rule.spec.name }),
+                };
+                if app.notify.queue(m) {
+                    st.alerted.insert(rule.id);
+                }
+            }
+        }
+
+        if o.online {
+            let mut next = HashMap::new();
+            for c in &o.containers {
+                let snap = Snap::of(c);
+                let prev = st.containers.get(&c.name);
+                for rule in cur.rules.iter().filter(|r| {
+                    r.spec.enabled
+                        && matches!(r.spec.kind, Kind::Container { .. })
+                        && r.covers_machine(&id)
+                        && r.covers_container(&c.name)
+                }) {
+                    let key = (rule.id, id.clone(), c.name.clone());
+                    let alerted = self.container_alerts.contains(&key);
+                    if alerted && snap.well() {
+                        self.container_alerts.remove(&key);
+                        if let Kind::Container { recovery: true, .. } = rule.spec.kind {
+                            out.push(Message {
+                                rule_id: Some(rule.id),
+                                title: format!("{} is running again on {name}", c.name),
+                                body: format!("It has been up for {}.", c.status.trim_start_matches("Up ")),
+                                priority: rule.spec.priority.min(2),
+                                tags: vec!["driftwatch".into(), "container-running".into()],
+                                url: None,
+                                data: json!({ "kind": "container_running", "machine": id, "container": c.name, "rule": rule.spec.name }),
+                            });
+                        }
+                        continue;
+                    }
+                    if alerted {
+                        continue;
+                    }
+                    let Some(ev) = prev.and_then(|p| container_event(&rule.spec.kind, p, &snap))
+                    else {
+                        continue;
+                    };
+                    let (what, body, tag) = match ev {
+                        ContainerEvent::Stopped(code) => (
+                            "stopped",
+                            exit_words(code, "It exited"),
+                            "container-stopped",
+                        ),
+                        ContainerEvent::Restarting(code) => (
+                            "is restarting",
+                            exit_words(code, "Docker restarted it after it exited"),
+                            "container-restarting",
+                        ),
+                        ContainerEvent::Unhealthy => (
+                            "is unhealthy",
+                            "Its health check is failing.".to_string(),
+                            "container-unhealthy",
+                        ),
+                    };
+                    let m = Message {
+                        rule_id: Some(rule.id),
+                        title: format!("{} {what} on {name}", c.name),
+                        body,
+                        priority: rule.spec.priority,
+                        tags: vec!["driftwatch".into(), tag.into()],
+                        url: None,
+                        data: json!({
+                            "kind": tag.replace('-', "_"),
+                            "machine": id,
+                            "container": c.name,
+                            "rule": rule.spec.name,
+                        }),
+                    };
+                    if app.notify.queue(Message {
+                        url: link(origin, &cur, &id, Some(&c.name)),
+                        ..m
+                    }) {
+                        self.container_alerts.insert(key);
+                    }
+                }
+                next.insert(c.name.clone(), snap);
+            }
+            // Gone containers are forgotten, and so is what was said of them.
+            self.container_alerts
+                .retain(|(_, m, c)| *m != id || next.contains_key(c));
+            st.containers = next;
+            st.listed = o.containers;
+        }
+
+        for mut m in out {
+            let container = m.data["container"].as_str().map(str::to_owned);
+            m.url = link(origin, &cur, &id, container.as_deref());
+            app.notify.queue(m);
+        }
+        self.update_watcher(&cur, &id);
+    }
+
+    fn hit(&mut self, h: Hit) {
+        let cur = self.app.notify.current();
+        let Some(rule) = cur.rule(h.rule_id).cloned() else {
+            return;
+        };
+        let Kind::Log {
+            cooldown_secs,
+            include_line,
+            ..
+        } = rule.spec.kind
+        else {
+            return;
+        };
+        if !rule.spec.enabled {
+            return;
+        }
+        let now = now();
+        let key = (rule.id, h.machine.clone(), h.container.clone());
+        let line = format!(
+            "{}{}",
+            if h.stream == StreamKind::Stderr {
+                "[stderr] "
+            } else {
+                ""
+            },
+            shorten(&h.line, MAX_LINE)
+        );
+        if let Some(t) = self.throttles.get_mut(&key)
+            && now < t.until
+        {
+            t.pending += 1;
+            t.last = Some(line);
+            return;
+        }
+        let body = if include_line {
+            line
+        } else {
+            "A log line matched.".into()
+        };
+        self.send_log(&cur, &rule, &h.machine, &h.container, body);
+        self.throttles.insert(
+            key,
+            Throttle {
+                until: now + i64::from(cooldown_secs),
+                pending: 0,
+                last: None,
+            },
+        );
+    }
+
+    fn send_log(&self, cur: &Current, rule: &Rule, machine: &str, container: &str, body: String) {
+        let machine_name = self
+            .machines
+            .get(machine)
+            .map(|s| s.machine.name.clone())
+            .unwrap_or_else(|| machine.to_string());
+        self.app.notify.queue(Message {
+            rule_id: Some(rule.id),
+            title: format!("{}: {container} on {machine_name}", rule.spec.name),
+            body,
+            priority: rule.spec.priority,
+            tags: vec!["driftwatch".into(), "log-match".into()],
+            url: link(&self.app.rp.origin, cur, machine, Some(container)),
+            data: json!({ "kind": "log_match", "machine": machine, "container": container, "rule": rule.spec.name }),
+        });
+    }
+
+    /// Sends what the quiet times held back.
+    fn flush(&mut self) {
+        let now = now();
+        let cur = self.app.notify.current();
+        let due: Vec<_> = self
+            .throttles
+            .iter()
+            .filter(|(_, t)| now >= t.until)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in due {
+            let Some(t) = self.throttles.remove(&key) else {
+                continue;
+            };
+            if t.pending == 0 {
+                continue;
+            }
+            let Some(rule) = cur.rule(key.0).cloned() else {
+                continue;
+            };
+            let Kind::Log {
+                cooldown_secs,
+                include_line,
+                ..
+            } = rule.spec.kind
+            else {
+                continue;
+            };
+            let more = if t.pending == 1 {
+                "1 more line matched".to_string()
+            } else {
+                format!("{} more lines matched", t.pending)
+            };
+            let body = match (&t.last, include_line) {
+                (Some(line), true) => format!("{more}. The last:\n{line}"),
+                _ => format!("{more}."),
+            };
+            self.send_log(&cur, &rule, &key.1, &key.2, body);
+            // Still busy: keep counting.
+            self.throttles.insert(
+                key,
+                Throttle {
+                    until: now + i64::from(cooldown_secs),
+                    pending: 0,
+                    last: None,
+                },
+            );
+        }
+    }
+
+    fn rules_changed(&mut self) {
+        let cur = self.app.notify.current();
+        let ids: Vec<String> = self.machines.keys().cloned().collect();
+        for id in ids {
+            self.update_watcher(&cur, &id);
+        }
+        // Rules that are gone, or turned off, say nothing more.
+        let live = |id: i64| cur.rule(id).is_some_and(|r| r.spec.enabled);
+        self.container_alerts.retain(|(r, _, _)| live(*r));
+        self.throttles.retain(|(r, _, _), _| live(*r));
+        for st in self.machines.values_mut() {
+            st.alerted.retain(|r| live(*r));
+        }
+    }
+
+    /// Forgets machines that were removed.
+    async fn prune(&mut self) {
+        let ids: HashSet<String> = self
+            .app
+            .registry
+            .machines()
+            .await
+            .into_iter()
+            .map(|m| m.id.clone())
+            .collect();
+        self.machines.retain(|id, _| ids.contains(id));
+        self.watchers.retain(|id, _| ids.contains(id));
+        self.container_alerts.retain(|(_, m, _)| ids.contains(m));
+        self.throttles.retain(|(_, m, _), _| ids.contains(m));
+    }
+
+    /// Follows the logs the log rules need on this machine, and nothing else.
+    fn update_watcher(&mut self, cur: &Current, id: &str) {
+        let Some(st) = self.machines.get(id) else {
+            return;
+        };
+        let rules: Vec<Arc<Rule>> = if cur.active() {
+            cur.rules
+                .iter()
+                .filter(|r| {
+                    r.spec.enabled
+                        && matches!(r.spec.kind, Kind::Log { .. })
+                        && r.covers_machine(id)
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut targets: Vec<(String, String)> = st
+            .listed
+            .iter()
+            .filter(|c| matches!(c.state.as_str(), "running" | "restarting"))
+            .filter(|c| rules.iter().any(|r| r.covers_container(&c.name)))
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+        targets.sort();
+        let ids: Vec<String> = targets.iter().map(|(i, _)| i.clone()).collect();
+
+        if ids.is_empty() {
+            self.watchers.remove(id);
+            return;
+        }
+        let since = match self.watchers.get(id) {
+            Some(w)
+                if Arc::ptr_eq(&w.machine, &st.machine)
+                    && w.ids == ids
+                    && w.version == cur.version
+                    && !w.task.is_finished() =>
+            {
+                return;
+            }
+            Some(w) => match w.last_t.load(Ordering::Relaxed) {
+                0 => now_micros(),
+                t => t,
+            },
+            None => now_micros(),
+        };
+        let last_t = Arc::new(AtomicI64::new(0));
+        let names: HashMap<String, String> = targets.into_iter().collect();
+        let machine = st.machine.clone();
+        let hits = self.hits.clone();
+        let task = {
+            let (machine, last_t, ids) = (machine.clone(), last_t.clone(), ids.clone());
+            tokio::spawn(async move {
+                let mut events = machine.clone().logs(ids, 0, Some(since));
+                while let Some(ev) = events.next().await {
+                    let LogEvent::Line { c, s, t, m } = ev else {
+                        continue;
+                    };
+                    last_t.store(t, Ordering::Relaxed);
+                    let Some(name) = names.get(&c) else {
+                        continue;
+                    };
+                    for r in &rules {
+                        if r.covers_container(name)
+                            && r.filter.as_ref().is_some_and(|f| f.matches(s, &m))
+                        {
+                            let _ = hits.send(Hit {
+                                rule_id: r.id,
+                                machine: machine.id.clone(),
+                                container: name.clone(),
+                                stream: s,
+                                line: m.clone(),
+                            });
+                        }
+                    }
+                }
+            })
+        };
+        tracing::debug!(
+            "following {} container(s) on {} for notifications",
+            ids.len(),
+            machine.id
+        );
+        self.watchers.insert(
+            id.to_string(),
+            Watcher {
+                machine,
+                ids,
+                version: cur.version,
+                task,
+                last_t,
+            },
+        );
+    }
+}
+
+/// Where in the UI a notification is about, if the settings ask for links.
+fn link(origin: &str, cur: &Current, machine: &str, container: Option<&str>) -> Option<String> {
+    cur.link.then(|| match container {
+        Some(c) => format!("{origin}/#/m/{machine}/c/{c}"),
+        None => format!("{origin}/#/m/{machine}"),
+    })
+}
+
+fn exit_words(code: Option<i32>, lead: &str) -> String {
+    match code {
+        Some(137) => {
+            format!("{lead} with code 137: it was killed (out of memory, or docker kill).")
+        }
+        Some(c) => format!("{lead} with code {c}."),
+        None => format!("{lead}."),
+    }
+}
+
+/// "3 minutes", "2 hours".
+fn duration(secs: i64) -> String {
+    let s = secs.max(0);
+    let (n, unit) = match s {
+        0..120 => (s, "second"),
+        120..7200 => (s / 60, "minute"),
+        7200..172_800 => (s / 3600, "hour"),
+        _ => (s / 86_400, "day"),
+    };
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::db::NotifySettingsRow;
+    use crate::control::notify::Notifier;
+    use crate::control::notify::rules::RuleSpec;
+    use crate::control::testing;
+    use crate::filter::FilterSpec;
+
+    fn info(name: &str, state: &str, status: &str) -> ContainerInfo {
+        ContainerInfo {
+            id: format!("{name}-id"),
+            name: name.into(),
+            image: "img".into(),
+            state: state.into(),
+            status: status.into(),
+            created: 0,
+            project: None,
+            service: None,
+        }
+    }
+
+    /// An app connected to a fake Switchboard, with these rules.
+    async fn connected(rules: &[RuleSpec]) -> (testing::TestApp, testing::Inbox) {
+        let (url, inbox) = testing::switchboard().await;
+        let t = testing::app(Some(&url)).await;
+        let app = &t.app;
+        app.db
+            .set_notify_settings(&NotifySettingsRow {
+                token: Some("sb_good_0123456789".into()),
+                enabled: true,
+                link: true,
+            })
+            .unwrap();
+        for r in rules {
+            let spec = r.clone().validate(&["pi".into(), "nas".into()]).unwrap();
+            app.db
+                .insert_notify_rule(&serde_json::to_string(&spec).unwrap(), 100)
+                .unwrap();
+        }
+        app.notify.reload(&app.db).unwrap();
+        Notifier::spawn_sender(app.clone());
+        (t, inbox)
+    }
+
+    fn rule(kind: Kind, machines: Option<&[&str]>, containers: Option<&[&str]>) -> RuleSpec {
+        RuleSpec {
+            name: "Rule".into(),
+            enabled: true,
+            priority: 4,
+            machines: machines.map(|m| m.iter().map(|s| s.to_string()).collect()),
+            containers: containers.map(|c| c.iter().map(|s| s.to_string()).collect()),
+            kind,
+        }
+    }
+
+    async fn observe(e: &mut Engine, id: &str, online: bool, containers: Vec<ContainerInfo>) {
+        let machine = e.app.registry.get(id).await.unwrap();
+        e.observed(Observation {
+            machine,
+            online,
+            error: (!online).then(|| "connection refused".to_string()),
+            containers,
+        });
+    }
+
+    #[tokio::test]
+    async fn machine_offline_and_back() {
+        let (t, inbox) = connected(&[rule(
+            Kind::MachineOffline {
+                after_secs: 0,
+                recovery: true,
+            },
+            Some(&["pi"]),
+            None,
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        observe(&mut e, "pi", true, vec![]).await;
+        observe(&mut e, "pi", false, vec![]).await;
+        // Out of the rule's scope.
+        observe(&mut e, "nas", false, vec![]).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (token, m) = &got[0];
+        assert_eq!(token, "sb_good_0123456789");
+        assert_eq!(m["title"], "Raspberry Pi is offline");
+        assert_eq!(m["body"], "Driftwatch can't reach it: connection refused");
+        assert_eq!(m["priority"], 4);
+        assert_eq!(m["url"], "http://localhost:8080/#/m/pi");
+        assert_eq!(m["data"]["kind"], "machine_offline");
+
+        observe(&mut e, "pi", false, vec![]).await;
+        observe(&mut e, "pi", true, vec![]).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "told once, then back: {got:?}");
+        assert_eq!(got[0].1["title"], "Raspberry Pi is back online");
+        assert_eq!(got[0].1["priority"], 2);
+
+        let log = t.app.db.notify_log(10).unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().all(|l| l.status == "sent"), "{log:?}");
+    }
+
+    #[tokio::test]
+    async fn offline_waits_for_its_time() {
+        let (t, inbox) = connected(&[rule(
+            Kind::MachineOffline {
+                after_secs: 3600,
+                recovery: true,
+            },
+            None,
+            None,
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        observe(&mut e, "pi", false, vec![]).await;
+        observe(&mut e, "pi", true, vec![]).await;
+        assert!(inbox.wait(1).await.is_empty(), "a blip says nothing");
+    }
+
+    #[tokio::test]
+    async fn containers_that_fail() {
+        let (t, inbox) = connected(&[rule(
+            Kind::Container {
+                stopped: true,
+                only_failures: true,
+                unhealthy: true,
+                restarting: true,
+                recovery: true,
+            },
+            None,
+            Some(&["web*"]),
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let up = |n: &str| info(n, "running", "Up 2 hours");
+        observe(&mut e, "pi", true, vec![up("web"), up("web-2"), up("db")]).await;
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![
+                info("web", "exited", "Exited (1) 1 second ago"),
+                // A clean stop.
+                info("web-2", "exited", "Exited (143) 1 second ago"),
+                // Out of scope.
+                info("db", "exited", "Exited (1) 1 second ago"),
+            ],
+        )
+        .await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "web stopped on Raspberry Pi");
+        assert_eq!(got[0].1["body"], "It exited with code 1.");
+        assert_eq!(got[0].1["url"], "http://localhost:8080/#/m/pi/c/web");
+
+        // Up again, but not for long enough to count.
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "running", "Up 5 seconds")],
+        )
+        .await;
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "exited", "Exited (1) 1 second ago")],
+        )
+        .await;
+        assert!(inbox.wait(1).await.is_empty(), "told once until it is well");
+
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "running", "Up 2 minutes")],
+        )
+        .await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "web is running again on Raspberry Pi");
+    }
+
+    #[tokio::test]
+    async fn log_lines_and_quiet_time() {
+        let (t, inbox) = connected(&[rule(
+            Kind::Log {
+                filter: FilterSpec {
+                    pattern: "panic".into(),
+                    ..Default::default()
+                },
+                cooldown_secs: 60,
+                include_line: true,
+            },
+            None,
+            None,
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "running", "Up 2 hours")],
+        )
+        .await;
+        let rule_id = t.app.notify.current().rules[0].id;
+        let hit = |line: &str| Hit {
+            rule_id,
+            machine: "pi".into(),
+            container: "web".into(),
+            stream: StreamKind::Stderr,
+            line: line.into(),
+        };
+        e.hit(hit("thread 'main' panicked at 1"));
+        e.hit(hit("thread 'main' panicked at 2"));
+        e.hit(hit("thread 'main' panicked at 3"));
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "Rule: web on Raspberry Pi");
+        assert_eq!(got[0].1["body"], "[stderr] thread 'main' panicked at 1");
+
+        e.flush();
+        assert!(inbox.wait(1).await.is_empty(), "still quiet");
+        for t in e.throttles.values_mut() {
+            t.until = 0;
+        }
+        e.flush();
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            got[0].1["body"],
+            "2 more lines matched. The last:\n[stderr] thread 'main' panicked at 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_without_a_token() {
+        let (t, inbox) = connected(&[rule(
+            Kind::MachineOffline {
+                after_secs: 0,
+                recovery: true,
+            },
+            None,
+            None,
+        )])
+        .await;
+        t.app
+            .db
+            .set_notify_settings(&NotifySettingsRow {
+                token: None,
+                enabled: true,
+                link: true,
+            })
+            .unwrap();
+        t.app.notify.reload(&t.app.db).unwrap();
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        observe(&mut e, "pi", false, vec![]).await;
+        assert!(inbox.wait(1).await.is_empty());
+        assert!(e.machines["pi"].alerted.is_empty(), "so it tells once on");
+    }
+
+    #[tokio::test]
+    async fn follows_logs_only_for_log_rules() {
+        let log_rule = rule(
+            Kind::Log {
+                filter: FilterSpec {
+                    pattern: "x".into(),
+                    ..Default::default()
+                },
+                cooldown_secs: 60,
+                include_line: true,
+            },
+            Some(&["pi"]),
+            Some(&["web"]),
+        );
+        let (t, _inbox) = connected(&[log_rule]).await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let list = vec![
+            info("web", "running", "Up 2 hours"),
+            info("db", "running", "Up 2 hours"),
+        ];
+        observe(&mut e, "pi", true, list.clone()).await;
+        observe(&mut e, "nas", true, list.clone()).await;
+        assert_eq!(e.watchers.len(), 1);
+        assert_eq!(e.watchers["pi"].ids, ["web-id"]);
+
+        // Stopped: no longer followed.
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "exited", "Exited (0) 1 second ago")],
+        )
+        .await;
+        assert!(e.watchers.is_empty());
+
+        // Notifications off: nothing is followed.
+        observe(&mut e, "pi", true, list).await;
+        assert_eq!(e.watchers.len(), 1);
+        t.app
+            .db
+            .set_notify_settings(&NotifySettingsRow {
+                token: Some("sb_good_0123456789".into()),
+                enabled: false,
+                link: true,
+            })
+            .unwrap();
+        t.app.notify.reload(&t.app.db).unwrap();
+        e.rules_changed();
+        assert!(e.watchers.is_empty());
+    }
+
+    fn snap(id: &str, state: &str, status: &str) -> Snap {
+        Snap::of(&ContainerInfo {
+            id: id.into(),
+            name: "x".into(),
+            image: "img".into(),
+            state: state.into(),
+            status: status.into(),
+            created: 0,
+            project: None,
+            service: None,
+        })
+    }
+
+    fn container(only_failures: bool) -> Kind {
+        Kind::Container {
+            stopped: true,
+            only_failures,
+            unhealthy: true,
+            restarting: true,
+            recovery: true,
+        }
+    }
+
+    #[test]
+    fn container_events() {
+        let up = snap("a", "running", "Up 2 hours");
+        let k = container(true);
+        assert_eq!(
+            container_event(&k, &up, &snap("a", "exited", "Exited (1) 1 second ago")),
+            Some(ContainerEvent::Stopped(Some(1)))
+        );
+        assert_eq!(
+            container_event(&k, &up, &snap("a", "exited", "Exited (143) 1 second ago")),
+            None,
+            "a clean stop"
+        );
+        assert_eq!(
+            container_event(
+                &container(false),
+                &up,
+                &snap("a", "exited", "Exited (0) 1 second ago")
+            ),
+            Some(ContainerEvent::Stopped(Some(0)))
+        );
+        assert_eq!(
+            container_event(&k, &up, &snap("b", "exited", "Exited (1) 1 second ago")),
+            None,
+            "recreated: another id"
+        );
+        assert_eq!(
+            container_event(
+                &k,
+                &up,
+                &snap("a", "restarting", "Restarting (1) 1 second ago")
+            ),
+            Some(ContainerEvent::Restarting(Some(1)))
+        );
+        assert_eq!(
+            container_event(&k, &up, &snap("a", "running", "Up 3 seconds")),
+            Some(ContainerEvent::Restarting(None)),
+            "restarted between polls"
+        );
+        assert_eq!(
+            container_event(&k, &up, &snap("a", "running", "Up 2 hours")),
+            None
+        );
+        assert_eq!(
+            container_event(&k, &up, &snap("a", "running", "Up 2 hours (unhealthy)")),
+            Some(ContainerEvent::Unhealthy)
+        );
+        let sick = snap("a", "running", "Up 2 hours (unhealthy)");
+        assert_eq!(container_event(&k, &sick, &sick), None, "only the change");
+        assert!(!sick.well());
+        assert!(up.well());
+        assert!(!snap("a", "running", "Up 5 seconds").well());
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(1), "1 second");
+        assert_eq!(duration(90), "90 seconds");
+        assert_eq!(duration(600), "10 minutes");
+        assert_eq!(duration(3 * 3600), "3 hours");
+        assert_eq!(duration(3 * 86_400), "3 days");
+    }
+}

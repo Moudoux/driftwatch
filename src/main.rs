@@ -7,6 +7,7 @@ mod config;
 mod control;
 mod dns;
 mod docker;
+mod filter;
 mod host;
 mod http;
 mod model;

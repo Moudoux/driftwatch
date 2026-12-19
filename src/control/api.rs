@@ -8,7 +8,7 @@ use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -19,7 +19,7 @@ use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, oidc, snippets};
+use super::{App, mcp, notify, oidc, snippets};
 use crate::model::valid_container_ref;
 
 #[derive(Debug)]
@@ -95,6 +95,28 @@ pub fn router(app: App) -> Router {
         )
         .route("/invites", post(create_invite))
         .route("/system", get(system))
+        .route("/notifications", get(notify::routes::show))
+        .route(
+            "/notifications/token",
+            put(notify::routes::set_token).delete(notify::routes::delete_token),
+        )
+        .route(
+            "/notifications/settings",
+            patch(notify::routes::update_settings),
+        )
+        .route("/notifications/rules", post(notify::routes::create_rule))
+        .route(
+            "/notifications/rules/{id}",
+            put(notify::routes::update_rule).delete(notify::routes::delete_rule),
+        )
+        .route("/notifications/test", post(notify::routes::test))
+        .route("/notifications/history", get(notify::routes::history))
+        .route("/mcp/keys", get(mcp::keys::list).post(mcp::keys::create))
+        .route(
+            "/mcp/keys/{id}",
+            patch(mcp::keys::update).delete(mcp::keys::revoke),
+        )
+        .route("/mcp/keys/{id}/activity", get(mcp::keys::activity))
         .route_layer(from_fn_with_state(app.clone(), auth::require_session));
 
     public.merge(private).with_state(app)
@@ -373,6 +395,7 @@ async fn system(State(app): State<App>) -> ApiResult<impl IntoResponse> {
         "rpId": app.rp.id,
         "caFingerprint": app.ca.fingerprint()?,
         "localCollection": app.local.is_some(),
+        "switchboard": app.notify.url(),
         "image": app.cfg.image,
         "controlSnippet": snippets::control(&app.cfg.image, &app.rp.id, &app.rp.origin),
     })))

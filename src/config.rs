@@ -183,6 +183,16 @@ pub struct ControlConfig {
     )]
     pub poll_interval: u64,
 
+    /// Switchboard's address for notifications, such as
+    /// http://switchboard:8080: https, or http to loopback or a container
+    /// name. The source token is set in Settings. Unset: no notifications.
+    #[arg(
+        long = "switchboard-url",
+        env = "DRIFTWATCH_SWITCHBOARD_URL",
+        global = true
+    )]
+    pub switchboard_url: Option<String>,
+
     #[command(flatten)]
     pub oidc: OidcConfig,
 }

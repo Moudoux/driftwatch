@@ -197,3 +197,122 @@ pub fn valid_container_ref(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
+
+// ---- reading a range of logs ----
+
+/// What to read from one container's logs without following them: for the
+/// MCP tools, through the agent's `/v1/logs/range`.
+#[derive(Debug, Clone, Default)]
+pub struct RangeQuery {
+    /// Container id or name.
+    pub container: String,
+    /// Unix microseconds, inclusive.
+    pub since: Option<i64>,
+    /// Unix microseconds, exclusive.
+    pub until: Option<i64>,
+    /// At most this many lines come back: the newest that match.
+    pub limit: u32,
+    pub filter: crate::filter::FilterSpec,
+}
+
+/// One line of a [`LogRange`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RangeLine {
+    /// Unix microseconds.
+    pub t: i64,
+    pub s: StreamKind,
+    pub m: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogRange {
+    /// Oldest first.
+    pub lines: Vec<RangeLine>,
+    /// Lines that matched, including those beyond `limit`.
+    pub matched: u64,
+    /// Lines read.
+    pub scanned: u64,
+    /// False if reading stopped at the time limit before the end of the range;
+    /// `scanned_until` says how far it got.
+    pub complete: bool,
+    /// Unix microseconds of the last line read.
+    pub scanned_until: Option<i64>,
+}
+
+impl RangeQuery {
+    /// The query string of the agent's `/v1/logs/range`.
+    pub fn encode(&self) -> String {
+        let mut q = url::form_urlencoded::Serializer::new(String::new());
+        q.append_pair("container", &self.container);
+        if let Some(s) = self.since {
+            q.append_pair("since", &s.to_string());
+        }
+        if let Some(u) = self.until {
+            q.append_pair("until", &u.to_string());
+        }
+        q.append_pair("limit", &self.limit.to_string());
+        let f = &self.filter;
+        if !f.pattern.is_empty() {
+            q.append_pair("pattern", &f.pattern);
+        }
+        if !f.exclude.is_empty() {
+            q.append_pair("exclude", &f.exclude);
+        }
+        if f.regex {
+            q.append_pair("regex", "true");
+        }
+        if f.case_sensitive {
+            q.append_pair("caseSensitive", "true");
+        }
+        match f.streams {
+            crate::filter::Streams::Any => {}
+            crate::filter::Streams::Stdout => {
+                q.append_pair("streams", "stdout");
+            }
+            crate::filter::Streams::Stderr => {
+                q.append_pair("streams", "stderr");
+            }
+        }
+        q.finish()
+    }
+}
+
+/// [`RangeQuery`] as the agent parses it: flat, since `serde(flatten)` can't
+/// read numbers and booleans from a query string.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RangeParams {
+    pub container: String,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub exclude: String,
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub streams: crate::filter::Streams,
+}
+
+impl From<RangeParams> for RangeQuery {
+    fn from(p: RangeParams) -> Self {
+        RangeQuery {
+            container: p.container,
+            since: p.since,
+            until: p.until,
+            limit: p.limit.unwrap_or(200),
+            filter: crate::filter::FilterSpec {
+                pattern: p.pattern,
+                regex: p.regex,
+                case_sensitive: p.case_sensitive,
+                exclude: p.exclude,
+                streams: p.streams,
+            },
+        }
+    }
+}
