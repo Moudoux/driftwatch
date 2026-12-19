@@ -53,7 +53,12 @@ pub async fn read_ok(res: Response<Incoming>) -> Result<Bytes> {
         .to_bytes();
     if !status.is_success() {
         let text = String::from_utf8_lossy(&body);
-        anyhow::bail!("HTTP {status}: {}", text.trim());
+        let text = text.trim();
+        // A proxy's HTML error page only repeats the status.
+        if text.is_empty() || text.starts_with('<') {
+            anyhow::bail!("HTTP {status}");
+        }
+        anyhow::bail!("HTTP {status}: {text}");
     }
     Ok(body)
 }

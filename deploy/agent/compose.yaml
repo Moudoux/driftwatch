@@ -31,6 +31,8 @@ services:
       DRIFTWATCH_KEY: ${DRIFTWATCH_KEY}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Only the host's network counters, for its network usage.
+      - /proc/1/net/dev:/host/net/dev:ro
     restart: unless-stopped
 
 volumes:

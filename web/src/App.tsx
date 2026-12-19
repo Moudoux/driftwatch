@@ -1,4 +1,4 @@
-import { Box, Layers, Menu } from "lucide-react";
+import { Box, Layers, Menu, Server } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, onUnauthorized } from "./lib/api";
 import { useRoute } from "./lib/router";
@@ -7,9 +7,11 @@ import { Admin } from "./components/admin/Admin";
 import { InviteRegister, Login } from "./components/Login";
 import { Logo } from "./components/Logo";
 import { LogViewer } from "./components/LogViewer";
+import { MachinePage } from "./components/MachinePage";
 import { Overview } from "./components/Overview";
 import { Sidebar } from "./components/Sidebar";
 import { cx, EmptyState, IconButton, Spinner } from "./components/ui";
+import { ContainersUsage } from "./components/Usage";
 
 const POLL_MS = 5000;
 
@@ -128,7 +130,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
   useEffect(() => setNavOpen(false), [route]);
 
   const m =
-    route.name === "container" || route.name === "project" ? machines.find((x) => x.id === route.machine) : undefined;
+    route.name === "machine" || route.name === "container" || route.name === "project"
+      ? machines.find((x) => x.id === route.machine)
+      : undefined;
   const containers = useStableContainers(
     !m
       ? []
@@ -172,9 +176,24 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           title={title}
           project={containers[0].project ?? undefined}
           isProject={route.name === "project"}
+          usage={<ContainersUsage m={m} containers={containers} />}
         />
       );
     }
+  } else if (route.name === "machine") {
+    main = m ? (
+      <MachinePage key={m.id} m={m} />
+    ) : (
+      <div className="flex h-full items-center justify-center">
+        {loaded ? (
+          <EmptyState icon={<Server className="size-5" />} title="Not found">
+            This machine isn't in Driftwatch anymore.
+          </EmptyState>
+        ) : (
+          <Spinner />
+        )}
+      </div>
+    );
   } else if (route.name === "admin") {
     main = <Admin tab={route.tab} onChanged={() => void refresh()} />;
   } else {

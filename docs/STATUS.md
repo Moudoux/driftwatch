@@ -1,6 +1,6 @@
 # Status
 
-_Last updated: 2026-12-15_
+_Last updated: 2026-12-19_
 
 ## Done and verified locally
 
@@ -20,7 +20,11 @@ _Last updated: 2026-12-15_
 - Security baseline (2026-12): rustls on aws-lc-rs with X25519MLKEM768 on the agent links (tested), certificates from the ring-based release still handshake (fixtures in `src/pki/testdata`), `cargo audit -D warnings` clean and in CI, non-dumpable process, Rust 1.100.1.
 - GitHub Actions: CI and the multi-arch (amd64 + arm64) image build pass; the image is on GHCR. (The parallel arch builds once raced on the shared cargo cache; the cache mount is now `sharing=locked`.)
 
+- Usage stats (2026-12-19): CPU, memory, disk, network and uptime per machine and container. Checked against `docker stats`, `free` and `df` with the agent in a hardened container (uid 1001, no capabilities, read-only, shared network namespace) behind the docker-api nginx proxy. Also an older agent with the new control server, and a proxy that refuses `stats`. The amd64 and arm64 images build and start.
+
 ## Not verified yet
+
+- **Usage stats on the Pi and the Oracle servers**: CPU names on arm64 come from a table (unit tested), and the interface names there haven't been seen.
 
 - **Running the image on a real arm64 machine** (e.g. a Raspberry Pi).
 - **Real Tailscale deployment**: sidecar networking, MagicDNS resolution via `DRIFTWATCH_DNS=100.100.100.100`, and Tailscale Serve have not been run on real machines.

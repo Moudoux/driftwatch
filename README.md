@@ -7,6 +7,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Nothing stored on agents.** An agent is configured entirely through environment variables. Logs are streamed on demand and never stored centrally.
 - **Passkeys, or your own single sign-on.** The web UI has no usernames or passwords. Optionally, sign in through any OpenID Connect provider (Pocket ID, Authelia, Authentik, Keycloak, …).
 - **Compose-aware.** Containers are grouped by compose project, and a whole project can be viewed as one merged, colour-tagged stream.
+- **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
 ```
@@ -28,7 +29,7 @@ The control server opens connections to the agents; agents never connect out. An
 | Web UI auth | WebAuthn passkeys (discoverable credentials, user verification required), and optionally OpenID Connect. Sessions are `HttpOnly`, `SameSite=Strict`, `__Host-` cookies. State-changing requests must come from the UI's own origin. |
 | Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. A small built-in client does discovery and the code exchange and checks the ID token with [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken): the signature against the provider's JWKS (fetched again when a token names an unknown key ID), an algorithm allowlist (never `none`; HMAC only with the client secret), `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce` and `at_hash`. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. With `DRIFTWATCH_OIDC_AUTO_REGISTER=true` (off by default) an unknown identity is linked on its first sign-in instead, so **the provider decides who gets in**: limit the client to the right users or groups there. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` adds a check of the ID token's `groups` claim on every sign-in. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
 | First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
-| Docker access | Agents only issue `GET` requests (list, inspect, logs). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. |
+| Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
 
 ## Setup
@@ -114,6 +115,18 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 
 Short agent addresses such as `driftwatch-nas` are expanded with your tailnet domain, which is taken from `DRIFTWATCH_PUBLIC_URL` when that is a `*.ts.net` name. Behind nginx, set `DRIFTWATCH_TAILNET` (e.g. `tail1234.ts.net`) for that, or enter the agent's full `*.ts.net` name or its `100.x.y.z` address.
 
+## Usage
+
+The overview shows each machine's CPU, memory, disk, network and uptime. Click a machine for a sortable table of its containers, and open a container or compose project to see its usage above the logs.
+
+- Usage is only collected while the UI is open, every 5 seconds. Nothing is stored, so there is no history.
+- **Host network** needs one extra read-only mount in the container, which the generated compose files have: `/proc/1/net/dev:/host/net/dev:ro`. It holds only the host's network counters. Only physical interfaces are counted, so container traffic isn't counted twice. Everything else about the host works without a mount.
+- **Host disk** is the file system Docker stores its data on. Other disks aren't shown.
+- **Container CPU** is like `docker stats`: 100% is one core. **Memory** leaves out the page cache that can be dropped, and shows the limit if there is one.
+- **Container disk** is what the container wrote to its own file system, refreshed every 5 minutes. Volumes and bind mounts aren't included.
+- Containers that share a network (`network_mode: service:…`) report the same traffic. Containers on the host's network, or with none, have no numbers of their own.
+- An agent from before this feature keeps working for logs, and the UI says it needs an update.
+
 ## Using the log viewer
 
 - Click a container, or a compose project to merge all of its containers into one stream. Chips at the top show or hide individual containers.
@@ -151,6 +164,7 @@ src/
   main.rs          CLI entry: serve | invite | healthcheck | version
   agent.rs         agent mTLS server
   docker.rs        read-only Docker API client and log decoder
+  host.rs          the machine's own CPU, memory, disk, network, boot time
   pki.rs           CA and certificate issuing, rustls configs
   control/
     mod.rs         control startup and state
@@ -160,6 +174,7 @@ src/
     oidc/client.rs discovery, JWKS, code exchange, ID token checks, issuer HTTP client
     webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams
+    usage.rs       rates from two usage samples
     db.rs          SQLite
     snippets.rs    generated compose files
 web/               React + Vite + Tailwind UI (embedded into the binary)

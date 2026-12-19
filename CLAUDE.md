@@ -19,15 +19,18 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 ## Architecture
 
 - `src/main.rs`: CLI (`serve` default, `invite`, `healthcheck`, `version`); all config is env vars in `src/config.rs` (`DRIFTWATCH_*`, each also a flag).
-- `src/agent.rs`: mTLS server (`/v1/info`, `/v1/containers`, `/v1/logs` NDJSON). Only accepts client certs carrying the `control.driftwatch` SAN.
+- `src/agent.rs`: mTLS server (`/v1/info`, `/v1/containers`, `/v1/logs` NDJSON, `/v1/stats` raw usage counters, `/v1/sizes` container disk usage). Only accepts client certs carrying the `control.driftwatch` SAN.
 - `src/docker.rs`: read-only Docker Engine client over hyper (unix socket or tcp). `follow()` survives container restarts and resumes with `since`.
+- `src/host.rs`: the machine's CPU, memory, disk, boot time and CPU model from inside an unprivileged container (`/proc`, `statvfs("/")`). Host network counters need the bind mount `/proc/1/net/dev:/host/net/dev:ro`, since `/proc/net` is per network namespace.
 - `src/pki.rs`: the control server's CA (rcgen) and rustls configs. Agent certs: SAN `<id>.agent.driftwatch`, EKU serverAuth. Control cert: EKU clientAuth, regenerated on every start.
-- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `oidc.rs` OpenID Connect flow + identity linking, `oidc/client.rs` the hand-written relying party (discovery, JWKS with refetch on unknown `kid`, PKCE S256, alg allowlist, ID token checks with `jsonwebtoken`) and issuer HTTPS client (hyper + rustls, webpki-roots plus `DRIFTWATCH_OIDC_CA_FILE`), `webauthn.rs` passkey ceremonies on webauthn-rs (discoverable sign-in, conversion of passkeys stored before webauthn-rs), `machines.rs` agent client + poller + reconnecting streams, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
-- `web/src/`: `App.tsx` (auth gate, 5 s machine polling), `components/LogViewer.tsx` (EventSource, batched ingest, incremental filtering), `lib/virtual.ts` (append-optimised virtualizer), `index.css` (light/dark design tokens; use semantic classes like `bg-canvas`, `text-fg-muted`, `border-line`), `Sidebar.tsx`, `admin/*`, `lib/*`.
+- `src/control/`: `mod.rs` startup/state, `api.rs` JSON + SSE routes, `auth.rs` sessions/invites/passkey ceremonies, `oidc.rs` OpenID Connect flow + identity linking, `oidc/client.rs` the hand-written relying party (discovery, JWKS with refetch on unknown `kid`, PKCE S256, alg allowlist, ID token checks with `jsonwebtoken`) and issuer HTTPS client (hyper + rustls, webpki-roots plus `DRIFTWATCH_OIDC_CA_FILE`), `webauthn.rs` passkey ceremonies on webauthn-rs (discoverable sign-in, conversion of passkeys stored before webauthn-rs), `machines.rs` agent client + poller + reconnecting streams, `usage.rs` turns two raw samples into rates, `db.rs` SQLite, `snippets.rs` generated compose files, `assets.rs` embedded UI + security headers.
+- `web/src/`: `App.tsx` (auth gate, 5 s machine polling), `components/MachinePage.tsx` (container table) and `Usage.tsx` (usage cells), `components/LogViewer.tsx` (EventSource, batched ingest, incremental filtering), `lib/virtual.ts` (append-optimised virtualizer), `index.css` (light/dark design tokens; use semantic classes like `bg-canvas`, `text-fg-muted`, `border-line`), `Sidebar.tsx`, `admin/*`, `lib/*`.
 
 ## Invariants (don't break these)
 
 - **Agents are stateless**: env vars only, no files, no database.
+- **Usage is sampled only while the UI is open** (`Registry::viewed`, 30 s timeout), so idle machines do no extra work. Agents send raw counters and the control server computes rates, which keeps agents stateless. New `HostInfo` fields need `#[serde(default)]` and new agent routes must tolerate a 404: agents and control server are upgraded separately.
+- **Docker requests go through an allowlisting proxy** in the real deployment (`system-config/pi/files/home/stacks/docker-api/nginx.conf`). A new Docker API path must be added there, and its absence must not take a machine offline.
 - **The control server initiates every connection** to agents; agents never dial out.
 - **All control ⇄ agent traffic is TLS 1.3 mutual auth.** The control server also pins each agent's certificate fingerprint (`agents.fingerprint`), so reissuing revokes the old cert.
 - **Web auth is passkeys, plus optional OpenID Connect.** No passwords or usernames. The first credential comes from `driftwatch invite` (a passkey, or linking an OIDC identity), which must refuse non-TTY output so links never reach container logs.
@@ -68,6 +71,7 @@ Stop test processes by PID: `pkill -f target/release/driftwatch` also matches th
 ## Gotchas
 
 - In Bash tool commands, compose's `$$` escaping inside heredocs trips the safety checker. Write such files with the Write/Edit tools.
+- The sandboxed `node` can't start Chrome or see the session scratchpad: keep e2e files in `target/e2e`, start `google-chrome-stable --headless=new --remote-debugging-port=9333` separately first. Hash navigation doesn't reload the page, so use a fresh browser after a UI rebuild.
 - `docker exec -it driftwatch driftwatch invite` relies on `/usr/local/bin` being on PATH in the distroless image.
 - GHCR image names must be lowercase: `ghcr.io/moudoux/driftwatch`.
 

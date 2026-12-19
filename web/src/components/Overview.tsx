@@ -1,13 +1,14 @@
 import { Plus, Server } from "lucide-react";
-import { bytes, relativeTime, stateColor } from "../lib/format";
+import { relativeTime, stateColor } from "../lib/format";
 import { href } from "../lib/router";
 import type { Machine } from "../lib/types";
 import { groupContainers } from "./Sidebar";
+import { HostUsage, hardware, software } from "./Usage";
 import { Button, Card, cx, EmptyState, PageHeader, Spinner, StatusDot } from "./ui";
 
 function Stat({ label, value }: { label: string; value: React.ReactNode }) {
   return (
-    <div className="px-5 py-4 first:pl-0 sm:px-6">
+    <div className="px-5 py-4 max-sm:odd:pl-0 sm:px-6 sm:first:pl-0">
       <div className="text-xs text-fg-faint">{label}</div>
       <div className="mt-1 text-xl font-semibold tabular-nums tracking-tight text-fg">{value}</div>
     </div>
@@ -72,13 +73,22 @@ function MachineCard({ m }: { m: Machine }) {
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <StatusDot online={m.online} />
-            <h2 className="truncate text-sm font-semibold text-fg">{m.name}</h2>
+            <h2 className="truncate text-sm font-semibold text-fg">
+              <a href={href({ name: "machine", machine: m.id })} className="hover:underline">
+                {m.name}
+              </a>
+            </h2>
             {m.kind === "local" && <span className="text-xs text-fg-faint">local</span>}
           </div>
-          <div className="mt-0.5 truncate pl-3.5 text-xs text-fg-faint">
-            {m.info
-              ? `${m.info.hostname} · ${m.info.os}/${m.info.arch} · Docker ${m.info.dockerVersion} · ${m.info.cpus} CPU · ${bytes(m.info.memTotal)}`
-              : (m.address ?? "")}
+          <div className="mt-0.5 space-y-0.5 pl-3.5 text-xs text-fg-faint">
+            {m.info ? (
+              <>
+                <div className="text-fg-muted">{hardware(m.info)}</div>
+                <div>{software(m.info)}</div>
+              </>
+            ) : (
+              (m.address ?? "")
+            )}
           </div>
         </div>
         <div className="shrink-0 text-right text-xs tabular-nums text-fg-faint">
@@ -95,6 +105,11 @@ function MachineCard({ m }: { m: Machine }) {
         </div>
       </div>
       {!m.online && m.error && <div className="border-t border-line px-4 py-2.5 text-xs text-bad">{m.error}</div>}
+      {m.online && (
+        <div className="border-t border-line px-4 py-3.5">
+          <HostUsage m={m} />
+        </div>
+      )}
       {m.online && groups.length > 0 && (
         <div className="border-t border-line">
           {groups.map((g) =>

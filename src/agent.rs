@@ -51,6 +51,8 @@ pub async fn run(cfg: AgentConfig) -> Result<()> {
         .route("/v1/info", get(info))
         .route("/v1/containers", get(containers))
         .route("/v1/logs", get(logs))
+        .route("/v1/stats", get(stats))
+        .route("/v1/sizes", get(sizes))
         .with_state(AgentState { docker });
 
     let listener = TcpListener::bind(cfg.listen)
@@ -132,6 +134,14 @@ async fn info(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError
 
 async fn containers(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
     Ok(Json(s.docker.containers().await?))
+}
+
+async fn stats(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(s.docker.sample().await?))
+}
+
+async fn sizes(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(s.docker.sizes().await?))
 }
 
 #[derive(Deserialize)]

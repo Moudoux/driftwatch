@@ -17,6 +17,54 @@ export interface HostInfo {
   arch: string;
   cpus: number;
   memTotal: number;
+  /** Null for agents from before usage stats. */
+  cpuModel: string | null;
+  /** Physical cores, if known; `cpus` counts threads. */
+  cores: number | null;
+}
+
+/** Bytes. */
+export interface Amount {
+  used: number;
+  total: number;
+}
+
+export interface NetStats {
+  /** Bytes since boot, or since the container started. */
+  rx: number;
+  tx: number;
+  /** Bytes per second; null until there are two samples. */
+  rxRate: number | null;
+  txRate: number | null;
+}
+
+export interface ContainerStats {
+  /** Percent of one core, like `docker stats`: 200 is two busy cores. */
+  cpu: number | null;
+  /** `total` is the container's limit, or the machine's memory without one. */
+  mem: Amount | null;
+  net: NetStats | null;
+  /** Id of the container whose network this one uses. */
+  netFrom: string | null;
+  startedAt: number | null;
+}
+
+export interface MachineStats {
+  /** 0 to 100, over all cores. */
+  cpu: number | null;
+  mem: Amount | null;
+  disk: (Amount & { available: number }) | null;
+  /** Null if the host's counters aren't mounted into the container. */
+  net: NetStats | null;
+  bootedAt: number | null;
+  containers: Record<string, ContainerStats>;
+  containersError: string | null;
+}
+
+export interface ContainerSize {
+  /** Bytes the container wrote to its own file system (not to volumes). */
+  written: number;
+  image: number;
 }
 
 export interface MachineStatus {
@@ -27,6 +75,10 @@ export interface MachineStatus {
   latencyMs: number | null;
   info: HostInfo | null;
   containers: ContainerInfo[];
+  /** Collected only while the UI is open, so null at first. */
+  stats: MachineStats | null;
+  statsError: string | null;
+  sizes: Record<string, ContainerSize>;
 }
 
 export interface Machine extends MachineStatus {

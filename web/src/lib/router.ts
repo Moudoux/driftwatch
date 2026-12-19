@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 /**
  * Hash routes:
  *   #/                          overview
+ *   #/m/<machine>               one machine: its usage and containers
  *   #/m/<machine>/c/<container> one container
  *   #/m/<machine>/p/<project>   every container in a compose project
  *   #/admin/<tab>               admin
@@ -10,6 +11,7 @@ import { useEffect, useState } from "react";
  */
 export type Route =
   | { name: "overview" }
+  | { name: "machine"; machine: string }
   | { name: "container"; machine: string; container: string }
   | { name: "project"; machine: string; project: string }
   | { name: "admin"; tab: "agents" | "passkeys" | "system" }
@@ -21,6 +23,7 @@ export function parseRoute(hash: string): Route {
     return { name: "container", machine: parts[1], container: parts[3] };
   if (parts[0] === "m" && parts[1] && parts[2] === "p" && parts[3])
     return { name: "project", machine: parts[1], project: parts[3] };
+  if (parts[0] === "m" && parts[1] && !parts[2]) return { name: "machine", machine: parts[1] };
   if (parts[0] === "admin") {
     const tab = parts[1] === "passkeys" || parts[1] === "system" ? parts[1] : "agents";
     return { name: "admin", tab };
@@ -34,6 +37,8 @@ export function href(route: Route): string {
   switch (route.name) {
     case "overview":
       return "#/";
+    case "machine":
+      return `#/m/${e(route.machine)}`;
     case "container":
       return `#/m/${e(route.machine)}/c/${e(route.container)}`;
     case "project":

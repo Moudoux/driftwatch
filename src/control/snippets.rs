@@ -72,6 +72,8 @@ services:
       DRIFTWATCH_KEY: {key}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Only the host's network counters, for its network usage.
+      - /proc/1/net/dev:/host/net/dev:ro
     restart: unless-stopped
 
 volumes:
@@ -176,6 +178,8 @@ services:
     volumes:
       - driftwatch-data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Only the host's network counters, for its network usage.
+      - /proc/1/net/dev:/host/net/dev:ro
     restart: unless-stopped
 
 volumes:
@@ -224,6 +228,8 @@ services:
     volumes:
       - driftwatch-data:/data
       - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Only the host's network counters, for its network usage.
+      - /proc/1/net/dev:/host/net/dev:ro
     restart: unless-stopped
 
 configs:

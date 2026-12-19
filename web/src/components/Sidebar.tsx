@@ -151,20 +151,35 @@ const MachineNode = memo(function MachineNode({ m, route, query }: { m: Machine;
   const expanded = open || !!query;
   return (
     <div className="mb-2">
-      <button
-        onClick={toggle}
-        className="flex h-7 w-full items-center gap-1.5 rounded-md px-1.5 text-left text-[13px] text-fg transition-colors duration-75 hover:bg-hover"
+      <div
+        className={cx(
+          "flex h-7 items-center rounded-md text-[13px] text-fg transition-colors duration-75",
+          route.name === "machine" && route.machine === m.id ? "bg-active" : "hover:bg-hover",
+        )}
       >
-        <ChevronRight
-          className={cx("size-3.5 shrink-0 text-fg-faint transition-transform duration-100", expanded && "rotate-90")}
-        />
-        <span className="truncate font-medium">{m.name}</span>
-        {m.kind === "local" && <span className="text-[11px] text-fg-faint">local</span>}
-        <span className="ml-auto flex items-center gap-2">
-          {m.online && <span className="text-[11px] tabular-nums text-fg-faint">{running}</span>}
-          <StatusDot online={m.online} />
-        </span>
-      </button>
+        <button
+          type="button"
+          onClick={toggle}
+          aria-label={expanded ? "Collapse" : "Expand"}
+          className="flex h-full items-center px-1.5 text-fg-faint hover:text-fg"
+        >
+          <ChevronRight
+            className={cx("size-3.5 shrink-0 transition-transform duration-100", expanded && "rotate-90")}
+          />
+        </button>
+        <a
+          href={href({ name: "machine", machine: m.id })}
+          title="Usage and containers of this machine"
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 pr-1.5"
+        >
+          <span className="truncate font-medium">{m.name}</span>
+          {m.kind === "local" && <span className="text-[11px] text-fg-faint">local</span>}
+          <span className="ml-auto flex items-center gap-2">
+            {m.online && <span className="text-[11px] tabular-nums text-fg-faint">{running}</span>}
+            <StatusDot online={m.online} />
+          </span>
+        </a>
+      </div>
       {expanded && (
         <div>
           {!m.online && (

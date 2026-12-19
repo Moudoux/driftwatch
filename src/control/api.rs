@@ -103,10 +103,12 @@ pub fn router(app: App) -> Router {
 // ---- machines & logs ----
 
 async fn machines(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.registry.viewed();
     Ok(Json(app.registry.views().await))
 }
 
 async fn refresh(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.registry.viewed();
     app.registry.poll_all().await;
     Ok(Json(app.registry.views().await))
 }

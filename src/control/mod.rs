@@ -8,6 +8,7 @@ mod db;
 mod machines;
 mod oidc;
 mod snippets;
+mod usage;
 mod webauthn;
 
 use std::io::IsTerminal;

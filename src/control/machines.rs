@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -19,14 +19,23 @@ use tokio::sync::{Notify, RwLock};
 use tokio_rustls::TlsConnector;
 
 use super::db::{AgentRow, now};
+use super::usage::{self, MachineStats};
 use crate::agent::HEARTBEAT;
-use crate::docker::Docker;
-use crate::model::{ContainerInfo, HostInfo, LogEvent};
+use crate::docker::{Docker, SIZES_TIMEOUT};
+use crate::model::{ContainerInfo, ContainerSizes, HostInfo, LogEvent, StatsSample};
 use crate::{dns, http, pki};
 
 pub type EventStream = Pin<Box<dyn Stream<Item = LogEvent> + Send>>;
 
 pub const LOCAL_ID: &str = "local";
+
+/// Usage is only collected while someone has the UI open, which asks for the
+/// machine list every 5 seconds.
+const VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+const VIEWED_INTERVAL: Duration = Duration::from_secs(5);
+/// Rates need two samples, so the second one follows soon.
+const FIRST_INTERVAL: Duration = Duration::from_secs(2);
+const SIZES_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 pub struct AgentClient {
     pub id: String,
@@ -82,12 +91,28 @@ impl AgentClient {
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.get_json_within(path, Duration::from_secs(15))
+            .await?
+            .with_context(|| format!("the agent has no {path}"))
+    }
+
+    /// `Ok(None)` if the agent doesn't know the path (an older release).
+    async fn get_json_within<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        limit: Duration,
+    ) -> Result<Option<T>> {
         let fut = async {
             let res = self.get(path).await?;
+            if res.status() == hyper::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
             let body = http::read_ok(res).await?;
-            serde_json::from_slice(&body).context("decode agent response")
+            serde_json::from_slice(&body)
+                .map(Some)
+                .context("decode agent response")
         };
-        tokio::time::timeout(Duration::from_secs(15), fut)
+        tokio::time::timeout(limit, fut)
             .await
             .context("agent request timed out")?
     }
@@ -114,6 +139,11 @@ pub struct Status {
     pub latency_ms: Option<u64>,
     pub info: Option<HostInfo>,
     pub containers: Vec<ContainerInfo>,
+    /// Only while someone is looking.
+    pub stats: Option<MachineStats>,
+    pub stats_error: Option<String>,
+    /// Disk space per container id, refreshed every few minutes.
+    pub sizes: ContainerSizes,
 }
 
 #[derive(Serialize)]
@@ -168,6 +198,26 @@ impl Machine {
         match &self.target {
             Target::Local(d) => d.containers().await,
             Target::Remote(c) => c.get_json("/v1/containers").await,
+        }
+    }
+
+    async fn sample(&self) -> Result<StatsSample> {
+        match &self.target {
+            Target::Local(d) => d.sample().await,
+            Target::Remote(c) => c
+                .get_json_within("/v1/stats", Duration::from_secs(15))
+                .await?
+                .context("this agent is too old to report usage; update its image"),
+        }
+    }
+
+    async fn sizes(&self) -> Result<ContainerSizes> {
+        match &self.target {
+            Target::Local(d) => d.sizes().await,
+            Target::Remote(c) => Ok(c
+                .get_json_within("/v1/sizes", SIZES_TIMEOUT + Duration::from_secs(10))
+                .await?
+                .unwrap_or_default()),
         }
     }
 
@@ -245,6 +295,11 @@ impl Machine {
 pub struct Registry {
     machines: RwLock<Vec<Arc<Machine>>>,
     status: RwLock<HashMap<String, Status>>,
+    /// The last usage sample of each machine, to compute rates from.
+    samples: Mutex<HashMap<String, StatsSample>>,
+    /// When each machine's container sizes were last asked for.
+    sizes_asked: Mutex<HashMap<String, Instant>>,
+    last_viewed: Mutex<Option<Instant>>,
     pub wake: Notify,
 }
 
@@ -254,6 +309,14 @@ impl Registry {
         let ids: Vec<String> = machines.iter().map(|m| m.id.clone()).collect();
         *self.machines.write().await = machines;
         self.status.write().await.retain(|id, _| ids.contains(id));
+        self.samples
+            .lock()
+            .unwrap()
+            .retain(|id, _| ids.contains(id));
+        self.sizes_asked
+            .lock()
+            .unwrap()
+            .retain(|id, _| ids.contains(id));
         self.wake.notify_one();
     }
 
@@ -298,12 +361,81 @@ impl Registry {
         out
     }
 
-    async fn poll_one(&self, m: Arc<Machine>) {
-        let start = Instant::now();
-        let result =
-            async { Ok::<_, anyhow::Error>((m.info().await?, m.containers().await?)) }.await;
+    /// Someone has the UI open: collect usage for a while.
+    pub fn viewed(&self) {
+        let was_viewed = self.is_viewed();
+        *self.last_viewed.lock().unwrap() = Some(Instant::now());
+        if !was_viewed {
+            self.wake.notify_one();
+        }
+    }
+
+    fn is_viewed(&self) -> bool {
+        self.last_viewed
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < VIEW_TIMEOUT)
+    }
+
+    /// Usage since the previous sample, or `None` when nobody is looking.
+    async fn poll_stats(&self, m: &Machine) -> Option<Result<MachineStats>> {
+        if !self.is_viewed() {
+            self.samples.lock().unwrap().remove(&m.id);
+            return None;
+        }
+        let sample = match m.sample().await {
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut samples = self.samples.lock().unwrap();
+        let stats = usage::compute(samples.get(&m.id), &sample);
+        samples.insert(m.id.clone(), sample);
+        Some(Ok(stats))
+    }
+
+    /// Asks for the containers' disk usage in the background: it can take much
+    /// longer than a poll.
+    fn refresh_sizes(self: &Arc<Self>, m: &Arc<Machine>) {
+        {
+            let mut asked = self.sizes_asked.lock().unwrap();
+            if asked
+                .get(&m.id)
+                .is_some_and(|t| t.elapsed() < SIZES_INTERVAL)
+            {
+                return;
+            }
+            asked.insert(m.id.clone(), Instant::now());
+        }
+        let (this, m) = (self.clone(), m.clone());
+        tokio::spawn(async move {
+            match m.sizes().await {
+                Ok(sizes) => {
+                    if let Some(entry) = this.status.write().await.get_mut(&m.id) {
+                        entry.sizes = sizes;
+                    }
+                }
+                Err(e) => tracing::debug!("container sizes of {}: {e:#}", m.id),
+            }
+        });
+    }
+
+    async fn poll_one(self: &Arc<Self>, m: Arc<Machine>) {
+        let basics = async {
+            let start = Instant::now();
+            let r = async { Ok::<_, anyhow::Error>((m.info().await?, m.containers().await?)) };
+            (r.await, start.elapsed())
+        };
+        let ((result, elapsed), stats) = tokio::join!(basics, self.poll_stats(&m));
+        if result.is_ok() && stats.is_some() {
+            self.refresh_sizes(&m);
+        }
         let mut status = self.status.write().await;
         let entry = status.entry(m.id.clone()).or_default();
+        (entry.stats, entry.stats_error) = match stats {
+            Some(Ok(s)) if result.is_ok() => (Some(s), None),
+            Some(Err(e)) if result.is_ok() => (None, Some(format!("{e:#}"))),
+            _ => (None, None),
+        };
         entry.checked_at = Some(now());
         match result {
             Ok((info, containers)) => {
@@ -313,7 +445,7 @@ impl Registry {
                 entry.online = true;
                 entry.last_seen = Some(now());
                 entry.error = None;
-                entry.latency_ms = Some(start.elapsed().as_millis() as u64);
+                entry.latency_ms = Some(elapsed.as_millis() as u64);
                 entry.info = Some(info);
                 entry.containers = containers;
             }
@@ -329,16 +461,24 @@ impl Registry {
         }
     }
 
-    pub async fn poll_all(&self) {
+    pub async fn poll_all(self: &Arc<Self>) {
         let machines = self.machines.read().await.clone();
         futures_util::future::join_all(machines.into_iter().map(|m| self.poll_one(m))).await;
     }
 
     pub async fn run_poller(self: Arc<Self>, interval: Duration) {
+        let mut was_viewed = false;
         loop {
+            let viewed = self.is_viewed();
             self.poll_all().await;
+            let pause = match (viewed, was_viewed) {
+                (false, _) => interval,
+                (true, false) => FIRST_INTERVAL,
+                (true, true) => interval.min(VIEWED_INTERVAL),
+            };
+            was_viewed = viewed;
             tokio::select! {
-                _ = tokio::time::sleep(interval) => {},
+                _ = tokio::time::sleep(pause) => {},
                 _ = self.wake.notified() => {},
             }
         }

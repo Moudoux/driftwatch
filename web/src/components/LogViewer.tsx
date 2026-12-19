@@ -186,6 +186,7 @@ export const LogViewer = memo(function LogViewer({
   title,
   project,
   isProject,
+  usage,
 }: {
   machineId: string;
   machineName: string;
@@ -194,6 +195,8 @@ export const LogViewer = memo(function LogViewer({
   title: string;
   project?: string;
   isProject: boolean;
+  /** Current usage of these containers, shown in the header. */
+  usage?: React.ReactNode;
 }) {
   const ids = useMemo(() => containers.map((c) => c.id).sort(), [containers]);
   const idsKey = ids.join(",");
@@ -516,6 +519,7 @@ export const LogViewer = memo(function LogViewer({
           </div>
           <ConnStatus conn={conn} paused={paused} online={online} />
         </div>
+        {usage}
 
         <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2.5">
           <Input

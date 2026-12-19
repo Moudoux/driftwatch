@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::{Response, StatusCode};
@@ -15,11 +15,18 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::net::{TcpStream, UnixStream};
 
+use crate::host;
 use crate::http;
-use crate::model::{ContainerInfo, HostInfo, LogEvent, StreamKind};
+use crate::model::{
+    ContainerInfo, ContainerSample, ContainerSize, ContainerSizes, ContainerUsage, HostInfo,
+    LogEvent, MemUsage, NetBytes, StatsSample, StreamKind,
+};
 
 /// Longest single log message forwarded; longer ones are truncated.
 const MAX_LINE: usize = 16 * 1024;
+
+/// How long Docker may take to add up the containers' disk usage.
+pub const SIZES_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 enum Endpoint {
@@ -48,6 +55,92 @@ struct RawContainer {
     created: i64,
     #[serde(default)]
     labels: Option<HashMap<String, String>>,
+    #[serde(default)]
+    host_config: RawHostConfig,
+    /// Only with `size=1`. Docker leaves zeroes out.
+    #[serde(default)]
+    size_rw: u64,
+    #[serde(default)]
+    size_root_fs: u64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+struct RawHostConfig {
+    #[serde(default)]
+    network_mode: String,
+}
+
+/// `/containers/{id}/stats`. Docker sends empty objects for what the kernel
+/// doesn't account, so everything is optional.
+#[derive(Deserialize)]
+struct RawStats {
+    #[serde(default)]
+    read: String,
+    #[serde(default)]
+    cpu_stats: RawCpuStats,
+    #[serde(default)]
+    memory_stats: RawMemStats,
+    #[serde(default)]
+    networks: Option<HashMap<String, RawNetStats>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCpuStats {
+    #[serde(default)]
+    cpu_usage: RawCpuUsage,
+}
+
+#[derive(Deserialize, Default)]
+struct RawCpuUsage {
+    #[serde(default)]
+    total_usage: u64,
+}
+
+#[derive(Deserialize, Default)]
+struct RawMemStats {
+    usage: Option<u64>,
+    #[serde(default)]
+    limit: u64,
+    #[serde(default)]
+    stats: Option<HashMap<String, u64>>,
+}
+
+#[derive(Deserialize)]
+struct RawNetStats {
+    #[serde(default)]
+    rx_bytes: u64,
+    #[serde(default)]
+    tx_bytes: u64,
+}
+
+impl RawStats {
+    fn usage(self) -> ContainerUsage {
+        ContainerUsage {
+            at: parse_ts(self.read.as_bytes()).unwrap_or_else(now_micros),
+            cpu_ns: self.cpu_stats.cpu_usage.total_usage,
+            mem: self.memory_stats.usage.map(|usage| {
+                // Without the page cache the kernel can drop, like `docker
+                // stats`: inactive_file on cgroup v2, total_inactive_file on v1.
+                let stats = self.memory_stats.stats.unwrap_or_default();
+                let cache = stats
+                    .get("total_inactive_file")
+                    .or_else(|| stats.get("inactive_file"))
+                    .copied()
+                    .unwrap_or(0);
+                MemUsage {
+                    used: usage.saturating_sub(cache),
+                    total: self.memory_stats.limit,
+                }
+            }),
+            net: self.networks.filter(|n| !n.is_empty()).map(|n| {
+                n.values().fold(NetBytes::default(), |sum, i| NetBytes {
+                    rx: sum.rx + i.rx_bytes,
+                    tx: sum.tx + i.tx_bytes,
+                })
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +172,8 @@ struct Inspect {
 struct InspectState {
     #[serde(default)]
     status: String,
+    #[serde(default)]
+    started_at: String,
 }
 
 #[derive(Deserialize)]
@@ -119,15 +214,20 @@ impl Docker {
     }
 
     async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
-        let res = tokio::time::timeout(Duration::from_secs(15), self.get(path))
-            .await
-            .context("Docker request timed out")??;
-        let body = http::read_ok(res).await?;
+        self.get_json_within(path, Duration::from_secs(15)).await
+    }
+
+    async fn get_json_within<T: DeserializeOwned>(&self, path: &str, limit: Duration) -> Result<T> {
+        let body =
+            tokio::time::timeout(limit, async { http::read_ok(self.get(path).await?).await })
+                .await
+                .context("Docker request timed out")??;
         serde_json::from_slice(&body).context("decode Docker response")
     }
 
     pub async fn info(&self) -> Result<HostInfo> {
         let i: RawInfo = self.get_json("/info").await?;
+        let cpu = host::cpu();
         Ok(HostInfo {
             version: crate::VERSION.to_string(),
             hostname: i.name,
@@ -136,6 +236,8 @@ impl Docker {
             arch: i.architecture,
             cpus: i.ncpu,
             mem_total: i.mem_total,
+            cpu_model: cpu.model,
+            cores: cpu.cores,
         })
     }
 
@@ -164,6 +266,76 @@ impl Docker {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Usage counters of the machine and its running containers.
+    pub async fn sample(&self) -> Result<StatsSample> {
+        let raw: Vec<RawContainer> = self.get_json("/containers/json").await?;
+        let results: Vec<_> = futures_util::stream::iter(raw)
+            .map(|c| self.sample_container(c))
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        let failed = results.iter().all(|(c, _)| c.usage.is_none());
+        let mut containers = Vec::with_capacity(results.len());
+        let mut error = None;
+        for (c, e) in results {
+            containers.push(c);
+            error = error.or(e);
+        }
+        Ok(StatsSample {
+            at: now_micros(),
+            host: host::stats(),
+            containers,
+            containers_error: error.filter(|_| failed),
+        })
+    }
+
+    async fn sample_container(&self, c: RawContainer) -> (ContainerSample, Option<String>) {
+        const LIMIT: Duration = Duration::from_secs(5);
+        // one-shot: don't wait a second for a second sample to compare with.
+        let path = format!("/containers/{}/stats?stream=false&one-shot=true", c.id);
+        let (stats, inspect) = tokio::join!(
+            self.get_json_within::<RawStats>(&path, LIMIT),
+            tokio::time::timeout(LIMIT, self.inspect(&c.id)),
+        );
+        let started_at = match inspect {
+            Ok(Ok(Some(i))) => parse_ts(i.state.started_at.as_bytes()).map(|t| t / 1_000_000),
+            _ => None,
+        };
+        let (usage, error) = match stats {
+            Ok(s) => (Some(s.usage()), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        let sample = ContainerSample {
+            net_from: c
+                .host_config
+                .network_mode
+                .strip_prefix("container:")
+                .map(String::from),
+            id: c.id,
+            started_at,
+            usage,
+        };
+        (sample, error)
+    }
+
+    /// Disk space of every container. Docker walks the containers' files for
+    /// this, so it can take a while: don't ask often.
+    pub async fn sizes(&self) -> Result<ContainerSizes> {
+        let raw: Vec<RawContainer> = self
+            .get_json_within("/containers/json?all=1&size=1", SIZES_TIMEOUT)
+            .await?;
+        Ok(raw
+            .into_iter()
+            .map(|c| {
+                let size = ContainerSize {
+                    written: c.size_rw,
+                    image: c.size_root_fs.saturating_sub(c.size_rw),
+                };
+                (c.id, size)
+            })
+            .collect())
     }
 
     /// Returns `Ok(None)` if the container does not exist.
@@ -467,6 +639,38 @@ mod tests {
             }
             _ => panic!(),
         }
+    }
+
+    #[test]
+    fn container_usage() {
+        let s: RawStats = serde_json::from_str(
+            r#"{"read":"2026-12-19T12:54:09.197640Z",
+                "cpu_stats":{"cpu_usage":{"total_usage":85631000}},
+                "memory_stats":{"usage":5000,"limit":9000,"stats":{"inactive_file":1000}},
+                "networks":{"eth0":{"rx_bytes":4,"tx_bytes":1},"eth1":{"rx_bytes":6,"tx_bytes":2}}}"#,
+        )
+        .unwrap();
+        let u = s.usage();
+        assert_eq!(u.at, 1797684849197640);
+        assert_eq!(u.cpu_ns, 85631000);
+        assert_eq!(
+            u.mem,
+            Some(MemUsage {
+                used: 4000,
+                total: 9000
+            })
+        );
+        assert_eq!(u.net, Some(NetBytes { rx: 10, tx: 3 }));
+    }
+
+    #[test]
+    fn container_usage_without_memory_cgroup_or_network() {
+        let s: RawStats = serde_json::from_str(
+            r#"{"read":"2026-12-19T12:54:09Z","cpu_stats":{"cpu_usage":{"total_usage":1}},"memory_stats":{}}"#,
+        )
+        .unwrap();
+        let u = s.usage();
+        assert!(u.mem.is_none() && u.net.is_none());
     }
 
     #[test]
