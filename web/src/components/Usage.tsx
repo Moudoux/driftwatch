@@ -112,7 +112,7 @@ export function HostUsage({ m }: { m: Machine }) {
       />
       <div className="order-last col-span-2 min-w-0 sm:order-none">
         {s && !s.net ? (
-          <Cell label="Network" value="–" detail="Mount /proc/1/net/dev at /host/net/dev to see it" />
+          <Cell label="Network" value="–" detail="Needs the host’s /sys mounts, see the README" />
         ) : (
           <Cell
             label="Network"

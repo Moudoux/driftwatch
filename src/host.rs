@@ -5,16 +5,19 @@
 //!   container sees the host's.
 //! - `statvfs("/")` on a container's overlay reports the file system that holds
 //!   the overlay's upper layer, so the disk Docker stores its data on.
-//! - `/proc/net/dev` *is* namespaced. The host's counters come from a read-only
-//!   bind mount of its `/proc/1/net/dev`; without it they are left out.
+//! - Network interfaces *are* namespaced. A sysfs mount keeps showing the network
+//!   namespace it was mounted in, so the host's come from read-only bind mounts
+//!   of its `/sys/class/net` and `/sys/devices` (where the entries of the first
+//!   link to). Without them the host's network is left out. Not `/proc/1/net/dev`:
+//!   rootful Docker can fail to mount that.
 
 use std::ffi::CString;
 use std::path::Path;
 
 use crate::model::{CpuTimes, DiskUsage, HostStats, MemUsage, NetBytes};
 
-/// Where the host's `/proc/1/net/dev` is mounted in the container.
-pub const HOST_NET_DEV: &str = "/host/net/dev";
+/// Where the host's `/sys/class/net` is mounted in the container.
+const HOST_SYS_NET: &str = "/host/sys/class/net";
 
 pub fn stats() -> HostStats {
     let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
@@ -23,23 +26,23 @@ pub fn stats() -> HostStats {
         cpu: parse_cpu(&stat),
         mem: parse_mem(&mem),
         disk: disk("/"),
-        net: net_dev().map(|s| parse_net_dev(&s)),
+        net: net(),
         booted_at: parse_btime(&stat),
     }
 }
 
-/// The host's interface counters, or `None` in a container without the mount:
-/// its own `/proc/net/dev` only has the container's interfaces.
-fn net_dev() -> Option<String> {
-    if let Ok(s) = std::fs::read_to_string(HOST_NET_DEV) {
-        return Some(s);
+/// The host's network cards, or `None` in a container without the mounts: its
+/// own `/sys/class/net` only has the container's interfaces.
+fn net() -> Option<NetBytes> {
+    if let Some(n) = sum_cards(Path::new(HOST_SYS_NET)) {
+        return Some(n);
     }
     let in_container =
         Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
     if in_container {
         return None;
     }
-    std::fs::read_to_string("/proc/net/dev").ok()
+    sum_cards(Path::new("/sys/class/net"))
 }
 
 /// First line of `/proc/stat`: user nice system idle iowait irq softirq steal
@@ -89,35 +92,27 @@ fn parse_mem(meminfo: &str) -> Option<MemUsage> {
     })
 }
 
-/// Sums the physical interfaces. Virtual ones would count the same traffic
-/// again: a container's packet passes its veth, the bridge and then eth0.
-fn parse_net_dev(dev: &str) -> NetBytes {
-    let mut sum = NetBytes::default();
-    for line in dev.lines() {
-        let Some((name, counters)) = line.split_once(':') else {
-            continue;
-        };
-        if !is_physical(name.trim()) {
+/// Adds up the interfaces backed by a device (they have a `device` link).
+/// Virtual ones would count the same traffic again: a container's packet passes
+/// its veth, the bridge and then eth0, and a VLAN's passes its parent.
+fn sum_cards(class_net: &Path) -> Option<NetBytes> {
+    let mut sum = None;
+    for entry in std::fs::read_dir(class_net).ok()?.flatten() {
+        let card = entry.path();
+        if std::fs::symlink_metadata(card.join("device")).is_err() {
             continue;
         }
-        let v: Vec<u64> = counters
-            .split_ascii_whitespace()
-            .map(|f| f.parse().unwrap_or(0))
-            .collect();
-        sum.rx += v.first().copied().unwrap_or(0);
-        sum.tx += v.get(8).copied().unwrap_or(0);
+        let read = |name: &str| -> Option<u64> {
+            let path = card.join("statistics").join(name);
+            std::fs::read_to_string(path).ok()?.trim().parse().ok()
+        };
+        if let (Some(rx), Some(tx)) = (read("rx_bytes"), read("tx_bytes")) {
+            let s = sum.get_or_insert_with(NetBytes::default);
+            s.rx += rx;
+            s.tx += tx;
+        }
     }
     sum
-}
-
-/// By name, since `/sys/class/net` is namespaced too. Kernel and udev names of
-/// real network cards: eth0, en*, wlan0, wl*, ww* (mobile), ib* (InfiniBand),
-/// end0 (device tree). VLANs (`eth0.2`) are part of their parent.
-fn is_physical(name: &str) -> bool {
-    ["eth", "en", "wl", "ww", "ib", "usb"]
-        .iter()
-        .any(|p| name.starts_with(p))
-        && !name.contains(['.', '@'])
 }
 
 #[cfg(target_os = "linux")]
@@ -240,21 +235,27 @@ mod tests {
     }
 
     #[test]
-    fn only_physical_interfaces_are_counted() {
-        let dev = "Inter-|   Receive                    |  Transmit
- face |bytes    packets errs drop fifo frame compressed multicast|bytes packets errs
-    lo: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-  eth0: 1000 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0
-eth0.2: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-enp0s6:5 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0
- wlan0: 30 1 0 0 0 0 0 0 40 1 0 0 0 0 0 0
-docker0: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-br-12ab: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-veth1a2: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-tailscale0: 9 1 0 0 0 0 0 0 9 1 0 0 0 0 0 0
-";
-        let n = parse_net_dev(dev);
-        assert_eq!((n.rx, n.tx), (1035, 247));
+    fn only_network_cards_are_counted() {
+        let dir = std::env::temp_dir().join(format!("driftwatch-net-{}", std::process::id()));
+        let add = |name: &str, real: bool, rx: &str, tx: &str| {
+            let stats = dir.join(name).join("statistics");
+            std::fs::create_dir_all(&stats).unwrap();
+            std::fs::write(stats.join("rx_bytes"), rx).unwrap();
+            std::fs::write(stats.join("tx_bytes"), tx).unwrap();
+            if real {
+                std::fs::create_dir(dir.join(name).join("device")).unwrap();
+            }
+        };
+        add("lo", false, "9\n", "9\n");
+        add("eth0.2", false, "9\n", "9\n");
+        add("docker0", false, "9\n", "9\n");
+        assert_eq!(sum_cards(&dir), None);
+        add("eth0", true, "1000\n", "200\n");
+        add("wlan0", true, "30\n", "40\n");
+        let sum = sum_cards(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(sum, Some(NetBytes { rx: 1030, tx: 240 }));
+        assert_eq!(sum_cards(&dir), None);
     }
 
     #[test]

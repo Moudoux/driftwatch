@@ -24,7 +24,7 @@ _Last updated: 2026-12-19_
 
 ## Not verified yet
 
-- **Usage stats on the Pi and the Oracle servers**: CPU names on arm64 come from a table (unit tested), and the interface names there haven't been seen.
+- **Usage stats on the Pi and the Oracle servers**: CPU names on arm64 come from a table (unit tested), and host network through the `/sys` mounts has only been checked on the Pi with a throwaway container (2026-12-19).
 
 - **Running the image on a real arm64 machine** (e.g. a Raspberry Pi).
 - **Real Tailscale deployment**: sidecar networking, MagicDNS resolution via `DRIFTWATCH_DNS=100.100.100.100`, and Tailscale Serve have not been run on real machines.

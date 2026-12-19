@@ -120,7 +120,7 @@ Short agent addresses such as `driftwatch-nas` are expanded with your tailnet do
 The overview shows each machine's CPU, memory, disk, network and uptime. Click a machine for a sortable table of its containers, and open a container or compose project to see its usage above the logs.
 
 - Usage is only collected while the UI is open, every 5 seconds. Nothing is stored, so there is no history.
-- **Host network** needs one extra read-only mount in the container, which the generated compose files have: `/proc/1/net/dev:/host/net/dev:ro`. It holds only the host's network counters. Only physical interfaces are counted, so container traffic isn't counted twice. Everything else about the host works without a mount.
+- **Host network** needs two read-only mounts in the container, which the generated compose files have: `/sys/class/net:/host/sys/class/net:ro` and `/sys/devices:/host/sys/devices:ro`. They show the host's devices (hardware, MAC addresses, counters), not its processes or files. Only network cards are counted, so container traffic isn't counted twice. Everything else about the host works without a mount.
 - **Host disk** is the file system Docker stores its data on. Other disks aren't shown.
 - **Container CPU** is like `docker stats`: 100% is one core. **Memory** leaves out the page cache that can be dropped, and shows the limit if there is one.
 - **Container disk** is what the container wrote to its own file system, refreshed every 5 minutes. Volumes and bind mounts aren't included.
