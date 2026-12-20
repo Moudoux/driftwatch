@@ -295,6 +295,16 @@ impl Docker {
         })
     }
 
+    /// Usage counters of the machine alone, without asking Docker.
+    pub fn host_sample() -> StatsSample {
+        StatsSample {
+            at: now_micros(),
+            host: host::stats(),
+            containers: Vec::new(),
+            containers_error: None,
+        }
+    }
+
     async fn sample_container(&self, c: RawContainer) -> (ContainerSample, Option<String>) {
         const LIMIT: Duration = Duration::from_secs(5);
         // one-shot: don't wait a second for a second sample to compare with.

@@ -30,6 +30,10 @@
   --mark: rgb(234 179 8 / 0.35);
   --overlay: rgb(24 24 27 / 0.28);
 
+  /* Chart series, in this order (validated for colour vision deficiencies). */
+  --series-1: #257de0;
+  --series-2: #f47230;
+
   --tag-0: #0284c7;
   --tag-1: #7c3aed;
   --tag-2: #db2777;
@@ -83,6 +87,9 @@
     --stderr: rgb(248 113 113 / 0.05);
     --mark: rgb(250 204 21 / 0.28);
     --overlay: rgb(0 0 0 / 0.6);
+
+    --series-1: #338ced;
+    --series-2: #e76624;
 
     --tag-0: #38bdf8;
     --tag-1: #a78bfa;

@@ -61,6 +61,28 @@ export interface MachineStats {
   containersError: string | null;
 }
 
+/** A machine's usage over one stretch of time: averages, except cpuMax. */
+export interface UsageBucket {
+  /** Unix seconds: where the stretch starts. */
+  at: number;
+  cpu: number | null;
+  cpuMax: number | null;
+  memUsed: number | null;
+  memTotal: number | null;
+  /** Bytes per second. */
+  rxRate: number | null;
+  txRate: number | null;
+}
+
+export interface UsageHistory {
+  /** 0: the history is off. */
+  keepDays: number;
+  /** Seconds per bucket. */
+  step: number;
+  since: number;
+  points: UsageBucket[];
+}
+
 export interface ContainerSize {
   /** Bytes the container wrote to its own file system (not to volumes). */
   written: number;

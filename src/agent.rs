@@ -143,8 +143,27 @@ async fn containers(State(s): State<AgentState>) -> Result<impl IntoResponse, Ap
     Ok(Json(s.docker.containers().await?))
 }
 
-async fn stats(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
-    Ok(Json(s.docker.sample().await?))
+#[derive(serde::Deserialize)]
+struct StatsQuery {
+    /// `false`: only the machine's own counters, for the usage history. Docker
+    /// isn't asked at all then.
+    #[serde(default = "yes")]
+    containers: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+async fn stats(
+    State(s): State<AgentState>,
+    Query(q): Query<StatsQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    Ok(Json(if q.containers {
+        s.docker.sample().await?
+    } else {
+        Docker::host_sample()
+    }))
 }
 
 async fn sizes(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {

@@ -7,7 +7,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Nothing stored on agents.** An agent is configured entirely through environment variables. Logs are streamed on demand and never stored centrally.
 - **Passkeys, or your own single sign-on.** The web UI has no usernames or passwords. Optionally, sign in through any OpenID Connect provider (Pocket ID, Authelia, Authentik, Keycloak, …).
 - **Compose-aware.** Containers are grouped by compose project, and a whole project can be viewed as one merged, colour-tagged stream.
-- **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container.
+- **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container, live, with graphs of each machine's CPU, memory and network over the last hour, day or week.
 - **Notifications through [Switchboard](https://github.com/Moudoux/switchboard).** Rules for a machine going offline, a container crashing, restarting or turning unhealthy, or a log line matching some text, each with its own machines, containers and priority.
 - **MCP for AI agents.** Let an agent such as Claude read and search containers' logs to help you debug, with a scoped, expiring key. Read only.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
@@ -107,6 +107,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_TAILNET` | control | from public URL | Tailnet suffix for short agent names, e.g. `tail1234.ts.net` |
 | `DRIFTWATCH_IMAGE` | control | `ghcr.io/moudoux/driftwatch:latest` | Image used in generated snippets |
 | `DRIFTWATCH_POLL_INTERVAL` | control | `10` | Seconds between agent status polls |
+| `DRIFTWATCH_USAGE_HISTORY_DAYS` | control | `7` | Days of each machine's CPU, memory and network history to keep (0 to 365). `0` turns the history off, and with it the once-a-minute sample |
 | `DRIFTWATCH_SWITCHBOARD_URL` | control | – | Switchboard's address for notifications, e.g. `http://switchboard:8080`: `https://`, or `http://` to loopback or a container on the same Docker network. The source token is set in *Settings → Notifications*. https trusts the public roots plus `DRIFTWATCH_OIDC_CA_FILE`. Unset: no notifications |
 | `DRIFTWATCH_OIDC_ISSUER` | control | – | OpenID Connect issuer URL (`https`). Single sign-on is off unless this is set. Endpoints come from `<issuer>/.well-known/openid-configuration` |
 | `DRIFTWATCH_OIDC_CLIENT_ID` | control | – | Client ID registered with the provider (required with an issuer) |
@@ -126,7 +127,8 @@ Short agent addresses such as `driftwatch-nas` are expanded with your tailnet do
 
 The overview shows each machine's CPU, memory, disk, network and uptime. Click a machine for a sortable table of its containers, and open a container or compose project to see its usage above the logs.
 
-- Usage is only collected while the UI is open, every 5 seconds. Nothing is stored, so there is no history.
+- Live usage is collected only while the UI is open, every 5 seconds, and reaches the browser over server-sent events (`/api/machines/events`). Closing or hiding the tab stops it.
+- **History**: the control server also samples each machine's own CPU, memory and network once a minute, whether the UI is open or not, and keeps it in its database for `DRIFTWATCH_USAGE_HISTORY_DAYS` (7 by default). This sample reads only the host's counters, not Docker. The machine page graphs the last hour, day or week; longer ranges are averaged, and CPU also shows the peak of each stretch. A machine that was unreachable leaves a gap. Container usage has no history.
 - **Host network** needs two read-only mounts in the container, which the generated compose files have: `/sys/class/net:/host/sys/class/net:ro` and `/sys/devices:/host/sys/devices:ro`. They show the host's devices (hardware, MAC addresses, counters), not its processes or files. Only network cards are counted, so container traffic isn't counted twice. Everything else about the host works without a mount.
 - **Host disk** is the file system Docker stores its data on. Other disks aren't shown.
 - **Container CPU** is like `docker stats`: 100% is one core. **Memory** leaves out the page cache that can be dropped, and shows the limit if there is one.
@@ -222,6 +224,7 @@ src/
     webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams
     usage.rs       rates from two usage samples
+    history.rs     once-a-minute usage history of each machine, /api/machines/{id}/history
     db.rs          SQLite
     snippets.rs    generated compose files
 web/               React + Vite + Tailwind UI (embedded into the binary)

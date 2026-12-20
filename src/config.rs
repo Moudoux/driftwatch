@@ -188,6 +188,17 @@ pub struct ControlConfig {
     )]
     pub poll_interval: u64,
 
+    /// Days of each machine's CPU, memory and network usage to keep, sampled
+    /// once a minute whether the UI is open or not. 0 turns the history off.
+    #[arg(
+        long = "usage-history-days",
+        env = "DRIFTWATCH_USAGE_HISTORY_DAYS",
+        default_value_t = 7,
+        value_parser = clap::value_parser!(u32).range(0..=365),
+        global = true
+    )]
+    pub usage_history_days: u32,
+
     /// Switchboard's address for notifications, such as
     /// http://switchboard:8080: https, or http to loopback or a container
     /// name. The source token is set in Settings. Unset: no notifications.

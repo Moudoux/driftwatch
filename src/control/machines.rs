@@ -213,6 +213,22 @@ impl Machine {
         }
     }
 
+    /// The machine's own usage counters, for the history.
+    pub async fn host_sample(&self) -> Result<StatsSample> {
+        match &self.target {
+            Target::Local(_) => Ok(Docker::host_sample()),
+            Target::Remote(c) => {
+                // Agents from before `containers=false` send everything.
+                let mut s: StatsSample = c
+                    .get_json_within("/v1/stats?containers=false", Duration::from_secs(15))
+                    .await?
+                    .context("this agent is too old to report usage; update its image")?;
+                s.containers.clear();
+                Ok(s)
+            }
+        }
+    }
+
     async fn sizes(&self) -> Result<ContainerSizes> {
         match &self.target {
             Target::Local(d) => d.sizes().await,
@@ -336,6 +352,8 @@ pub struct Registry {
     sizes_asked: Mutex<HashMap<String, Instant>>,
     last_viewed: Mutex<Option<Instant>>,
     pub wake: Notify,
+    /// Counts finished polls, for the UI's live machine list.
+    updates: tokio::sync::watch::Sender<u64>,
     observer: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Observation>>,
 }
 
@@ -353,12 +371,18 @@ impl Registry {
             .lock()
             .unwrap()
             .retain(|id, _| ids.contains(id));
+        self.updates.send_modify(|n| *n += 1);
         self.wake.notify_one();
     }
 
     /// Every poll's outcome is sent here from now on.
     pub fn observe(&self, tx: tokio::sync::mpsc::UnboundedSender<Observation>) {
         let _ = self.observer.set(tx);
+    }
+
+    /// Changes after every poll of all machines, and when the list changes.
+    pub fn updates(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.updates.subscribe()
     }
 
     pub async fn machines(&self) -> Vec<Arc<Machine>> {
@@ -521,6 +545,7 @@ impl Registry {
     pub async fn poll_all(self: &Arc<Self>) {
         let machines = self.machines.read().await.clone();
         futures_util::future::join_all(machines.into_iter().map(|m| self.poll_one(m))).await;
+        self.updates.send_modify(|n| *n += 1);
     }
 
     pub async fn run_poller(self: Arc<Self>, interval: Duration) {

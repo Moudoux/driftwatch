@@ -19,7 +19,7 @@ use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, mcp, notify, oidc, snippets};
+use super::{App, history, mcp, notify, oidc, snippets};
 use crate::model::valid_container_ref;
 
 #[derive(Debug)]
@@ -79,6 +79,8 @@ pub fn router(app: App) -> Router {
     let private = Router::new()
         .route("/machines", get(machines))
         .route("/machines/refresh", post(refresh))
+        .route("/machines/events", get(machine_events))
+        .route("/machines/{id}/history", get(history::show))
         .route("/logs", get(logs))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", patch(update_agent).delete(delete_agent))
@@ -133,6 +135,41 @@ async fn refresh(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     app.registry.viewed();
     app.registry.poll_all().await;
     Ok(Json(app.registry.views().await))
+}
+
+/// A live stream lasts this long, then the browser reconnects, which checks
+/// the session again.
+const EVENTS_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+/// `GET /api/machines/events`: the machine list, as `/machines` gives it,
+/// whenever a poll changed it. Usage is sampled while a stream is open.
+async fn machine_events(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    app.registry.viewed();
+    let mut updates = app.registry.updates();
+    let deadline = tokio::time::Instant::now() + EVENTS_LIFETIME;
+    let stream = async_stream::stream! {
+        let mut last = String::new();
+        loop {
+            app.registry.viewed();
+            let json = serde_json::to_string(&app.registry.views().await).unwrap_or_default();
+            if json != last {
+                // `retry`: reconnect soon after the stream ends.
+                yield Ok::<_, Infallible>(Event::default().event("machines").retry(Duration::from_secs(1)).data(&json));
+                last = json;
+            }
+            tokio::select! {
+                r = updates.changed() => if r.is_err() { break },
+                // Keeps usage sampled while polls are slow.
+                _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                _ = tokio::time::sleep_until(deadline) => break,
+            }
+        }
+    };
+    let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
+    Ok((
+        [("x-accel-buffering", "no"), ("cache-control", "no-cache")],
+        sse,
+    ))
 }
 
 #[derive(Deserialize)]

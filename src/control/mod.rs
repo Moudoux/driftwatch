@@ -5,6 +5,7 @@ mod api;
 mod assets;
 mod auth;
 mod db;
+mod history;
 mod machines;
 mod mcp;
 mod notify;
@@ -227,6 +228,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
     // Before the poller, so it sees the first poll.
     notify::Notifier::spawn_sender(state.clone());
     notify::engine::spawn(state.clone());
+    history::spawn(state.clone());
     tokio::spawn(
         state
             .registry

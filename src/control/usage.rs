@@ -4,12 +4,15 @@ use std::collections::HashMap;
 
 use serde::Serialize;
 
-use crate::model::{ContainerSample, DiskUsage, MemUsage, NetBytes, StatsSample};
+use crate::model::{ContainerSample, CpuTimes, DiskUsage, MemUsage, NetBytes, StatsSample};
 
 /// Samples closer together than this give no meaningful rate, and ones further
 /// apart say nothing about now. In microseconds.
 const MIN_GAP: i64 = 300_000;
 const MAX_GAP: i64 = 60_000_000;
+/// History samples are a minute apart; a slow or briefly unreachable machine
+/// may stretch that a little.
+const HISTORY_MAX_GAP: i64 = 5 * 60_000_000;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,17 +54,48 @@ pub struct NetStats {
     pub tx_rate: Option<u64>,
 }
 
+/// One point of a machine's usage history: CPU and network are averages
+/// since the previous sample, memory is what it is now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HistoryPoint {
+    /// Unix seconds.
+    pub at: i64,
+    pub cpu: Option<f64>,
+    pub mem: Option<MemUsage>,
+    /// Bytes per second.
+    pub rx_rate: Option<u64>,
+    pub tx_rate: Option<u64>,
+}
+
+pub fn history_point(prev: Option<&StatsSample>, cur: &StatsSample) -> HistoryPoint {
+    let gap = prev.and_then(|p| gap_within(p.at, cur.at, HISTORY_MAX_GAP));
+    let prev_host = gap.and(prev).map(|p| &p.host);
+    let net = cur
+        .host
+        .net
+        .map(|n| net(prev_host.and_then(|p| p.net), n, gap));
+    HistoryPoint {
+        at: cur.at / 1_000_000,
+        cpu: prev_host.and_then(|p| host_cpu(p.cpu?, cur.host.cpu?)),
+        mem: cur.host.mem,
+        rx_rate: net.and_then(|n| n.rx_rate),
+        tx_rate: net.and_then(|n| n.tx_rate),
+    }
+}
+
+/// The machine's busy share between two readings, in percent.
+fn host_cpu(p: CpuTimes, c: CpuTimes) -> Option<f64> {
+    let total = c.total.checked_sub(p.total).filter(|t| *t > 0)?;
+    // iowait can go backwards a little, so busy may too.
+    let busy = c.busy.saturating_sub(p.busy).min(total);
+    Some(percent(busy as f64 / total as f64))
+}
+
 pub fn compute(prev: Option<&StatsSample>, cur: &StatsSample) -> MachineStats {
     let gap = prev.and_then(|p| gap(p.at, cur.at));
     let prev_host = gap.and(prev).map(|p| &p.host);
     MachineStats {
-        cpu: prev_host.and_then(|p| {
-            let (p, c) = (p.cpu?, cur.host.cpu?);
-            let total = c.total.checked_sub(p.total).filter(|t| *t > 0)?;
-            // iowait can go backwards a little, so busy may too.
-            let busy = c.busy.saturating_sub(p.busy).min(total);
-            Some(percent(busy as f64 / total as f64))
-        }),
+        cpu: prev_host.and_then(|p| host_cpu(p.cpu?, cur.host.cpu?)),
         mem: cur.host.mem,
         disk: cur.host.disk,
         net: cur
@@ -104,8 +138,12 @@ fn container(prev: Option<&ContainerSample>, cur: &ContainerSample) -> Container
 
 /// Seconds between two samples, if they can be compared.
 fn gap(prev: i64, cur: i64) -> Option<f64> {
+    gap_within(prev, cur, MAX_GAP)
+}
+
+fn gap_within(prev: i64, cur: i64, max: i64) -> Option<f64> {
     let d = cur - prev;
-    (MIN_GAP..=MAX_GAP)
+    (MIN_GAP..=max)
         .contains(&d)
         .then_some(d as f64 / 1_000_000.0)
 }
@@ -131,7 +169,7 @@ fn percent(fraction: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{ContainerUsage, CpuTimes, HostStats};
+    use crate::model::{ContainerUsage, HostStats};
 
     const START: i64 = 1_797_680_000_000_000;
 
@@ -191,6 +229,19 @@ mod tests {
         none(Some(&sample(100, 1))); // the same moment
         none(Some(&sample(1, 1))); // too long ago
         none(Some(&sample(101, 1))); // the clock went back
+    }
+
+    #[test]
+    fn history_points_average_over_minutes() {
+        let p = history_point(Some(&sample(10, 1)), &sample(130, 1));
+        assert_eq!(p.at, START / 1_000_000 + 130);
+        assert_eq!(p.cpu, Some(25.0));
+        assert_eq!(p.rx_rate, Some(1000));
+        assert_eq!(p.tx_rate, Some(10));
+        // Too far apart, or the first one: no rates.
+        let p = history_point(Some(&sample(10, 1)), &sample(400, 1));
+        assert_eq!((p.cpu, p.rx_rate), (None, None));
+        assert_eq!(history_point(None, &sample(10, 1)).cpu, None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { Box, Layers, Menu, Server } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { api, onUnauthorized } from "./lib/api";
+import { api, MACHINE_EVENTS_URL, onUnauthorized } from "./lib/api";
 import { useRoute } from "./lib/router";
 import type { AuthStatus, ContainerInfo, Machine } from "./lib/types";
 import { Admin } from "./components/admin/Admin";
@@ -12,8 +12,6 @@ import { Overview } from "./components/Overview";
 import { Sidebar } from "./components/Sidebar";
 import { cx, EmptyState, IconButton, Spinner } from "./components/ui";
 import { ContainersUsage } from "./components/Usage";
-
-const POLL_MS = 5000;
 
 export function App() {
   const route = useRoute();
@@ -55,8 +53,9 @@ export function App() {
 }
 
 /**
- * Polls the machine list. Background polls only update state when the payload
- * actually changed, and pause while the tab is hidden.
+ * The machine list, live over server-sent events. Updates only replace state
+ * when the payload actually changed. The stream closes while the tab is
+ * hidden, so the server stops sampling usage nobody looks at.
  */
 function useMachines() {
   const [machines, setMachines] = useState<Machine[]>([]);
@@ -64,28 +63,18 @@ function useMachines() {
   const [refreshing, setRefreshing] = useState(false);
   const lastJson = useRef("");
 
-  const apply = useCallback((data: Machine[]) => {
-    const json = JSON.stringify(data);
+  const apply = useCallback((json: string) => {
     if (json !== lastJson.current) {
       lastJson.current = json;
-      setMachines(data);
+      setMachines(JSON.parse(json) as Machine[]);
     }
     setLoaded(true);
   }, []);
 
-  const poll = useCallback(() => {
-    api
-      .machines()
-      .then(apply)
-      .catch(() => {
-        /* 401s are handled globally */
-      });
-  }, [apply]);
-
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      apply(await api.refreshMachines());
+      apply(JSON.stringify(await api.refreshMachines()));
     } catch {
       /* handled globally */
     } finally {
@@ -94,17 +83,39 @@ function useMachines() {
   }, [apply]);
 
   useEffect(() => {
-    poll();
-    const t = setInterval(() => {
-      if (!document.hidden) poll();
-    }, POLL_MS);
-    const onVis = () => !document.hidden && poll();
+    let es: EventSource | null = null;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const close = () => {
+      es?.close();
+      es = null;
+      clearTimeout(retry);
+    };
+    const open = () => {
+      close();
+      if (document.hidden) return;
+      const source = new EventSource(MACHINE_EVENTS_URL);
+      es = source;
+      source.addEventListener("machines", (e) => apply((e as MessageEvent<string>).data));
+      source.onerror = () => {
+        // EventSource retries a dropped stream by itself, but gives up on an
+        // error status. A plain request then tells a lost session (handled
+        // globally) from a server that is away for a moment.
+        if (source.readyState !== EventSource.CLOSED) return;
+        api
+          .machines()
+          .then((m) => apply(JSON.stringify(m)))
+          .catch(() => {});
+        retry = setTimeout(open, 5000);
+      };
+    };
+    const onVis = () => (document.hidden ? close() : open());
+    open();
     document.addEventListener("visibilitychange", onVis);
     return () => {
-      clearInterval(t);
+      close();
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [poll]);
+  }, [apply]);
 
   return { machines, loaded, refreshing, refresh };
 }

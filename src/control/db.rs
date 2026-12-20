@@ -1,6 +1,6 @@
 //! SQLite storage for the control server: CA, agents, passkeys, linked OIDC
-//! identities, sessions, invites, notification settings and rules, and MCP
-//! keys. Queries are tiny, so a mutex-guarded
+//! identities, sessions, invites, notification settings and rules, MCP
+//! keys and the machines' usage history. Queries are tiny, so a mutex-guarded
 //! connection is plenty.
 //!
 //! The schema only ever grows with `CREATE TABLE IF NOT EXISTS`, so opening an
@@ -12,6 +12,8 @@ use std::sync::Mutex;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
+
+use super::usage::HistoryPoint;
 
 pub struct Db(Mutex<Connection>);
 
@@ -171,6 +173,18 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     summary TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS mcp_audit_key ON mcp_audit(key_id, id);
+-- The machines' own usage, one row a minute each, kept
+-- DRIFTWATCH_USAGE_HISTORY_DAYS. cpu: percent; rates: bytes per second.
+CREATE TABLE IF NOT EXISTS usage_history (
+    machine   TEXT NOT NULL,
+    at        INTEGER NOT NULL,
+    cpu       REAL,
+    mem_used  INTEGER,
+    mem_total INTEGER,
+    rx_rate   INTEGER,
+    tx_rate   INTEGER,
+    PRIMARY KEY (machine, at)
+) WITHOUT ROWID;
 "#;
 
 /// How long MCP activity is kept.
@@ -196,6 +210,20 @@ pub struct NotifyLogRow {
     pub priority: u8,
     pub status: String,
     pub code: Option<String>,
+}
+
+/// A machine's usage over one stretch of time: averages, except the peaks.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageBucket {
+    /// Unix seconds: where the stretch starts.
+    pub at: i64,
+    pub cpu: Option<f64>,
+    pub cpu_max: Option<f64>,
+    pub mem_used: Option<u64>,
+    pub mem_total: Option<u64>,
+    pub rx_rate: Option<u64>,
+    pub tx_rate: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -315,10 +343,10 @@ impl Db {
     }
 
     pub fn delete_agent(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM agents WHERE id = ?1", [id])?
-            > 0)
+        let c = self.conn();
+        // A new agent may get the same id: it shouldn't inherit the history.
+        c.execute("DELETE FROM usage_history WHERE machine = ?1", [id])?;
+        Ok(c.execute("DELETE FROM agents WHERE id = ?1", [id])? > 0)
     }
 
     // ---- passkeys ----
@@ -930,6 +958,59 @@ impl Db {
         Ok(rows)
     }
 
+    // ---- usage history ----
+
+    pub fn insert_usage(&self, machine: &str, p: &HistoryPoint) -> Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO usage_history (machine, at, cpu, mem_used, mem_total, rx_rate, tx_rate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                machine,
+                p.at,
+                p.cpu,
+                p.mem.map(|m| m.used as i64),
+                p.mem.map(|m| m.total as i64),
+                p.rx_rate.map(|r| r as i64),
+                p.tx_rate.map(|r| r as i64),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Forgets usage from before `before` (Unix seconds).
+    pub fn prune_usage(&self, before: i64) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM usage_history WHERE at < ?1", [before])?;
+        Ok(())
+    }
+
+    /// A machine's usage since `since`, in stretches of `step` seconds.
+    pub fn usage(&self, machine: &str, since: i64, step: i64) -> Result<Vec<UsageBucket>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT (at / ?3) * ?3 AS t, AVG(cpu), MAX(cpu), AVG(mem_used), MAX(mem_total),
+                    AVG(rx_rate), AVG(tx_rate)
+             FROM usage_history WHERE machine = ?1 AND at >= ?2 GROUP BY t ORDER BY t",
+        )?;
+        let round = |v: Option<f64>| v.map(|v| v.round() as u64);
+        let rows = st
+            .query_map(params![machine, since, step.max(1)], |r| {
+                Ok(UsageBucket {
+                    at: r.get(0)?,
+                    cpu: r
+                        .get::<_, Option<f64>>(1)?
+                        .map(|v| (v * 10.0).round() / 10.0),
+                    cpu_max: r.get(2)?,
+                    mem_used: round(r.get(3)?),
+                    mem_total: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    rx_rate: round(r.get(5)?),
+                    tx_rate: round(r.get(6)?),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// Calls per key in the last `secs` seconds.
     pub fn mcp_audit_counts(&self, secs: i64) -> Result<std::collections::HashMap<i64, i64>> {
         let c = self.conn();
@@ -967,6 +1048,44 @@ mod tests {
             db.insert_notify_rule("{}", 2).unwrap().is_none(),
             "the cap holds"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Usage history comes back averaged over stretches, and goes away with
+    /// age and with its agent.
+    #[test]
+    fn usage_history() {
+        use crate::model::MemUsage;
+        let dir = std::env::temp_dir().join(format!("driftwatch-db-usage-{}", now()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("driftwatch.db")).unwrap();
+        let point = |at: i64, cpu: f64, used: u64| HistoryPoint {
+            at,
+            cpu: Some(cpu),
+            mem: Some(MemUsage { used, total: 1000 }),
+            rx_rate: Some(used),
+            tx_rate: None,
+        };
+        for (at, cpu, used) in [(600, 10.0, 100), (660, 30.0, 300), (720, 50.0, 500)] {
+            db.insert_usage("pi", &point(at, cpu, used)).unwrap();
+        }
+        db.insert_usage("other", &point(600, 99.0, 999)).unwrap();
+        let b = db.usage("pi", 0, 120).unwrap();
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            (b[0].at, b[0].cpu, b[0].cpu_max),
+            (600, Some(20.0), Some(30.0))
+        );
+        assert_eq!((b[0].mem_used, b[0].mem_total), (Some(200), Some(1000)));
+        assert_eq!((b[0].rx_rate, b[0].tx_rate), (Some(200), None));
+        assert_eq!((b[1].at, b[1].cpu), (720, Some(50.0)));
+        assert_eq!(db.usage("pi", 700, 60).unwrap().len(), 1);
+
+        db.prune_usage(650).unwrap();
+        assert_eq!(db.usage("pi", 0, 60).unwrap().len(), 2);
+        assert!(db.usage("other", 0, 60).unwrap().is_empty());
+        db.delete_agent("pi").unwrap();
+        assert!(db.usage("pi", 0, 60).unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 

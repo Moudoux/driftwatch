@@ -14,6 +14,7 @@ import type {
   SentNotification,
   SsoInfo,
   SystemInfo,
+  UsageHistory,
 } from "./types";
 
 export class ApiError extends Error {
@@ -79,6 +80,8 @@ export const api = {
 
   machines: () => get<Machine[]>("/machines"),
   refreshMachines: () => post<Machine[]>("/machines/refresh"),
+  usageHistory: (id: string, range: number) =>
+    get<UsageHistory>(`/machines/${encodeURIComponent(id)}/history?range=${range}`),
 
   agents: () => get<{ agent: AgentRow; status: MachineStatus }[]>("/agents"),
   createAgent: (a: { name: string; address?: string; port?: number }) =>
@@ -122,3 +125,6 @@ export function logsUrl(machine: string, containers: string[], tail: number, sin
   if (since !== undefined) q.set("since", String(since));
   return `/api/logs?${q}`;
 }
+
+/** The machine list, sent again whenever it changes. */
+export const MACHINE_EVENTS_URL = "/api/machines/events";

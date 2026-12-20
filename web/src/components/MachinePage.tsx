@@ -5,6 +5,7 @@ import { href } from "../lib/router";
 import type { ContainerInfo, ContainerSize, ContainerStats, Machine } from "../lib/types";
 import { Card, cx, ErrorNote, PageHeader, StatusDot } from "./ui";
 import { hardware, HostUsage, NetRates, NetTotals, software } from "./Usage";
+import { UsageHistory } from "./UsageHistory";
 
 interface Entry {
   c: ContainerInfo;
@@ -104,6 +105,9 @@ export function MachinePage({ m }: { m: Machine }) {
             <HostUsage m={m} />
           </Card>
         )}
+        <Card className="px-5 py-4">
+          <UsageHistory m={m} />
+        </Card>
         {m.stats?.containersError && (
           <ErrorNote
             error={`Docker gives no usage per container: ${m.stats.containersError.slice(0, 200)}. If a proxy guards the Docker API, let GET /containers/<id>/stats through.`}
