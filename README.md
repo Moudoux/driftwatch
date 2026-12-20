@@ -95,6 +95,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_MODE` | both | `agent` | `agent` or `control` |
 | `DRIFTWATCH_LISTEN` | agent | `0.0.0.0:7443` | mTLS listen address |
 | `DRIFTWATCH_CA`, `DRIFTWATCH_CERT`, `DRIFTWATCH_KEY` | agent | – | PEM or base64 of PEM, issued by the control server |
+| `DRIFTWATCH_KEY_FILE` | agent | – | File with the private key, instead of `DRIFTWATCH_KEY`: keeps it out of `docker inspect` |
 | `DRIFTWATCH_DOCKER` | agent | `/var/run/docker.sock` | Unix socket path, `unix://…` or `tcp://host:port` |
 | `DRIFTWATCH_PUBLIC_URL` | control | `http://localhost:8080` | URL you open in the browser. Passkeys are bound to its host name, and it must be `https` unless it is `localhost` |
 | `DRIFTWATCH_HTTP_LISTEN` | control | `0.0.0.0:8080` | Web UI / API listen address |
@@ -110,6 +111,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_OIDC_ISSUER` | control | – | OpenID Connect issuer URL (`https`). Single sign-on is off unless this is set. Endpoints come from `<issuer>/.well-known/openid-configuration` |
 | `DRIFTWATCH_OIDC_CLIENT_ID` | control | – | Client ID registered with the provider (required with an issuer) |
 | `DRIFTWATCH_OIDC_CLIENT_SECRET` | control | – | Client secret (required with an issuer) |
+| `DRIFTWATCH_OIDC_CLIENT_SECRET_FILE` | control | – | File with the client secret, instead of `DRIFTWATCH_OIDC_CLIENT_SECRET` |
 | `DRIFTWATCH_OIDC_SCOPES` | control | `openid profile email` | Scopes to request (space-separated); `openid` is always added |
 | `DRIFTWATCH_OIDC_CA_FILE` | control | – | PEM file of extra CA certificates to trust for the issuer, in addition to the built-in public roots |
 | `DRIFTWATCH_OIDC_BUTTON_LABEL` | control | `Sign in with SSO` | Label of the single sign-on button, e.g. `Sign in with Pocket ID` |

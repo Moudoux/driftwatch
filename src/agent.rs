@@ -1,5 +1,6 @@
 //! Agent mode: serves this machine's Docker logs over mutual TLS. It keeps no
-//! state; everything comes from environment variables.
+//! state; everything comes from environment variables, and the private key from
+//! a file if DRIFTWATCH_KEY_FILE names one.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -21,7 +22,7 @@ use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
-use crate::config::{AgentConfig, decode_pem};
+use crate::config::{AgentConfig, decode_pem, read_secret};
 use crate::docker::{self, Docker};
 use crate::model::{LogEvent, RangeParams, RangeQuery, valid_container_ref};
 use crate::pki;
@@ -37,7 +38,12 @@ struct AgentState {
 pub async fn run(cfg: AgentConfig) -> Result<()> {
     let ca = decode_pem("DRIFTWATCH_CA", cfg.ca.as_deref())?;
     let cert = decode_pem("DRIFTWATCH_CERT", cfg.cert.as_deref())?;
-    let key = decode_pem("DRIFTWATCH_KEY", cfg.key.as_deref())?;
+    let key = read_secret(
+        "DRIFTWATCH_KEY",
+        cfg.key.as_deref(),
+        cfg.key_file.as_deref(),
+    )?;
+    let key = decode_pem("DRIFTWATCH_KEY", key.as_deref())?;
     let id = pki::agent_id_from_cert(&cert)?;
     let tls = pki::server_config(&ca, &cert, &key).context("build TLS config")?;
 

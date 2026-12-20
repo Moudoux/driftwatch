@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -92,6 +92,11 @@ pub struct AgentConfig {
         global = true
     )]
     pub key: Option<String>,
+
+    /// File with this agent's private key, instead of DRIFTWATCH_KEY: keeps
+    /// it out of the container's environment, which `docker inspect` shows.
+    #[arg(long = "key-file", env = "DRIFTWATCH_KEY_FILE", global = true)]
+    pub key_file: Option<PathBuf>,
 
     /// Docker endpoint: a unix socket path, unix://path, or tcp://host:port
     /// (for example a docker-socket-proxy).
@@ -222,6 +227,14 @@ pub struct OidcConfig {
     )]
     pub client_secret: Option<String>,
 
+    /// File with the client secret, instead of DRIFTWATCH_OIDC_CLIENT_SECRET.
+    #[arg(
+        long = "oidc-client-secret-file",
+        env = "DRIFTWATCH_OIDC_CLIENT_SECRET_FILE",
+        global = true
+    )]
+    pub client_secret_file: Option<PathBuf>,
+
     /// Space-separated scopes to request. `openid` is always included.
     #[arg(
         long = "oidc-scopes",
@@ -282,6 +295,25 @@ pub struct OidcConfig {
     pub passkey_login: bool,
 }
 
+/// A secret from its variable `name`, or from the file `<name>_FILE` names.
+/// Blank counts as unset, as in compose files that pass an empty variable.
+pub fn read_secret(name: &str, value: Option<&str>, file: Option<&Path>) -> Result<Option<String>> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty());
+    let Some(path) = file.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(value.map(String::from));
+    };
+    if value.is_some() {
+        bail!("set {name} or {name}_FILE, not both");
+    }
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("read {name}_FILE {}", path.display()))?;
+    let content = content.trim();
+    if content.is_empty() {
+        bail!("{name}_FILE {} is empty", path.display());
+    }
+    Ok(Some(content.to_string()))
+}
+
 /// Accepts either a raw PEM string or base64 of a PEM string (handy for
 /// single-line environment variables).
 pub fn decode_pem(name: &str, value: Option<&str>) -> Result<String> {
@@ -300,4 +332,30 @@ pub fn decode_pem(name: &str, value: Option<&str>) -> Result<String> {
         bail!("{name} does not contain a PEM block");
     }
     Ok(pem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_from_files() {
+        let path = std::env::temp_dir().join(format!("driftwatch-secret-{}", std::process::id()));
+        let read = |value, file| read_secret("X", value, file);
+
+        assert_eq!(read(None, None).unwrap(), None);
+        assert_eq!(read(Some(" env "), None).unwrap().as_deref(), Some("env"));
+        assert_eq!(read(Some(""), None).unwrap(), None);
+        assert!(read(None, Some(&path)).is_err(), "no such file");
+        std::fs::write(&path, "from-file\n").unwrap();
+        assert_eq!(
+            read(Some(""), Some(&path)).unwrap().as_deref(),
+            Some("from-file")
+        );
+        let both = read(Some("env"), Some(&path)).unwrap_err();
+        assert!(!format!("{both:#}").contains("from-file"));
+        std::fs::write(&path, " \n").unwrap();
+        assert!(read(None, Some(&path)).is_err(), "empty file");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

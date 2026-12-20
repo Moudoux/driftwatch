@@ -150,14 +150,12 @@ impl Oidc {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .context("DRIFTWATCH_OIDC_CLIENT_ID is required when DRIFTWATCH_OIDC_ISSUER is set")?;
-        let client_secret = cfg
-            .client_secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .context(
-                "DRIFTWATCH_OIDC_CLIENT_SECRET is required when DRIFTWATCH_OIDC_ISSUER is set",
-            )?;
+        let client_secret = crate::config::read_secret(
+            "DRIFTWATCH_OIDC_CLIENT_SECRET",
+            cfg.client_secret.as_deref(),
+            cfg.client_secret_file.as_deref(),
+        )?
+        .context("DRIFTWATCH_OIDC_CLIENT_SECRET is required when DRIFTWATCH_OIDC_ISSUER is set")?;
         let extra_ca = match &cfg.ca_file {
             Some(path) => Some(
                 std::fs::read_to_string(path)
@@ -193,7 +191,7 @@ impl Oidc {
             client: client::Client::new(
                 issuer.to_string(),
                 client_id.to_string(),
-                client_secret.to_string(),
+                client_secret,
                 redirect.clone(),
                 scopes,
                 tls,
