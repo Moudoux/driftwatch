@@ -58,7 +58,14 @@ const PRIORITIES = [
   { value: 5, label: "5 · Urgent" },
 ];
 
-const ERROR_PATTERN = String.raw`\b(error|panic|fatal|exception)\b`;
+/**
+ * Error lines by their level, matched case-sensitively, so lowercase prose
+ * ("error opening", `error=` on a WARN line) doesn't count. Covers levels as
+ * ERROR, ERR (zerolog), [E] (gitea), level=error, "level":"error", nginx's
+ * [error], also after a colour code (tracing's `\x1b[31mERROR`), and crashes
+ * that print no level (Rust, Go, Python, Java, Node).
+ */
+const ERROR_PATTERN = String.raw`(\b|\x1b\[[0-9;]*m)(ERR|ERROR|FATAL|CRIT(ICAL)?|PANIC)\b|\[[EFC]\]|level=(error|fatal|panic)\b|"level": ?"(error|fatal|panic)"|\[(error|crit|alert|emerg)\]|panicked at|\bpanic:|\bfatal error:|^Traceback \(most recent call last\)|^Exception in thread|^([A-Z]\w*)?(Error|Exception): `;
 
 type KindType = RuleKind["type"];
 
@@ -79,7 +86,7 @@ const DEFAULTS: Record<KindType, () => { name: string; priority: number; kind: R
     priority: 3,
     kind: {
       type: "log",
-      filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: false, exclude: [], streams: "any" },
+      filter: { pattern: ERROR_PATTERN, regex: true, caseSensitive: true, exclude: [], streams: "any" },
       cooldownSecs: 600,
       includeLine: true,
     },
@@ -107,7 +114,7 @@ const PRESETS: { id: string; label: string; icon: ReactNode; spec: () => RuleSpe
     spec: () => {
       const r = newRule("log", { name: "" });
       if (r.kind.type === "log") {
-        r.kind = { ...r.kind, filter: { ...r.kind.filter, pattern: "", regex: false }, cooldownSecs: 300 };
+        r.kind = { ...r.kind, filter: { ...r.kind.filter, pattern: "", regex: false, caseSensitive: false }, cooldownSecs: 300 };
       }
       return r;
     },
@@ -141,7 +148,10 @@ function kindSummary(k: RuleKind): ReactNode {
       return (
         <>
           {f.regex ? "A line matches " : "A line contains "}
-          <code className="font-mono text-fg-muted">{f.pattern}</code>
+          {/* Shortened, so a long pattern leaves room for the rest of the line */}
+          <code className="font-mono text-fg-muted" title={f.pattern}>
+            {f.pattern.length > 40 ? `${f.pattern.slice(0, 40)}…` : f.pattern}
+          </code>
           {stream}
           {f.exclude.length > 0 && `, with ${f.exclude.length === 1 ? "1 exception" : `${f.exclude.length} exceptions`}`} ·
           then quiet for {secs(k.cooldownSecs)}
