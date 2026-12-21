@@ -51,6 +51,9 @@ services:
       TS_HOSTNAME: {host}
       TS_STATE_DIR: /var/lib/tailscale
       TS_USERSPACE: "false"
+      # tailscaled logs "TPM: error opening" at every start on machines
+      # without a TPM; a sidecar has no use for one
+      TS_DISABLE_FEATURE: tpm
     volumes:
       - driftwatch-tailscale:/var/lib/tailscale
     devices:
@@ -150,6 +153,9 @@ services:
       TS_HOSTNAME: driftwatch
       TS_STATE_DIR: /var/lib/tailscale
       TS_USERSPACE: "false"
+      # tailscaled logs "TPM: error opening" at every start on machines
+      # without a TPM; a sidecar has no use for one
+      TS_DISABLE_FEATURE: tpm
     # driftwatch shares this container's network, so its port is published
     # here. nginx on the host proxies to http://127.0.0.1:8080.
     ports:
@@ -204,6 +210,9 @@ services:
       TS_HOSTNAME: {host}
       TS_STATE_DIR: /var/lib/tailscale
       TS_USERSPACE: "false"
+      # tailscaled logs "TPM: error opening" at every start on machines
+      # without a TPM; a sidecar has no use for one
+      TS_DISABLE_FEATURE: tpm
       TS_SERVE_CONFIG: /config/serve.json
     configs:
       - source: tailscale-serve

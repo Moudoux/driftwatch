@@ -22,6 +22,9 @@ services:
       TS_HOSTNAME: driftwatch
       TS_STATE_DIR: /var/lib/tailscale
       TS_USERSPACE: "false"
+      # tailscaled logs "TPM: error opening" at every start on machines
+      # without a TPM; a sidecar has no use for one
+      TS_DISABLE_FEATURE: tpm
       TS_SERVE_CONFIG: /config/serve.json
     configs:
       - source: tailscale-serve
