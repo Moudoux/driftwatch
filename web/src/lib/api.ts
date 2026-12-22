@@ -2,6 +2,8 @@ import type {
   AgentRow,
   AgentSnippet,
   AuthStatus,
+  HostLogins,
+  HostView,
   Machine,
   MachineStatus,
   McpActivity,
@@ -82,6 +84,13 @@ export const api = {
   refreshMachines: () => post<Machine[]>("/machines/refresh"),
   usageHistory: (id: string, range: number) =>
     get<UsageHistory>(`/machines/${encodeURIComponent(id)}/history?range=${range}`),
+
+  host: (id: string) => get<HostView>(`/machines/${encodeURIComponent(id)}/host`),
+  forgetHost: (id: string) => del<{ ok: true }>(`/machines/${encodeURIComponent(id)}/host`),
+  hostLogins: () => get<HostLogins>("/host-logins"),
+  approveLogin: (loginId: number, source: string) =>
+    post<{ ok: true }>("/host-logins/known", { loginId, source }),
+  removeKnownLogin: (id: number) => del<{ ok: true }>(`/host-logins/known/${id}`),
 
   agents: () => get<{ agent: AgentRow; status: MachineStatus }[]>("/agents"),
   createAgent: (a: { name: string; address?: string; port?: number }) =>

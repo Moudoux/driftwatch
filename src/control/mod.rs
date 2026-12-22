@@ -6,6 +6,7 @@ mod assets;
 mod auth;
 mod db;
 mod history;
+mod hosts;
 mod machines;
 mod mcp;
 mod notify;
@@ -44,6 +45,8 @@ pub struct AppState {
     pub local: Option<Docker>,
     pub oidc: Option<oidc::Oidc>,
     pub notify: notify::Notifier,
+    /// Where the local machine's collector writes (`DRIFTWATCH_HOST_STATE`).
+    pub host_state: Option<std::path::PathBuf>,
 }
 
 pub type App = Arc<AppState>;
@@ -102,7 +105,11 @@ impl AppState {
                     .map(|i| i.hostname)
                     .unwrap_or_else(|_| "This machine".into()),
             };
-            list.push(Machine::local(name, docker.clone()));
+            list.push(Machine::local(
+                name,
+                docker.clone(),
+                self.host_state.clone(),
+            ));
         }
         for row in self.db.agents()? {
             list.push(Machine::remote(
@@ -117,7 +124,7 @@ impl AppState {
     }
 }
 
-pub async fn run(cfg: ControlConfig) -> Result<()> {
+pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> Result<()> {
     let public = parse_public_url(&cfg.public_url)?;
     let db = open_db(&cfg)?;
     let ca = load_or_create_ca(&db)?;
@@ -212,6 +219,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
 
     let state = Arc::new(AppState {
         notify,
+        host_state,
         rp,
         secure_cookies: public.https,
         search_domain,
@@ -227,6 +235,7 @@ pub async fn run(cfg: ControlConfig) -> Result<()> {
     state.reload_machines().await?;
     // Before the poller, so it sees the first poll.
     notify::Notifier::spawn_sender(state.clone());
+    notify::outbox::spawn(state.clone());
     notify::engine::spawn(state.clone());
     history::spawn(state.clone());
     tokio::spawn(

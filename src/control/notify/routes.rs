@@ -244,7 +244,7 @@ pub async fn test(State(app): State<App>) -> ApiResult<impl IntoResponse> {
 }
 
 pub async fn history(State(app): State<App>) -> ApiResult<impl IntoResponse> {
-    Ok(Json(app.db.notify_log(100)?))
+    Ok(Json(app.db.notify_log(100, true)?))
 }
 
 #[cfg(test)]

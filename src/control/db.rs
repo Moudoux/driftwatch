@@ -15,6 +15,8 @@ use serde::Serialize;
 
 use super::usage::HistoryPoint;
 
+pub mod host;
+
 pub struct Db(Mutex<Connection>);
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,6 +187,68 @@ CREATE TABLE IF NOT EXISTS usage_history (
     tx_rate   INTEGER,
     PRIMARY KEY (machine, at)
 ) WITHOUT ROWID;
+-- Host alerts (notify::host). How far each machine's events were handled; a
+-- row also means that the machine has had host data.
+CREATE TABLE IF NOT EXISTS host_position (
+    machine      TEXT PRIMARY KEY,
+    log          TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    failed_total INTEGER NOT NULL,
+    first_at     INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+-- Logins seen, one row per combination. '' is "not given" and never matches
+-- an approval. kind: ssh | console; source: an address, or the console's tty.
+CREATE TABLE IF NOT EXISTS host_logins (
+    id       INTEGER PRIMARY KEY,
+    machine  TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    user     TEXT NOT NULL,
+    key      TEXT NOT NULL,
+    source   TEXT NOT NULL,
+    method   TEXT NOT NULL,
+    first_at INTEGER NOT NULL,
+    last_at  INTEGER NOT NULL,
+    count    INTEGER NOT NULL,
+    UNIQUE (machine, kind, user, key, source, method)
+);
+-- Approved SSH logins; source is a network (CIDR).
+CREATE TABLE IF NOT EXISTS host_known_logins (
+    id         INTEGER PRIMARY KEY,
+    machine    TEXT NOT NULL,
+    user       TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    source     TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (machine, user, key, source)
+);
+-- What each rule has said about a machine, so a restart doesn't repeat it,
+-- and what its quiet time holds back.
+CREATE TABLE IF NOT EXISTS host_alerts (
+    rule_id INTEGER NOT NULL,
+    machine TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    since   INTEGER NOT NULL,
+    last_at INTEGER NOT NULL,
+    pending INTEGER NOT NULL,
+    PRIMARY KEY (rule_id, machine, subject)
+) WITHOUT ROWID;
+-- Host alerts Switchboard hasn't taken yet. message: as it is sent (JSON).
+CREATE TABLE IF NOT EXISTS notify_outbox (
+    id         INTEGER PRIMARY KEY,
+    machine    TEXT NOT NULL,
+    rule_id    INTEGER NOT NULL,
+    log_id     INTEGER,
+    message    TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    attempts   INTEGER NOT NULL,
+    next_at    INTEGER NOT NULL,
+    skipped    INTEGER NOT NULL
+);
+-- Which notify_log rows are host alerts: the MCP tools leave those out.
+CREATE TABLE IF NOT EXISTS notify_log_host (
+    log_id INTEGER PRIMARY KEY
+);
 "#;
 
 /// How long MCP activity is kept.
@@ -343,10 +407,22 @@ impl Db {
     }
 
     pub fn delete_agent(&self, id: &str) -> Result<bool> {
-        let c = self.conn();
-        // A new agent may get the same id: it shouldn't inherit the history.
-        c.execute("DELETE FROM usage_history WHERE machine = ?1", [id])?;
-        Ok(c.execute("DELETE FROM agents WHERE id = ?1", [id])? > 0)
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        // A new agent may get the same id: it shouldn't inherit the history,
+        // nor approved logins. Alerts still waiting in the outbox are sent.
+        for table in [
+            "usage_history",
+            "host_position",
+            "host_logins",
+            "host_known_logins",
+            "host_alerts",
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
+        }
+        let n = tx.execute("DELETE FROM agents WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     // ---- passkeys ----
@@ -768,10 +844,12 @@ impl Db {
     }
 
     pub fn delete_notify_rule(&self, id: i64) -> Result<bool> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM notify_rules WHERE id = ?1", [id])?
-            > 0)
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM host_alerts WHERE rule_id = ?1", [id])?;
+        let n = tx.execute("DELETE FROM notify_rules WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     pub fn insert_notify_log(
@@ -781,7 +859,16 @@ impl Db {
         body: &str,
         priority: u8,
     ) -> Result<i64> {
-        let c = self.conn();
+        Self::add_notify_log(&self.conn(), rule_id, title, body, priority)
+    }
+
+    fn add_notify_log(
+        c: &Connection,
+        rule_id: Option<i64>,
+        title: &str,
+        body: &str,
+        priority: u8,
+    ) -> Result<i64> {
         c.execute(
             "INSERT INTO notify_log (at, rule_id, title, body, priority, status) VALUES (?1, ?2, ?3, ?4, ?5, 'pending')",
             params![now(), rule_id, title, body, priority],
@@ -802,13 +889,16 @@ impl Db {
         Ok(())
     }
 
-    pub fn notify_log(&self, limit: i64) -> Result<Vec<NotifyLogRow>> {
+    /// `host`: with the host alerts, which only the UI shows.
+    pub fn notify_log(&self, limit: i64, host: bool) -> Result<Vec<NotifyLogRow>> {
         let c = self.conn();
         let mut st = c.prepare(
-            "SELECT id, at, rule_id, title, body, priority, status, code FROM notify_log ORDER BY id DESC LIMIT ?1",
+            "SELECT id, at, rule_id, title, body, priority, status, code FROM notify_log
+             WHERE ?2 OR id NOT IN (SELECT log_id FROM notify_log_host)
+             ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = st
-            .query_map([limit], |r| {
+            .query_map(params![limit, host], |r| {
                 Ok(NotifyLogRow {
                     id: r.get(0)?,
                     at: r.get(1)?,

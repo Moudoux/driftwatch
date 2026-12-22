@@ -19,7 +19,7 @@ use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, history, mcp, notify, oidc, snippets};
+use super::{App, history, hosts, mcp, notify, oidc, snippets};
 use crate::model::valid_container_ref;
 
 #[derive(Debug)]
@@ -81,6 +81,16 @@ pub fn router(app: App) -> Router {
         .route("/machines/refresh", post(refresh))
         .route("/machines/events", get(machine_events))
         .route("/machines/{id}/history", get(history::show))
+        .route(
+            "/machines/{id}/host",
+            get(hosts::show).delete(hosts::forget),
+        )
+        .route("/host-logins", get(hosts::list))
+        .route("/host-logins/known", post(hosts::approve))
+        .route(
+            "/host-logins/known/{id}",
+            axum::routing::delete(hosts::unapprove),
+        )
         .route("/logs", get(logs))
         .route("/agents", get(list_agents).post(create_agent))
         .route("/agents/{id}", patch(update_agent).delete(delete_agent))

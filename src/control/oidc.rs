@@ -852,6 +852,7 @@ mod tests {
         .unwrap();
         let app = Arc::new(AppState {
             notify,
+            host_state: None,
             rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
             secure_cookies: false,
             search_domain: None,

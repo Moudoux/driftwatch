@@ -11,8 +11,12 @@
 //!   back to the browser: the settings show its last four characters.
 //! - Nothing is sent while notifications are off or no token is set, and
 //!   then no logs are followed for them either.
+//! - Alerts about the hosts ([`host`]) go through [`outbox`] instead of the
+//!   queue: stored, and tried until Switchboard takes them.
 
 pub mod engine;
+pub mod host;
+pub mod outbox;
 pub mod routes;
 pub mod rules;
 
@@ -170,6 +174,10 @@ pub struct Notifier {
     current: RwLock<Arc<Current>>,
     /// Tells the engine that the settings or rules changed.
     pub changed: tokio::sync::Notify,
+    /// Tells the outbox's sender that something was added.
+    pub outbox: tokio::sync::Notify,
+    /// Tells it that the settings changed.
+    pub outbox_retry: tokio::sync::Notify,
     out: mpsc::UnboundedSender<Message>,
     out_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
 }
@@ -182,6 +190,8 @@ impl Notifier {
             http: HttpClient::new(tls, plain_ok, Duration::from_secs(10)),
             current: RwLock::new(Arc::new(Current::default())),
             changed: tokio::sync::Notify::new(),
+            outbox: tokio::sync::Notify::new(),
+            outbox_retry: tokio::sync::Notify::new(),
             out,
             out_rx: std::sync::Mutex::new(Some(out_rx)),
         };
@@ -233,6 +243,7 @@ impl Notifier {
         });
         drop(cur);
         self.changed.notify_one();
+        self.outbox_retry.notify_one();
         Ok(())
     }
 
@@ -247,8 +258,13 @@ impl Notifier {
 
     /// One try, now.
     pub async fn send(&self, token: &str, m: &Message) -> Result<(), SendError> {
-        let url = self.url.as_deref().ok_or(SendError::Unavailable)?;
         let body = serde_json::to_vec(m).map_err(|_| SendError::Refused(0))?;
+        self.post(token, body).await
+    }
+
+    /// One try with a message that is JSON already.
+    async fn post(&self, token: &str, body: Vec<u8>) -> Result<(), SendError> {
+        let url = self.url.as_deref().ok_or(SendError::Unavailable)?;
         let req = Request::builder()
             .method(Method::POST)
             .uri(format!("{url}/api/v1/notify"))

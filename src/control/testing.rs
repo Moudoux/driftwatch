@@ -30,6 +30,22 @@ impl Drop for TestApp {
 /// address.
 pub async fn app(switchboard: Option<&str>) -> TestApp {
     let dir = std::env::temp_dir().join(format!("driftwatch-test-{}", auth::random_token()));
+    app_in(dir, switchboard).await
+}
+
+/// Starts over on the database of `t`, as after a crash of the server.
+pub async fn restarted(t: &TestApp, switchboard: Option<&str>) -> TestApp {
+    let dir = std::env::temp_dir().join(format!("driftwatch-test-{}", auth::random_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in ["driftwatch.db", "driftwatch.db-wal"] {
+        if t.dir.join(f).exists() {
+            std::fs::copy(t.dir.join(f), dir.join(f)).unwrap();
+        }
+    }
+    app_in(dir, switchboard).await
+}
+
+async fn app_in(dir: std::path::PathBuf, switchboard: Option<&str>) -> TestApp {
     let d = dir.to_str().unwrap();
     let cfg = Cli::parse_from([
         "driftwatch",
@@ -46,6 +62,9 @@ pub async fn app(switchboard: Option<&str>) -> TestApp {
     let control = ca.issue_control().unwrap();
     let tls = crate::pki::client_config(&ca.cert_pem, &control.cert_pem, &control.key_pem).unwrap();
     for (id, name) in [("pi", "Raspberry Pi"), ("nas", "NAS")] {
+        if db.agent(id).unwrap().is_some() {
+            continue;
+        }
         db.insert_agent(&AgentRow {
             id: id.into(),
             name: name.into(),
@@ -66,6 +85,7 @@ pub async fn app(switchboard: Option<&str>) -> TestApp {
     .unwrap();
     let app = Arc::new(AppState {
         notify,
+        host_state: None,
         rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
         secure_cookies: false,
         search_domain: None,
@@ -91,9 +111,15 @@ impl Inbox {
         std::mem::take(&mut self.0.lock().unwrap())
     }
 
-    /// Waits up to two seconds for `n` messages.
+    /// Nothing arrives within a second.
+    pub async fn quiet(&self) -> bool {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        self.0.lock().unwrap().is_empty()
+    }
+
+    /// Waits for `n` messages: long, for a busy machine.
     pub async fn wait(&self, n: usize) -> Vec<(String, Value)> {
-        for _ in 0..200 {
+        for _ in 0..1500 {
             if self.0.lock().unwrap().len() >= n {
                 break;
             }
@@ -107,6 +133,10 @@ impl Inbox {
 pub async fn switchboard() -> (String, Inbox) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    (url, serve_switchboard(listener))
+}
+
+pub fn serve_switchboard(listener: tokio::net::TcpListener) -> Inbox {
     let inbox = Inbox::default();
     let notify = |State(inbox): State<Inbox>, headers: HeaderMap, Json(body): Json<Value>| async move {
         let token = headers
@@ -125,5 +155,5 @@ pub async fn switchboard() -> (String, Inbox) {
         .route("/api/v1/notify", post(notify))
         .with_state(inbox.clone());
     tokio::spawn(async move { axum::serve(listener, router).await });
-    (url, inbox)
+    inbox
 }

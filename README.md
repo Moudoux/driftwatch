@@ -9,6 +9,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Compose-aware.** Containers are grouped by compose project, and a whole project can be viewed as one merged, colour-tagged stream.
 - **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container, live, with graphs of each machine's CPU, memory and network over the last hour, day or week.
 - **Notifications through [Switchboard](https://github.com/Moudoux/switchboard).** Rules for a machine going offline, a container crashing, restarting or turning unhealthy, or a log line matching some text, each with its own machines, containers and priority.
+- **Host alerts (optional).** With a small collector on a server: unknown SSH logins, waiting updates, a needed restart and failed services.
 - **MCP for AI agents.** Let an agent such as Claude read and search containers' logs to help you debug, with a scoped, expiring key. Read only.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
@@ -33,6 +34,7 @@ The control server opens connections to the agents; agents never connect out. An
 | First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
 | Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
 | Notifications | Only `POST /api/v1/notify` with the source's token goes to Switchboard, at the address in `DRIFTWATCH_SWITCHBOARD_URL` (https, or http only to loopback or a container name on the same Docker network). Redirects aren't followed. The token is kept in the database and never sent back to the browser, which sees its last four characters. A log rule can leave the line itself out of the notification. |
+| Host alerts | The agent gets no access to the host for these: it reads two small files from a read-only mount, written by a collector you run there. Their content is treated as untrusted, bounded and cleaned on both sides. Which logins are approved is decided and stored on the control server, so a compromised server can't approve its own. Someone with root on a server can still stop or fake its collector. Host data isn't available through MCP. |
 | MCP | `POST /mcp` takes only a bearer key (`dwmcp_…`), never a cookie, and refuses a browser `Origin` other than the UI's own. Keys are stored as SHA-256, expire within a year, are scoped to machines and container name patterns, and have separate switches for logs (optionally only the last hours), usage and notifications. Every tool is read only. Each call is logged for 30 days, under *Settings → MCP*. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
 
@@ -119,6 +121,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_OIDC_AUTO_REGISTER` | control | `false` | `true` links an identity that isn't linked yet on its first sign-in and signs it in, so anyone the provider lets through gets in. Restrict access in the provider |
 | `DRIFTWATCH_OIDC_ALLOWED_GROUPS` | control | – | Comma-separated group names. When set, every single sign-on (and auto-linking) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested |
 | `DRIFTWATCH_PASSKEY_LOGIN` | control | `true` | `false` hides passkey sign-in once a single sign-on identity is linked, or right away with auto-register on. Passkey registration through `invite` keeps working |
+| `DRIFTWATCH_HOST_STATE` | both | – | Directory with the host collector's files, mounted read-only (see [Host alerts](#host-alerts)). On the control server it is for the local machine. Unset: no host alerts for that machine |
 | `DRIFTWATCH_LOG` | both | `info` | Log filter, e.g. `debug` |
 
 Short agent addresses such as `driftwatch-nas` are expanded with your tailnet domain, which is taken from `DRIFTWATCH_PUBLIC_URL` when that is a `*.ts.net` name. Behind nginx, set `DRIFTWATCH_TAILNET` (e.g. `tail1234.ts.net`) for that, or enter the agent's full `*.ts.net` name or its `100.x.y.z` address.
@@ -140,7 +143,7 @@ The overview shows each machine's CPU, memory, disk, network and uptime. Click a
 
 Set `DRIFTWATCH_SWITCHBOARD_URL` on the control server, then in [Switchboard](https://github.com/Moudoux/switchboard) add a source for Driftwatch, make a token, and paste it under *Settings → Notifications*. Driftwatch sends a hello and keeps the token only if Switchboard takes it. Settings and rules are shared by everyone who signs in.
 
-Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (all, including ones added later, or a list), and for container and log rules the containers it covers (all, or name patterns such as `cashpulse`, `ferrofluid*` or `*-db`, matched whole). There are three kinds:
+Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (all, including ones added later, or a list), and for container and log rules the containers it covers (all, or name patterns such as `cashpulse`, `ferrofluid*` or `*-db`, matched whole). These are the kinds (and four more for [host alerts](#host-alerts)):
 
 | Rule | Fires when | Options |
 | --- | --- | --- |
@@ -151,6 +154,30 @@ Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (
 - Machines and containers are checked at every status poll (`DRIFTWATCH_POLL_INTERVAL`), whether the UI is open or not. Containers are compared by name, so a compose-recreated container (a new id) is not news. Each rule tells about a container once until it is well again.
 - For log rules the control server follows the logs of the running containers they cover, one stream per machine, and only while notifications are on and a token is set. It resumes from the last line after a restart of the stream.
 - Notifications link to the machine or container's page (a switch in the settings), carry the tags `driftwatch` and the event (`machine-offline`, `container-stopped`, `log-match`, …) and `data.kind`, `data.machine`, `data.container` and `data.rule`, for routing in Switchboard. The latest 500 are listed with whether Switchboard took them.
+
+## Host alerts
+
+Driftwatch can tell you about the servers themselves: a login it doesn't know, updates that wait, a restart that is needed, a service that failed. A collector on the server writes this to a directory, which is mounted read-only into the agent (or, for the local machine, the control server). Driftwatch doesn't include a collector; [docs/HOST-ALERTS.md](docs/HOST-ALERTS.md) describes the files and what one must do.
+
+```yaml
+    environment:
+      DRIFTWATCH_HOST_STATE: /host/hostwatch
+    volumes:
+      # The directory, not the file: the collector replaces the file.
+      - /var/lib/hostwatch:/host/hostwatch:ro
+```
+
+| Rule | Fires when | Options |
+| --- | --- | --- |
+| **Unknown login** | an SSH login isn't approved, or anyone logs in on the console | a quiet time per user, key and address, during which more of the same are counted and then sent as one; whether the address and key go in the notification |
+| **Host unwatched** | the collector stands still for 2 minutes while the machine is online, its data is gone or unreadable, or its login history was reset or has a gap | – |
+| **Failed logins** | logins fail | a quiet time and whether names and addresses go in the notification, as above |
+| **Host needs attention** | a restart is needed, updates wait, a service failed, or the package lists are more than 3 days old | which of these |
+
+- **Approving**: *Settings → Logins* and the machine's page list each login seen, once per user, key and address. Approve one for its address or for a range; user, key and address must all match, on that machine. Nothing is approved by itself, and password and console logins can't be.
+- **Nothing is lost**: these alerts are stored with the read position and sent until Switchboard takes them, over an outage of Switchboard and a restart of the control server. After a crash one may come twice, with the same `data.alertId`. With notifications (or the rule) off, logins are still listed, but not sent later.
+- What needs attention is said once: an update once per version, a service until it has been well for 10 minutes.
+- Notifications carry the tag `security` (logins, unwatched) or `maintenance` (attention), for routing in Switchboard.
 
 ## MCP for AI agents
 
@@ -168,7 +195,7 @@ claude mcp add --transport http driftwatch https://logs.example.lan/mcp \
 | `get_logs` | logs | The newest lines of a container, optionally in a time range or one stream |
 | `search_logs` | logs | Text or regex search over up to 20 containers of a machine in a time range (default the last hour), newest matches first; filtering runs on the machine |
 | `get_usage` | usage | CPU, memory, disk and network of a machine and its containers, measured over a second |
-| `list_notifications` | notifications | The notification rules and the latest notifications |
+| `list_notifications` | notifications | The notification rules and the latest notifications, without host alerts |
 
 Times are RFC 3339, Unix seconds or relative (`15m`, `2h`, `1d`). Reading a range of logs needs agents from this release (`/v1/logs/range`); older agents keep working for everything else, and the tools say so.
 
@@ -210,6 +237,7 @@ src/
   agent.rs         agent mTLS server
   filter.rs        log line patterns and container name globs
   docker.rs        read-only Docker API client and log decoder
+  hostwatch.rs     the host collector's files: reading, limits, cleaning
   host.rs          the machine's own CPU, memory, disk, network, boot time
   pki.rs           CA and certificate issuing, rustls configs
   control/
@@ -219,7 +247,8 @@ src/
     oidc.rs        OpenID Connect sign-in flow and identity linking
     oidc/client.rs discovery, JWKS, code exchange, ID token checks
     outbound.rs    HTTPS client for the issuer and Switchboard
-    notify/        Switchboard notifications: rules, the engine, the sender, /api/notifications
+    notify/        Switchboard notifications: rules, the engine, the sender, host alerts and their outbox, /api/notifications
+    hosts.rs       /api/machines/{id}/host and /api/host-logins
     mcp/           the MCP server at /mcp, keys and their permissions, the tools
     webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams

@@ -2,14 +2,20 @@
 //! or TCP), the agent client (mutual TLS over TCP) and the OpenID Connect
 //! client (HTTPS to the issuer).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use bytes::{Bytes, BytesMut};
 use futures_util::Stream;
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+/// The largest answer read into memory: well above a full range of logs, but
+/// an agent on a compromised server can't exhaust the control server.
+pub const MAX_BODY: usize = 128 << 20;
+/// The longest line of a stream; log lines are cut at 16 KiB before.
+const MAX_STREAM_LINE: usize = 1 << 20;
 
 /// Sends one request on a fresh connection. The connection is closed once the
 /// response body is fully read or dropped, which is what tears down long-lived
@@ -44,12 +50,16 @@ pub fn get(path: &str, host: &str) -> Result<Request<Empty<Bytes>>> {
 
 /// Reads the whole body, failing with the body text on a non-2xx status.
 pub async fn read_ok(res: Response<Incoming>) -> Result<Bytes> {
+    read_ok_within(res, MAX_BODY).await
+}
+
+/// `read_ok` for an answer of at most `max` bytes.
+pub async fn read_ok_within(res: Response<Incoming>, max: usize) -> Result<Bytes> {
     let status = res.status();
-    let body = res
-        .into_body()
+    let body = Limited::new(res.into_body(), max)
         .collect()
         .await
-        .context("read body")?
+        .map_err(|e| anyhow!("read body: {e}"))?
         .to_bytes();
     if !status.is_success() {
         let text = String::from_utf8_lossy(&body);
@@ -75,6 +85,9 @@ pub fn lines(body: Incoming) -> impl Stream<Item = Result<Bytes>> {
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                 let line = buf.split_to(pos + 1).freeze().slice(..pos);
                 yield line;
+            }
+            if buf.len() > MAX_STREAM_LINE {
+                Err(anyhow!("a line of the stream is too long"))?;
             }
         }
         if !buf.is_empty() {

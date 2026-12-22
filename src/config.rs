@@ -22,6 +22,13 @@ pub struct Cli {
     )]
     pub mode: Mode,
 
+    /// Directory with the state of the machine's collector (logins, waiting
+    /// updates, failed services), mounted read-only. An agent reads it for
+    /// its machine, the control server for its local one. Unset: no host
+    /// alerts for the machine.
+    #[arg(long = "host-state", env = "DRIFTWATCH_HOST_STATE", global = true)]
+    pub host_state: Option<PathBuf>,
+
     #[command(flatten)]
     pub agent: AgentConfig,
 

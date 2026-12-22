@@ -163,6 +163,8 @@ pub struct Engine {
     container_alerts: HashSet<(i64, String, String)>,
     throttles: HashMap<(i64, String, String), Throttle>,
     watchers: HashMap<String, Watcher>,
+    /// When the last host state that was handled had been read.
+    host_read: HashMap<String, std::time::Instant>,
 }
 
 pub fn spawn(app: App) {
@@ -182,7 +184,16 @@ impl Engine {
             container_alerts: HashSet::new(),
             throttles: HashMap::new(),
             watchers: HashMap::new(),
+            host_read: HashMap::new(),
         };
+        match engine.app.db.host_positions() {
+            Ok(all) => {
+                for (id, log, seq) in all {
+                    engine.app.registry.set_host_position(&id, Some((log, seq)));
+                }
+            }
+            Err(e) => tracing::warn!("couldn't read the host positions: {e:#}"),
+        }
         (engine, hits_rx)
     }
 
@@ -216,6 +227,7 @@ impl Engine {
         let cur = app.notify.current();
         let now = now();
         let id = o.machine.id.clone();
+        self.host(&cur, &o);
         let st = self
             .machines
             .entry(id.clone())
@@ -382,6 +394,45 @@ impl Engine {
         self.update_watcher(&cur, &id);
     }
 
+    /// What the machine's collector says, and host alerts that are due.
+    fn host(&mut self, cur: &Current, o: &Observation) {
+        let id = &o.machine.id;
+        // Read before one that was handled already: its news come again.
+        let host = o.host.as_ref().filter(|h| {
+            self.host_read
+                .get(id)
+                .is_none_or(|finished| h.started >= *finished)
+        });
+        if let Some(h) = host {
+            self.host_read.insert(id.clone(), h.finished);
+        }
+        let seen = super::host::Seen {
+            machine: id,
+            name: &o.machine.name,
+            url: link(&self.app.rp.origin, cur, id, None),
+            host,
+            now: now(),
+        };
+        match self
+            .app
+            .db
+            .host_tx(|tx| super::host::process(tx, cur, &seen))
+        {
+            Ok(done) => {
+                if let Some(p) = done.position {
+                    self.app
+                        .registry
+                        .set_host_position(id, Some((p.log, p.seq)));
+                }
+                if done.queued {
+                    self.app.notify.outbox.notify_one();
+                }
+            }
+            // The position stays, so the next poll brings the same again.
+            Err(e) => tracing::warn!("couldn't handle the host state of {id}: {e:#}"),
+        }
+    }
+
     fn hit(&mut self, h: Hit) {
         let cur = self.app.notify.current();
         let Some(rule) = cur.rule(h.rule_id).cloned() else {
@@ -512,6 +563,15 @@ impl Engine {
         for st in self.machines.values_mut() {
             st.alerted.retain(|r| live(*r));
         }
+        let enabled: Vec<i64> = cur
+            .rules
+            .iter()
+            .filter(|r| r.spec.enabled)
+            .map(|r| r.id)
+            .collect();
+        if let Err(e) = self.app.db.keep_host_alerts(&enabled) {
+            tracing::warn!("couldn't tidy the host alerts: {e:#}");
+        }
     }
 
     /// Forgets machines that were removed.
@@ -526,6 +586,7 @@ impl Engine {
             .collect();
         self.machines.retain(|id, _| ids.contains(id));
         self.watchers.retain(|id, _| ids.contains(id));
+        self.host_read.retain(|id, _| ids.contains(id));
         self.container_alerts.retain(|(_, m, _)| ids.contains(m));
         self.throttles.retain(|(_, m, _), _| ids.contains(m));
     }
@@ -723,6 +784,7 @@ mod tests {
             online,
             error: (!online).then(|| "connection refused".to_string()),
             containers,
+            host: None,
         });
     }
 
@@ -759,7 +821,7 @@ mod tests {
         assert_eq!(got[0].1["title"], "Raspberry Pi is back online");
         assert_eq!(got[0].1["priority"], 2);
 
-        let log = t.app.db.notify_log(10).unwrap();
+        let log = t.app.db.notify_log(10, true).unwrap();
         assert_eq!(log.len(), 2);
         assert!(log.iter().all(|l| l.status == "sent"), "{log:?}");
     }
@@ -778,7 +840,7 @@ mod tests {
         let (mut e, _hits) = Engine::new(t.app.clone());
         observe(&mut e, "pi", false, vec![]).await;
         observe(&mut e, "pi", true, vec![]).await;
-        assert!(inbox.wait(1).await.is_empty(), "a blip says nothing");
+        assert!(inbox.quiet().await, "a blip says nothing");
     }
 
     #[tokio::test]
@@ -832,7 +894,7 @@ mod tests {
             vec![info("web", "exited", "Exited (1) 1 second ago")],
         )
         .await;
-        assert!(inbox.wait(1).await.is_empty(), "told once until it is well");
+        assert!(inbox.quiet().await, "told once until it is well");
 
         observe(
             &mut e,
@@ -886,7 +948,7 @@ mod tests {
         assert_eq!(got[0].1["body"], "[stderr] thread 'main' panicked at 1");
 
         e.flush();
-        assert!(inbox.wait(1).await.is_empty(), "still quiet");
+        assert!(inbox.quiet().await, "still quiet");
         for t in e.throttles.values_mut() {
             t.until = 0;
         }
@@ -921,7 +983,7 @@ mod tests {
         t.app.notify.reload(&t.app.db).unwrap();
         let (mut e, _hits) = Engine::new(t.app.clone());
         observe(&mut e, "pi", false, vec![]).await;
-        assert!(inbox.wait(1).await.is_empty());
+        assert!(inbox.quiet().await);
         assert!(e.machines["pi"].alerted.is_empty(), "so it tells once on");
     }
 

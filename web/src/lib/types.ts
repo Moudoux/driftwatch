@@ -216,7 +216,11 @@ export type RuleKind =
       restarting: boolean;
       recovery: boolean;
     }
-  | { type: "log"; filter: FilterSpec; cooldownSecs: number; includeLine: boolean };
+  | { type: "log"; filter: FilterSpec; cooldownSecs: number; includeLine: boolean }
+  | { type: "hostLogin"; cooldownSecs: number; includeDetails: boolean }
+  | { type: "hostWatch" }
+  | { type: "hostFailedLogins"; cooldownSecs: number; includeDetails: boolean }
+  | { type: "hostAttention"; restart: boolean; updates: boolean; units: boolean; lists: boolean };
 
 export interface RuleSpec {
   name: string;
@@ -251,6 +255,65 @@ export interface SentNotification {
   priority: number;
   status: "pending" | "sent" | "failed";
   code: string | null;
+}
+
+// ---- the hosts themselves ----
+
+/** null: the collector couldn't tell. */
+export interface HostStatus {
+  restartNeeded: boolean | { since: number | null; packages: string[] } | null;
+  updates: { group: string; package: string; installed: string; available: string }[] | null;
+  listsUpdatedAt: number | null;
+  failedUnits: string[] | null;
+}
+
+export interface SeenLogin {
+  known: boolean;
+  /** Only SSH logins with a key can be approved. */
+  approvable: boolean;
+  login: {
+    id: number;
+    machine: string;
+    kind: "ssh" | "console";
+    user: string;
+    key: string;
+    /** An address, or the console's tty. */
+    source: string;
+    method: string;
+    firstAt: number;
+    lastAt: number;
+    count: number;
+  };
+}
+
+export interface KnownLogin {
+  id: number;
+  machine: string;
+  user: string;
+  key: string;
+  /** CIDR. */
+  source: string;
+  createdAt: number;
+}
+
+export interface HostLogins {
+  logins: SeenLogin[];
+  known: KnownLogin[];
+}
+
+export interface HostView extends HostLogins {
+  state: "ok" | "offline" | "notSetUp" | "missing" | "invalid" | "oldAgent" | "failed";
+  reason: string | null;
+  /** The collector's beat stands still. */
+  stopped: boolean;
+  readAt: number | null;
+  /** It has had host data, so its absence is worth an alert. */
+  expected: boolean;
+  data: {
+    writtenAt: number;
+    failedLogins: { total: number; recent: { at: number; user: string | null; source: string | null }[] };
+    status: HostStatus;
+  } | null;
 }
 
 // ---- MCP ----

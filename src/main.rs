@@ -9,6 +9,7 @@ mod dns;
 mod docker;
 mod filter;
 mod host;
+mod hostwatch;
 mod http;
 mod model;
 mod pki;
@@ -43,10 +44,11 @@ async fn main() {
 }
 
 async fn run(mut cli: Cli) -> Result<()> {
+    let host_state = cli.host_state.take().filter(|p| !p.as_os_str().is_empty());
     match cli.command.take().unwrap_or(Command::Serve) {
         Command::Serve => match cli.mode {
-            Mode::Agent => agent::run(cli.agent).await,
-            Mode::Control => control::run(cli.control).await,
+            Mode::Agent => agent::run(cli.agent, host_state).await,
+            Mode::Control => control::run(cli.control, host_state).await,
         },
         Command::Invite { minutes } => control::invite_cli(cli.control, minutes),
         Command::Healthcheck => healthcheck(&cli).await,

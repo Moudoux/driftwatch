@@ -4,6 +4,7 @@ import { type AdminTab, href } from "../../lib/router";
 import type { SystemInfo } from "../../lib/types";
 import { Card, CodeBlock, cx, ErrorNote, PageHeader, SectionHeader, Spinner } from "../ui";
 import { Agents } from "./Agents";
+import { HostLogins } from "./HostLogins";
 import { Mcp } from "./Mcp";
 import { Notifications } from "./Notifications";
 import { Passkeys } from "./Passkeys";
@@ -15,13 +16,14 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
   const tabs: { id: Tab; label: string }[] = [
     { id: "agents", label: "Agents" },
     { id: "notifications", label: "Notifications" },
+    { id: "logins", label: "Logins" },
     { id: "mcp", label: "MCP" },
     { id: "passkeys", label: "Sign-in" },
     { id: "system", label: "System" },
   ];
   return (
     <div className="h-full overflow-y-auto">
-      <PageHeader title="Settings" description="Agents, notifications, AI access, sign-in and the control server.">
+      <PageHeader title="Settings" description="Agents, notifications, server logins, AI access, sign-in and the control server.">
         <nav className="-mb-px flex gap-5">
           {tabs.map((t) => (
             <a
@@ -41,6 +43,7 @@ export function Admin({ tab, onChanged }: { tab: Tab; onChanged: () => void }) {
       <div className="max-w-4xl px-5 pb-12 pt-8 sm:px-8">
         {tab === "agents" && <Agents onChanged={onChanged} />}
         {tab === "notifications" && <Notifications />}
+        {tab === "logins" && <HostLogins />}
         {tab === "mcp" && <Mcp />}
         {tab === "passkeys" && (
           <div className="space-y-10">

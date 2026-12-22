@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use super::db::{AgentRow, now};
 use super::usage::{self, MachineStats};
 use crate::agent::{HEARTBEAT, RANGE_BUDGET};
 use crate::docker::{Docker, SIZES_TIMEOUT};
+use crate::hostwatch::{self, HostReport};
 use crate::model::{
     ContainerInfo, ContainerSizes, HostInfo, LogEvent, LogRange, RangeQuery, StatsSample,
 };
@@ -38,6 +40,9 @@ const VIEWED_INTERVAL: Duration = Duration::from_secs(5);
 /// Rates need two samples, so the second one follows soon.
 const FIRST_INTERVAL: Duration = Duration::from_secs(2);
 const SIZES_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// A full host state is at most 512 KiB as a file.
+const MAX_HOST_BODY: usize = 2 << 20;
+const HOST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct AgentClient {
     pub id: String,
@@ -104,12 +109,21 @@ impl AgentClient {
         path: &str,
         limit: Duration,
     ) -> Result<Option<T>> {
+        self.get_json_bounded(path, limit, http::MAX_BODY).await
+    }
+
+    async fn get_json_bounded<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        limit: Duration,
+        max: usize,
+    ) -> Result<Option<T>> {
         let fut = async {
             let res = self.get(path).await?;
             if res.status() == hyper::StatusCode::NOT_FOUND {
                 return Ok(None);
             }
-            let body = http::read_ok(res).await?;
+            let body = http::read_ok_within(res, max).await?;
             serde_json::from_slice(&body)
                 .map(Some)
                 .context("decode agent response")
@@ -129,6 +143,8 @@ pub struct Machine {
     pub id: String,
     pub name: String,
     pub target: Target,
+    /// Where the local machine's collector writes, if there is one.
+    host_state: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -160,11 +176,12 @@ pub struct MachineView {
 }
 
 impl Machine {
-    pub fn local(name: String, docker: Docker) -> Self {
+    pub fn local(name: String, docker: Docker, host_state: Option<PathBuf>) -> Self {
         Machine {
             id: LOCAL_ID.into(),
             name,
             target: Target::Local(docker),
+            host_state,
         }
     }
 
@@ -186,6 +203,7 @@ impl Machine {
                 dns,
                 search_domain,
             }),
+            host_state: None,
         }
     }
 
@@ -210,6 +228,37 @@ impl Machine {
                 .get_json_within("/v1/stats", Duration::from_secs(15))
                 .await?
                 .context("this agent is too old to report usage; update its image"),
+        }
+    }
+
+    /// What the machine's collector says, with the events after `after`.
+    /// Never an error: that it can't be read is worth knowing in itself.
+    async fn host(&self, after: Option<(String, u64)>) -> HostReading {
+        match &self.target {
+            Target::Local(_) => HostReading::Report(
+                hostwatch::read(self.host_state.clone(), after)
+                    .await
+                    .cleaned(),
+            ),
+            Target::Remote(c) => {
+                let path = match &after {
+                    Some((log, seq)) => format!("/v1/host?log={log}&after={seq}"),
+                    None => "/v1/host".into(),
+                };
+                match c
+                    .get_json_bounded::<HostReport>(&path, HOST_TIMEOUT, MAX_HOST_BODY)
+                    .await
+                {
+                    Ok(Some(r)) => HostReading::Report(r.cleaned()),
+                    Ok(None) => HostReading::OldAgent,
+                    // Without the reason: it could quote the answer, and this
+                    // log can be read through MCP.
+                    Err(_) => {
+                        tracing::debug!("couldn't read the host state of {}", self.id);
+                        HostReading::Failed
+                    }
+                }
+            }
         }
     }
 
@@ -340,6 +389,42 @@ pub struct Observation {
     pub error: Option<String>,
     /// Empty while offline.
     pub containers: Vec<ContainerInfo>,
+    /// What its collector says; `None` while offline.
+    pub host: Option<HostObservation>,
+}
+
+/// An attempt to read a machine's host state.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostReading {
+    Report(HostReport),
+    /// From before `/v1/host`.
+    OldAgent,
+    /// Too slow, or not an answer.
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostObservation {
+    pub reading: HostReading,
+    /// The beat moved since the poll before.
+    pub moving: bool,
+    /// How long it hasn't, while the machine was online.
+    pub still: Duration,
+    /// When reading began and ended. The UI can start a poll beside the
+    /// usual one, so an answer can be older than one already handled.
+    pub started: Instant,
+    pub finished: Instant,
+}
+
+/// The last host state read, for the UI and for following the beat.
+#[derive(Clone)]
+pub struct HostSnapshot {
+    pub reading: HostReading,
+    pub read_at: i64,
+    pub still: Duration,
+    beat: Option<(String, u64)>,
+    /// When the beat last moved, or was first looked for.
+    good: Instant,
 }
 
 #[derive(Default)]
@@ -351,6 +436,10 @@ pub struct Registry {
     /// When each machine's container sizes were last asked for.
     sizes_asked: Mutex<HashMap<String, Instant>>,
     last_viewed: Mutex<Option<Instant>>,
+    /// Not in [`Status`], which the MCP tools read.
+    hosts: Mutex<HashMap<String, HostSnapshot>>,
+    /// The log id and sequence number handled so far, per machine.
+    host_positions: Mutex<HashMap<String, (String, u64)>>,
     pub wake: Notify,
     /// Counts finished polls, for the UI's live machine list.
     updates: tokio::sync::watch::Sender<u64>,
@@ -371,8 +460,61 @@ impl Registry {
             .lock()
             .unwrap()
             .retain(|id, _| ids.contains(id));
+        self.hosts.lock().unwrap().retain(|id, _| ids.contains(id));
+        self.host_positions
+            .lock()
+            .unwrap()
+            .retain(|id, _| ids.contains(id));
         self.updates.send_modify(|n| *n += 1);
         self.wake.notify_one();
+    }
+
+    /// Where to read a machine's events from, once those before are handled.
+    pub fn set_host_position(&self, id: &str, position: Option<(String, u64)>) {
+        let mut all = self.host_positions.lock().unwrap();
+        match position {
+            Some(p) => all.insert(id.to_string(), p),
+            None => all.remove(id),
+        };
+    }
+
+    pub fn host(&self, id: &str) -> Option<HostSnapshot> {
+        self.hosts.lock().unwrap().get(id).cloned()
+    }
+
+    async fn poll_host(&self, m: &Machine) -> HostObservation {
+        let after = self.host_positions.lock().unwrap().get(&m.id).cloned();
+        let started = Instant::now();
+        let reading = m.host(after).await;
+        let finished = Instant::now();
+        let beat = match &reading {
+            HostReading::Report(HostReport::Ok(d)) => d.beat.map(|b| (d.log.clone(), b)),
+            _ => None,
+        };
+        let mut hosts = self.hosts.lock().unwrap();
+        let before = hosts.get(&m.id);
+        let (last, good) = before.map_or((None, finished), |s| (s.beat.clone(), s.good));
+        // The first look only says where it stands.
+        let moving = beat.is_some() && last.is_some() && beat != last;
+        let good = if moving { finished } else { good };
+        let still = finished.saturating_duration_since(good);
+        hosts.insert(
+            m.id.clone(),
+            HostSnapshot {
+                reading: reading.clone(),
+                read_at: now(),
+                still,
+                beat: beat.or(last),
+                good,
+            },
+        );
+        HostObservation {
+            reading,
+            moving,
+            still,
+            started,
+            finished,
+        }
     }
 
     /// Every poll's outcome is sent here from now on.
@@ -494,7 +636,12 @@ impl Registry {
             let r = async { Ok::<_, anyhow::Error>((m.info().await?, m.containers().await?)) };
             (r.await, start.elapsed())
         };
-        let ((result, elapsed), stats) = tokio::join!(basics, self.poll_stats(&m));
+        let ((result, elapsed), stats, host) =
+            tokio::join!(basics, self.poll_stats(&m), self.poll_host(&m));
+        if result.is_err() {
+            // The wait starts over when it is back.
+            self.hosts.lock().unwrap().remove(&m.id);
+        }
         if result.is_ok() && stats.is_some() {
             self.refresh_sizes(&m);
         }
@@ -538,6 +685,7 @@ impl Registry {
                 } else {
                     Vec::new()
                 },
+                host: entry.online.then_some(host),
             });
         }
     }

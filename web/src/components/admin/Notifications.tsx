@@ -6,14 +6,18 @@ import {
   Container,
   FileSearch,
   KeyRound,
+  LogIn,
   Pencil,
   Plus,
   RefreshCw,
   Regex,
   Send,
   Server,
+  ShieldAlert,
   Trash2,
   Unplug,
+  UserX,
+  Wrench,
   X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
@@ -91,7 +95,26 @@ const DEFAULTS: Record<KindType, () => { name: string; priority: number; kind: R
       includeLine: true,
     },
   }),
+  hostLogin: () => ({
+    name: "Unknown login",
+    priority: 5,
+    kind: { type: "hostLogin", cooldownSecs: 3600, includeDetails: true },
+  }),
+  hostWatch: () => ({ name: "Host no longer watched", priority: 5, kind: { type: "hostWatch" } }),
+  hostFailedLogins: () => ({
+    name: "Failed logins",
+    priority: 4,
+    kind: { type: "hostFailedLogins", cooldownSecs: 3600, includeDetails: true },
+  }),
+  hostAttention: () => ({
+    name: "Host needs attention",
+    priority: 3,
+    kind: { type: "hostAttention", restart: true, updates: true, units: true, lists: true },
+  }),
 };
+
+/** Only these rules look at containers. */
+const usesContainers = (type: KindType) => type === "container" || type === "log";
 
 function newRule(type: KindType, patch?: Partial<RuleSpec>): RuleSpec {
   return { enabled: true, machines: null, containers: null, ...DEFAULTS[type](), ...patch };
@@ -101,6 +124,10 @@ const KIND_ICON: Record<KindType, typeof Server> = {
   machineOffline: Server,
   container: Container,
   log: FileSearch,
+  hostLogin: LogIn,
+  hostWatch: ShieldAlert,
+  hostFailedLogins: UserX,
+  hostAttention: Wrench,
 };
 
 const PRESETS: { id: string; label: string; icon: ReactNode; spec: () => RuleSpec }[] = [
@@ -119,6 +146,10 @@ const PRESETS: { id: string; label: string; icon: ReactNode; spec: () => RuleSpe
       return r;
     },
   },
+  { id: "login", label: "An unknown login", icon: <LogIn className="size-3.5" />, spec: () => newRule("hostLogin") },
+  { id: "watch", label: "A host is no longer watched", icon: <ShieldAlert className="size-3.5" />, spec: () => newRule("hostWatch") },
+  { id: "failed", label: "Failed logins", icon: <UserX className="size-3.5" />, spec: () => newRule("hostFailedLogins") },
+  { id: "attention", label: "A host needs attention", icon: <Wrench className="size-3.5" />, spec: () => newRule("hostAttention") },
 ];
 
 function secs(n: number): string {
@@ -157,6 +188,21 @@ function kindSummary(k: RuleKind): ReactNode {
           then quiet for {secs(k.cooldownSecs)}
         </>
       );
+    }
+    case "hostLogin":
+      return `A login that isn't approved, or any on the console · then quiet for ${secs(k.cooldownSecs)}`;
+    case "hostWatch":
+      return "The host's collector stops or is gone, or its login history has a gap";
+    case "hostFailedLogins":
+      return `Logins that fail · then quiet for ${secs(k.cooldownSecs)}`;
+    case "hostAttention": {
+      const what = [
+        k.restart && "a restart is needed",
+        k.updates && "updates are waiting",
+        k.units && "a service failed",
+        k.lists && "package lists are old",
+      ].filter(Boolean) as string[];
+      return `The host: ${what.join(", ")}`;
     }
   }
 }
@@ -600,7 +646,7 @@ function RuleRow({
         <div className="mt-1 truncate text-xs text-fg-faint">{kindSummary(spec.kind)}</div>
         <div className="mt-0.5 truncate text-xs text-fg-faint">
           {scope.machines}
-          {spec.kind.type !== "machineOffline" && <> · {scope.containers}</>}
+          {usesContainers(spec.kind.type) && <> · {scope.containers}</>}
         </div>
       </button>
       <div className="flex shrink-0 items-center gap-1">
@@ -633,6 +679,10 @@ const TYPES: { value: KindType; title: string; hint: string }[] = [
   { value: "machineOffline", title: "A machine is offline", hint: "Driftwatch can't reach it" },
   { value: "container", title: "A container changes", hint: "Stops, restarts, unhealthy" },
   { value: "log", title: "A log line matches", hint: "Text or a regex" },
+  { value: "hostLogin", title: "An unknown login", hint: "SSH not approved, or console" },
+  { value: "hostWatch", title: "A host is unwatched", hint: "Collector stopped, history gap" },
+  { value: "hostFailedLogins", title: "Logins fail", hint: "Counted, then sent as one" },
+  { value: "hostAttention", title: "A host needs attention", hint: "Restart, updates, services" },
 ];
 
 /** What keeps the rule from being saved, in words, if anything. */
@@ -643,7 +693,9 @@ function problem(spec: RuleSpec): string | null {
     return "Choose what to be told about: it stops, restarts, or its health check fails.";
   if (k.type === "log" && !k.filter.pattern.trim()) return "Give the text or pattern to look for.";
   if (!scopeOk(spec.machines)) return "Choose at least one machine, or all of them.";
-  if (k.type !== "machineOffline") {
+  if (k.type === "hostAttention" && !(k.restart || k.updates || k.units || k.lists))
+    return "Choose what to be told about: a restart, updates, services or old package lists.";
+  if (usesContainers(k.type)) {
     if (!scopeOk(spec.containers)) return "Give at least one container name, or choose all of them.";
     if (spec.containers?.some((p) => !validPattern(p)))
       return "Container patterns may only hold letters, digits, _ . - and the wildcards * ?";
@@ -767,7 +819,7 @@ function RuleDialog({
       // A name and priority still as the old type started them follow the type.
       name: !s.name.trim() || s.name === was.name ? next.name : s.name,
       priority: s.priority === was.priority ? next.priority : s.priority,
-      containers: type === "machineOffline" ? null : s.containers,
+      containers: usesContainers(type) ? s.containers : null,
     }));
     setError(null);
   };
@@ -993,12 +1045,74 @@ function RuleDialog({
                 </div>
               </div>
             )}
+
+            {(k.type === "hostLogin" || k.type === "hostFailedLogins") && (
+              <div className="space-y-4">
+                <Field
+                  label="Then quiet for"
+                  hint={
+                    k.type === "hostLogin"
+                      ? "More logins with the same user, key and address are counted for this long and sent as one. Approve logins under Settings → Logins."
+                      : "More failures on the same machine are counted for this long and sent as one."
+                  }
+                >
+                  <Select
+                    className="h-8 w-32 text-[13px]"
+                    value={k.cooldownSecs}
+                    onChange={(e) => setKind({ ...k, cooldownSecs: Number(e.target.value) })}
+                  >
+                    {choices(COOLDOWNS, k.cooldownSecs).map((s) => (
+                      <option key={s} value={s}>
+                        {secs(s)}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Checkbox
+                  checked={k.includeDetails}
+                  onChange={(includeDetails) => setKind({ ...k, includeDetails })}
+                  label={k.type === "hostLogin" ? "Put the address and key in the notification" : "Put user names and addresses in the notification"}
+                  hint="Notifications are kept by Switchboard and shown wherever it sends them."
+                />
+              </div>
+            )}
+
+            {k.type === "hostWatch" && (
+              <p className="text-[13px] leading-relaxed text-fg-muted">
+                When the collector on a host stands still for 2 minutes while the machine is online, when its data is
+                gone or can't be read, and when its login history was reset or has a gap. Machines that never had a
+                collector say nothing.
+              </p>
+            )}
+
+            {k.type === "hostAttention" && (
+              <div className="space-y-3">
+                <Checkbox checked={k.restart} onChange={(restart) => setKind({ ...k, restart })} label="It needs a restart" />
+                <Checkbox
+                  checked={k.updates}
+                  onChange={(updates) => setKind({ ...k, updates })}
+                  label="Updates are waiting"
+                  hint="Once per version."
+                />
+                <Checkbox
+                  checked={k.units}
+                  onChange={(units) => setKind({ ...k, units })}
+                  label="A service failed"
+                  hint="Once, until it has been well for 10 minutes."
+                />
+                <Checkbox
+                  checked={k.lists}
+                  onChange={(lists) => setKind({ ...k, lists })}
+                  label="Its package lists are more than 3 days old"
+                />
+              </div>
+            )}
           </div>
         </Field>
 
         <div className="grid gap-5 sm:grid-cols-2">
           <MachineScope value={spec.machines} onChange={(machines) => set({ machines })} machines={machines} />
-          {k.type !== "machineOffline" && (
+          {usesContainers(k.type) && (
             <ContainerScope
               value={spec.containers}
               onChange={(containers) => set({ containers })}
@@ -1063,8 +1177,12 @@ function History({
                       {n.title}
                     </span>
                     <Badge tone={priorityTone(n.priority)}>P{n.priority}</Badge>
-                    <Badge tone={n.status === "sent" ? "ok" : n.status === "failed" ? "bad" : "neutral"}>
-                      {n.status === "failed" && n.code ? `failed: ${n.code}` : n.status}
+                    <Badge tone={n.status === "sent" ? "ok" : n.status === "failed" ? "bad" : n.code ? "warn" : "neutral"}>
+                      {n.status === "failed" && n.code
+                        ? `failed: ${n.code}`
+                        : n.status === "pending" && n.code
+                          ? `trying again: ${n.code}`
+                          : n.status}
                     </Badge>
                     <span className="w-16 shrink-0 text-right text-xs text-fg-faint" title={formatDate(n.at)}>
                       {relativeTime(n.at)}

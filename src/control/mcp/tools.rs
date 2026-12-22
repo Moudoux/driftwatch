@@ -159,7 +159,8 @@ pub fn list(perms: &Permissions) -> Vec<Value> {
             "Notification rules and history",
             "The notification rules (what Driftwatch tells the user about through Switchboard) \
              and the latest notifications sent, newest first, with whether each was delivered. \
-             Useful to see what went wrong and when.",
+             Useful to see what went wrong and when. Alerts about the hosts themselves \
+             (logins, updates, services) are left out.",
             json!({ "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "How many notifications. Default 30." } }),
             &[],
         ));
@@ -724,11 +725,13 @@ fn list_notifications(app: &App, args: &Map<String, Value>) -> ToolResult {
     let rules: Vec<Value> = cur
         .rules
         .iter()
+        // Host alerts aren't for MCP, nor is what they watch for.
+        .filter(|r| !r.spec.kind.is_host())
         .map(|r| json!({ "id": r.id, "rule": r.spec }))
         .collect();
     let sent: Vec<Value> = app
         .db
-        .notify_log(limit as i64)
+        .notify_log(limit as i64, false)
         .map_err(|e| ToolError(format!("{e:#}")))?
         .into_iter()
         .map(|l| {

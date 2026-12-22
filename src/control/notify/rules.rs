@@ -27,7 +27,7 @@ pub struct RuleSpec {
     /// Machine ids; `None` for every machine, including ones added later.
     pub machines: Option<Vec<String>>,
     /// Container name patterns (`*`, `?`); `None` for every container. Not
-    /// used by machine rules.
+    /// used by machine and host rules.
     pub containers: Option<Vec<String>>,
     pub kind: Kind,
 }
@@ -69,6 +69,50 @@ pub enum Kind {
         /// Put the line itself in the notification. Off: only that one matched.
         include_line: bool,
     },
+    // The rest are about what the machine's collector says (`super::host`).
+    /// An SSH login that isn't approved, or any login on the console.
+    HostLogin {
+        /// More of the same login are counted for this long and sent as one.
+        cooldown_secs: u32,
+        /// Put the address and key in the notification.
+        include_details: bool,
+    },
+    /// The collector stopped or is gone, or its history was reset.
+    HostWatch {},
+    /// Attempts to log in that failed.
+    HostFailedLogins {
+        cooldown_secs: u32,
+        /// Put the latest user names and addresses in the notification.
+        include_details: bool,
+    },
+    /// Something to do on the machine; each is said once.
+    HostAttention {
+        restart: bool,
+        updates: bool,
+        /// Services that failed.
+        units: bool,
+        /// The package lists are more than 3 days old.
+        lists: bool,
+    },
+}
+
+impl Kind {
+    pub fn is_host(&self) -> bool {
+        matches!(
+            self,
+            Kind::HostLogin { .. }
+                | Kind::HostWatch {}
+                | Kind::HostFailedLogins { .. }
+                | Kind::HostAttention { .. }
+        )
+    }
+}
+
+fn check_cooldown(secs: u32) -> Result<()> {
+    if !(MIN_COOLDOWN..=MAX_SECS).contains(&secs) {
+        bail!("the quiet time must be between {MIN_COOLDOWN} seconds and a week");
+    }
+    Ok(())
 }
 
 /// A rule that parsed, ready to use.
@@ -186,8 +230,25 @@ impl RuleSpec {
                     bail!("give the text or pattern to look for");
                 }
                 filter.validate()?;
-                if !(MIN_COOLDOWN..=MAX_SECS).contains(cooldown_secs) {
-                    bail!("the quiet time must be between {MIN_COOLDOWN} seconds and a week");
+                check_cooldown(*cooldown_secs)?;
+            }
+            Kind::HostLogin { cooldown_secs, .. }
+            | Kind::HostFailedLogins { cooldown_secs, .. } => {
+                self.containers = None;
+                check_cooldown(*cooldown_secs)?;
+            }
+            Kind::HostWatch {} => self.containers = None,
+            Kind::HostAttention {
+                restart,
+                updates,
+                units,
+                lists,
+            } => {
+                self.containers = None;
+                if !(*restart || *updates || *units || *lists) {
+                    bail!(
+                        "choose what to be told about: a restart, updates, services or old package lists"
+                    );
                 }
             }
         }
@@ -321,6 +382,36 @@ mod tests {
             recovery: true,
         };
         assert_eq!(offline.validate(&known).unwrap().containers, None);
+    }
+
+    #[test]
+    fn host_rules() {
+        let parse = |kind: &str| {
+            let mut r = log_rule();
+            r.machines = None;
+            r.kind = serde_json::from_str(kind).unwrap();
+            r.validate(&[])
+        };
+        let ok = parse(r#"{"type":"hostWatch"}"#).unwrap();
+        assert!(ok.kind.is_host());
+        assert_eq!(ok.containers, None);
+        assert_eq!(
+            serde_json::to_value(&ok.kind).unwrap(),
+            serde_json::json!({"type": "hostWatch"})
+        );
+        for t in ["hostLogin", "hostFailedLogins"] {
+            let k =
+                |secs| format!(r#"{{"type":"{t}","cooldownSecs":{secs},"includeDetails":true}}"#);
+            assert!(parse(&k(3600)).is_ok());
+            assert!(parse(&k(1)).is_err());
+        }
+        let k = |on| {
+            format!(
+                r#"{{"type":"hostAttention","restart":{on},"updates":false,"units":false,"lists":false}}"#
+            )
+        };
+        assert!(parse(&k(true)).is_ok());
+        assert!(parse(&k(false)).is_err());
     }
 
     #[test]

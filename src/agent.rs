@@ -4,6 +4,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -25,7 +26,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::{AgentConfig, decode_pem, read_secret};
 use crate::docker::{self, Docker};
 use crate::model::{LogEvent, RangeParams, RangeQuery, valid_container_ref};
-use crate::pki;
+use crate::{hostwatch, pki};
 
 /// How often an idle log stream sends a keep-alive event.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -33,9 +34,11 @@ pub const HEARTBEAT: Duration = Duration::from_secs(15);
 #[derive(Clone)]
 struct AgentState {
     docker: Docker,
+    /// Where the host's collector writes, if there is one.
+    host_state: Option<PathBuf>,
 }
 
-pub async fn run(cfg: AgentConfig) -> Result<()> {
+pub async fn run(cfg: AgentConfig, host_state: Option<PathBuf>) -> Result<()> {
     let ca = decode_pem("DRIFTWATCH_CA", cfg.ca.as_deref())?;
     let cert = decode_pem("DRIFTWATCH_CERT", cfg.cert.as_deref())?;
     let key = read_secret(
@@ -60,7 +63,8 @@ pub async fn run(cfg: AgentConfig) -> Result<()> {
         .route("/v1/logs/range", get(logs_range))
         .route("/v1/stats", get(stats))
         .route("/v1/sizes", get(sizes))
-        .with_state(AgentState { docker });
+        .route("/v1/host", get(host))
+        .with_state(AgentState { docker, host_state });
 
     let listener = TcpListener::bind(cfg.listen)
         .await
@@ -168,6 +172,20 @@ async fn stats(
 
 async fn sizes(State(s): State<AgentState>) -> Result<impl IntoResponse, AppError> {
     Ok(Json(s.docker.sizes().await?))
+}
+
+#[derive(Deserialize)]
+struct HostQuery {
+    /// The position read so far: events after `after` in the log `log`.
+    log: Option<String>,
+    after: Option<u64>,
+}
+
+/// `GET /v1/host`: what the host's collector wrote. A missing or bad file is
+/// an answer too, never an error. Never answers 404: the control server takes
+/// a 404 to mean an agent from before this route.
+async fn host(State(s): State<AgentState>, Query(q): Query<HostQuery>) -> impl IntoResponse {
+    Json(hostwatch::read(s.host_state, q.log.zip(q.after)).await)
 }
 
 /// How long one read of a range may take on the agent.

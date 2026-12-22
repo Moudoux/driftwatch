@@ -9,8 +9,8 @@ import { useEffect, useState } from "react";
  *   #/admin/<tab>               admin
  *   #/invite/<token>            register a passkey from an invite link
  */
-export type AdminTab = "agents" | "notifications" | "mcp" | "passkeys" | "system";
-const ADMIN_TABS: AdminTab[] = ["agents", "notifications", "mcp", "passkeys", "system"];
+export type AdminTab = "agents" | "notifications" | "logins" | "mcp" | "passkeys" | "system";
+const ADMIN_TABS: AdminTab[] = ["agents", "notifications", "logins", "mcp", "passkeys", "system"];
 
 export type Route =
   | { name: "overview" }

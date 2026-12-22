@@ -89,6 +89,9 @@ services:
       # The host's network cards, for its network usage.
       - /sys/class/net:/host/sys/class/net:ro
       - /sys/devices:/host/sys/devices:ro
+      # Host alerts, with a collector on this machine (see docs/HOST-ALERTS.md).
+      # Also set DRIFTWATCH_HOST_STATE: /host/hostwatch
+      # - /var/lib/hostwatch:/host/hostwatch:ro
       # - ./lan-ca.pem:/etc/driftwatch/oidc-ca.pem:ro
     restart: unless-stopped
 
