@@ -1,6 +1,8 @@
 /target
 web/node_modules
 web/dist
+# Written by every type check.
+*.tsbuildinfo
 *.db
 *.db-wal
 *.db-shm
