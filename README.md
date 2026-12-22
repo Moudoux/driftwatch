@@ -154,6 +154,7 @@ Each rule has a name, a priority (Switchboard's 1–5), the machines it covers (
 - Machines and containers are checked at every status poll (`DRIFTWATCH_POLL_INTERVAL`), whether the UI is open or not. Containers are compared by name, so a compose-recreated container (a new id) is not news. Each rule tells about a container once until it is well again.
 - For log rules the control server follows the logs of the running containers they cover, one stream per machine, and only while notifications are on and a token is set. It resumes from the last line after a restart of the stream.
 - Notifications link to the machine or container's page (a switch in the settings), carry the tags `driftwatch` and the event (`machine-offline`, `container-stopped`, `log-match`, …) and `data.kind`, `data.machine`, `data.container` and `data.rule`, for routing in Switchboard. The latest 500 are listed with whether Switchboard took them.
+- A notification that waits when the control server stops is sent after the restart, unless it is more than an hour old: then it is listed as failed (`restarted`). After a crash one may come twice.
 
 ## Host alerts
 

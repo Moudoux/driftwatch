@@ -298,7 +298,7 @@ impl Engine {
                     url: link(origin, &cur, &id, None),
                     data: json!({ "kind": "machine_offline", "machine": id, "rule": rule.spec.name }),
                 };
-                if app.notify.queue(m) {
+                if app.notify.queue(&app.db, m) {
                     st.alerted.insert(rule.id);
                 }
             }
@@ -370,10 +370,13 @@ impl Engine {
                             "rule": rule.spec.name,
                         }),
                     };
-                    if app.notify.queue(Message {
-                        url: link(origin, &cur, &id, Some(&c.name)),
-                        ..m
-                    }) {
+                    if app.notify.queue(
+                        &app.db,
+                        Message {
+                            url: link(origin, &cur, &id, Some(&c.name)),
+                            ..m
+                        },
+                    ) {
                         self.container_alerts.insert(key);
                     }
                 }
@@ -389,7 +392,7 @@ impl Engine {
         for mut m in out {
             let container = m.data["container"].as_str().map(str::to_owned);
             m.url = link(origin, &cur, &id, container.as_deref());
-            app.notify.queue(m);
+            app.notify.queue(&app.db, m);
         }
         self.update_watcher(&cur, &id);
     }
@@ -489,7 +492,7 @@ impl Engine {
             .get(machine)
             .map(|s| s.machine.name.clone())
             .unwrap_or_else(|| machine.to_string());
-        self.app.notify.queue(Message {
+        self.app.notify.queue(&self.app.db, Message {
             rule_id: Some(rule.id),
             title: format!("{}: {container} on {machine_name}", rule.spec.name),
             body,
@@ -824,6 +827,90 @@ mod tests {
         let log = t.app.db.notify_log(10, true).unwrap();
         assert_eq!(log.len(), 2);
         assert!(log.iter().all(|l| l.status == "sent"), "{log:?}");
+    }
+
+    /// The server stops with notifications queued; the next run sends them,
+    /// in order, except the ones that are too old.
+    #[tokio::test]
+    async fn a_restart_sends_what_was_queued() {
+        let (url, inbox) = testing::switchboard().await;
+        let t = testing::app(Some(&url)).await;
+        let db = &t.app.db;
+        db.set_notify_settings(&NotifySettingsRow {
+            token: Some("sb_good_0123456789".into()),
+            enabled: true,
+            link: true,
+        })
+        .unwrap();
+        t.app.notify.reload(db).unwrap();
+        // No sender runs, as if it stopped before it got to these.
+        for title in ["old", "first", "second"] {
+            assert!(t.app.notify.queue(
+                db,
+                Message {
+                    rule_id: Some(7),
+                    title: title.into(),
+                    body: "b".into(),
+                    priority: 4,
+                    tags: vec!["driftwatch".into()],
+                    url: Some("http://localhost:8080/#/m/pi".into()),
+                    data: json!({ "machine": "pi" }),
+                }
+            ));
+        }
+        db.age_notification("old", 3700);
+        // As releases before notify_queue left them.
+        db.forget_queued("first");
+
+        let t2 = testing::restarted(&t, Some(&url)).await;
+        Notifier::spawn_sender(t2.app.clone());
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let m = &got[0].1;
+        assert_eq!(m["title"], "second");
+        assert_eq!(m["tags"], json!(["driftwatch"]));
+        assert_eq!(m["url"], "http://localhost:8080/#/m/pi");
+        assert_eq!(m["data"]["machine"], "pi");
+        // New ones go out after it.
+        assert!(t2.app.notify.queue(
+            &t2.app.db,
+            Message {
+                rule_id: None,
+                title: "new".into(),
+                body: "b".into(),
+                priority: 4,
+                tags: vec![],
+                url: None,
+                data: json!({}),
+            }
+        ));
+        assert_eq!(inbox.wait(1).await[0].1["title"], "new");
+        assert!(inbox.quiet().await, "each once");
+
+        let log: Vec<_> = t2
+            .app
+            .db
+            .notify_log(10, true)
+            .unwrap()
+            .into_iter()
+            .map(|l| (l.title, l.status, l.code, l.rule_id))
+            .collect();
+        let row = |t: &str, s: &str, c: Option<&str>, r| {
+            (t.to_string(), s.to_string(), c.map(str::to_string), r)
+        };
+        assert_eq!(
+            log,
+            [
+                row("new", "sent", None, None),
+                row("second", "sent", None, Some(7)),
+                row("first", "failed", Some("restarted"), Some(7)),
+                row("old", "failed", Some("restarted"), Some(7)),
+            ]
+        );
+        // Nothing is left for another restart.
+        let t3 = testing::restarted(&t2, Some(&url)).await;
+        Notifier::spawn_sender(t3.app.clone());
+        assert!(inbox.quiet().await);
     }
 
     #[tokio::test]

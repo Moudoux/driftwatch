@@ -4,7 +4,8 @@
 //! token, the switches and the rules are set in Settings → Notifications, one
 //! set for the whole account. [`engine`] turns the poller's observations and
 //! the followed logs into messages, and [`Notifier::queue`] hands them to the
-//! sender, which tries each a few times and keeps a history.
+//! sender, which tries each a few times and keeps a history. They are stored
+//! until then, so a restart sends what was left, unless it is too old.
 //!
 //! - Only `POST /api/v1/notify` with the source's bearer token is ever sent
 //!   to Switchboard, and redirects aren't followed. The token never goes
@@ -26,13 +27,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::http::{Method, Request, header};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use url::Url;
 
 use super::App;
-use super::db::Db;
+use super::db::{Db, now};
 use super::outbound::HttpClient;
 use rules::{Rule, RuleSpec};
 
@@ -41,6 +42,8 @@ const MAX_TITLE: usize = 1000;
 const MAX_BODY: usize = 4000;
 /// Waits between tries when Switchboard can't be reached.
 const RETRIES: [u64; 4] = [1, 2, 4, 8];
+/// After a restart, older notifications than this are no longer news.
+const MAX_LEFTOVER_AGE: i64 = 3600;
 
 /// Switchboard's address without a trailing slash. `http://` only to
 /// loopback or a single-label name (a container on the same Docker network),
@@ -96,7 +99,7 @@ pub fn clean_token(raw: &str) -> Result<String, &'static str> {
 }
 
 /// One notification, as Switchboard takes it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     #[serde(skip)]
     pub rule_id: Option<i64>,
@@ -107,6 +110,12 @@ pub struct Message {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub data: Value,
+}
+
+/// A message and its row in the history, if it could be stored.
+struct Queued {
+    log_id: Option<i64>,
+    message: Message,
 }
 
 /// Cuts at a character boundary.
@@ -178,8 +187,8 @@ pub struct Notifier {
     pub outbox: tokio::sync::Notify,
     /// Tells it that the settings changed.
     pub outbox_retry: tokio::sync::Notify,
-    out: mpsc::UnboundedSender<Message>,
-    out_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Message>>>,
+    out: mpsc::UnboundedSender<Queued>,
+    out_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<Queued>>>,
 }
 
 impl Notifier {
@@ -247,13 +256,42 @@ impl Notifier {
         Ok(())
     }
 
-    /// Hands a message to the sender. False (and nothing sent) while
-    /// notifications are off.
-    pub fn queue(&self, m: Message) -> bool {
+    /// Stores a message and hands it to the sender. False (and nothing sent)
+    /// while notifications are off.
+    pub fn queue(&self, db: &Db, mut m: Message) -> bool {
         if !self.current().active() {
             return false;
         }
-        self.out.send(m).is_ok()
+        m.title = shorten(&m.title, MAX_TITLE);
+        m.body = shorten(&m.body, MAX_BODY);
+        let stored = serde_json::to_string(&m)
+            .map_err(anyhow::Error::from)
+            .and_then(|json| {
+                db.queue_notification(m.rule_id, &m.title, &m.body, m.priority, &json)
+            });
+        let log_id = match stored {
+            Ok(id) => Some(id),
+            Err(e) => {
+                tracing::warn!("couldn't record a notification: {e:#}");
+                None
+            }
+        };
+        self.out.send(Queued { log_id, message: m }).is_ok()
+    }
+
+    /// What the last run stored and didn't get to send.
+    fn leftovers(db: &Db) -> Result<Vec<Queued>> {
+        let mut out = Vec::new();
+        for (id, rule_id, json) in db.unsent_notifications(now() - MAX_LEFTOVER_AGE)? {
+            match serde_json::from_str::<Message>(&json) {
+                Ok(message) => out.push(Queued {
+                    log_id: Some(id),
+                    message: Message { rule_id, ..message },
+                }),
+                Err(_) => db.notify_done(id, "failed", Some("unreadable"))?,
+            }
+        }
+        Ok(out)
     }
 
     /// One try, now.
@@ -284,7 +322,9 @@ impl Notifier {
         }
     }
 
-    /// Sends what is queued, one at a time, and records each in the history.
+    /// Sends what is queued, one at a time, and records how each went: first
+    /// what the last run left. A crash between Switchboard's answer and the
+    /// record sends one twice.
     pub fn spawn_sender(app: App) {
         let Some(mut rx) = app
             .notify
@@ -295,19 +335,26 @@ impl Notifier {
         else {
             return;
         };
+        // Before anything new is queued, which would be read here as well.
+        let leftovers = Self::leftovers(&app.db).unwrap_or_else(|e| {
+            tracing::warn!("couldn't read the notifications left unsent: {e:#}");
+            Vec::new()
+        });
+        if !leftovers.is_empty() {
+            tracing::info!(
+                "sending {} notification(s) from before the restart",
+                leftovers.len()
+            );
+        }
         tokio::spawn(async move {
-            while let Some(mut m) = rx.recv().await {
-                m.title = shorten(&m.title, MAX_TITLE);
-                m.body = shorten(&m.body, MAX_BODY);
-                let log_id = match app
-                    .db
-                    .insert_notify_log(m.rule_id, &m.title, &m.body, m.priority)
-                {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        tracing::warn!("couldn't record a notification: {e:#}");
-                        None
-                    }
+            let mut leftovers = leftovers.into_iter();
+            loop {
+                let next = match leftovers.next() {
+                    Some(q) => Some(q),
+                    None => rx.recv().await,
+                };
+                let Some(Queued { log_id, message: m }) = next else {
+                    return;
                 };
                 let outcome = Self::deliver(&app, &m).await;
                 if let Err(e) = outcome {
@@ -318,7 +365,7 @@ impl Notifier {
                         Ok(()) => ("sent", None),
                         Err(e) => ("failed", Some(e.code())),
                     };
-                    if let Err(e) = app.db.set_notify_log_status(id, status, code.as_deref()) {
+                    if let Err(e) = app.db.notify_done(id, status, code.as_deref()) {
                         tracing::warn!("couldn't record a notification: {e:#}");
                     }
                 }

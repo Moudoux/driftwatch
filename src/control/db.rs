@@ -153,6 +153,12 @@ CREATE TABLE IF NOT EXISTS notify_log (
     status   TEXT NOT NULL,
     code     TEXT
 );
+-- Notifications in notify_log that the sender isn't done with, so a restart
+-- doesn't lose them. message: as it is sent (JSON). Host alerts have notify_outbox.
+CREATE TABLE IF NOT EXISTS notify_queue (
+    log_id  INTEGER PRIMARY KEY,
+    message TEXT NOT NULL
+);
 -- MCP keys for AI agents: only the SHA-256 of the key is stored, and each
 -- expires. permissions: mcp::keys::Permissions as JSON.
 CREATE TABLE IF NOT EXISTS mcp_keys (
@@ -852,14 +858,58 @@ impl Db {
         Ok(n > 0)
     }
 
-    pub fn insert_notify_log(
+    /// Records a notification that is about to be sent. `message`: as it is
+    /// sent, kept until [`Db::notify_done`].
+    pub fn queue_notification(
         &self,
         rule_id: Option<i64>,
         title: &str,
         body: &str,
         priority: u8,
+        message: &str,
     ) -> Result<i64> {
-        Self::add_notify_log(&self.conn(), rule_id, title, body, priority)
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let id = Self::add_notify_log(&tx, rule_id, title, body, priority)?;
+        tx.execute(
+            "INSERT INTO notify_queue (log_id, message) VALUES (?1, ?2)",
+            params![id, message],
+        )?;
+        tx.execute(
+            "DELETE FROM notify_queue WHERE log_id <= ?1",
+            [id - NOTIFY_LOG_KEEP],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// What a restart left unsent, oldest first: (log id, rule id, message).
+    /// Those from before `since`, and those an earlier release didn't store,
+    /// are marked as failed instead. Only for before the sender starts.
+    pub fn unsent_notifications(&self, since: i64) -> Result<Vec<(i64, Option<i64>, String)>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE notify_log SET status = 'failed', code = 'restarted'
+             WHERE status = 'pending'
+               AND id NOT IN (SELECT log_id FROM notify_log_host)
+               AND (at < ?1 OR id NOT IN (SELECT log_id FROM notify_queue))",
+            [since],
+        )?;
+        tx.execute(
+            "DELETE FROM notify_queue
+             WHERE log_id NOT IN (SELECT id FROM notify_log WHERE status = 'pending')",
+            [],
+        )?;
+        let rows = tx
+            .prepare(
+                "SELECT q.log_id, l.rule_id, q.message FROM notify_queue q
+                 JOIN notify_log l ON l.id = q.log_id ORDER BY q.log_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(rows)
     }
 
     fn add_notify_log(
@@ -881,11 +931,16 @@ impl Db {
         Ok(id)
     }
 
-    pub fn set_notify_log_status(&self, id: i64, status: &str, code: Option<&str>) -> Result<()> {
-        self.conn().execute(
+    /// The sender is done with it: sent, or given up on.
+    pub fn notify_done(&self, id: i64, status: &str, code: Option<&str>) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
             "UPDATE notify_log SET status = ?2, code = ?3 WHERE id = ?1",
             params![id, status, code],
         )?;
+        tx.execute("DELETE FROM notify_queue WHERE log_id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -912,6 +967,26 @@ impl Db {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    #[cfg(test)]
+    pub fn age_notification(&self, title: &str, secs: i64) {
+        self.conn()
+            .execute(
+                "UPDATE notify_log SET at = at - ?2 WHERE title = ?1",
+                params![title, secs],
+            )
+            .unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn forget_queued(&self, title: &str) {
+        self.conn()
+            .execute(
+                "DELETE FROM notify_queue WHERE log_id = (SELECT id FROM notify_log WHERE title = ?1)",
+                [title],
+            )
+            .unwrap();
     }
 
     // ---- MCP keys ----
@@ -1127,7 +1202,7 @@ mod tests {
         let a = db.insert_notify_rule("{}", 10).unwrap().unwrap();
         let b = db.insert_notify_rule("{}", 10).unwrap().unwrap();
         assert!(b > a);
-        db.insert_notify_log(Some(b), "t", "b", 3).unwrap();
+        db.queue_notification(Some(b), "t", "b", 3, "{}").unwrap();
         assert!(db.delete_notify_rule(b).unwrap());
         let c = db.insert_notify_rule("{}", 10).unwrap().unwrap();
         assert!(c > b, "{c} reuses {b}");
