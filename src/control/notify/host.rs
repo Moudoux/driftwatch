@@ -20,7 +20,9 @@ use super::{Current, MAX_BODY, MAX_TITLE, Message, shorten};
 use crate::control::auth;
 use crate::control::db::host::{AlertRow, HostTx, KnownRow, LoginRow, Outgoing, Position};
 use crate::control::machines::{HostObservation, HostReading};
-use crate::hostwatch::{CUT, Event, HostData, HostReport, HostStatus, REPLACED, Restart};
+use crate::hostwatch::{
+    CUT, Event, FailedLogin, HostData, HostReport, HostStatus, REPLACED, Restart,
+};
 
 /// How long the beat may stand still while the machine is online.
 pub const STILL_SECS: u64 = 120;
@@ -31,6 +33,8 @@ const WELL_SECS: i64 = 600;
 const HISTORY_QUIET: i64 = 3600;
 const LISTS_OLD_SECS: i64 = 3 * 86_400;
 const MAX_LINES: usize = 10;
+/// Users and addresses listed in an alert about failed logins.
+const MAX_FAILED_LINES: usize = 5;
 
 pub struct Seen<'a> {
     pub machine: &'a str,
@@ -223,6 +227,75 @@ fn login_line(l: &LoginRow, times: i64, details: bool) -> String {
     s
 }
 
+/// `total` attempts failed since `before`, the last alert. `untold` are those
+/// of them that are still known, the newest last.
+fn failed_body(
+    total: i64,
+    before: Option<&AlertRow>,
+    untold: &[FailedLogin],
+    details: bool,
+) -> String {
+    let more = if before.is_some() { " more" } else { "" };
+    let s = if total == 1 { "" } else { "s" };
+    let mut body = format!("{total}{more} login attempt{s} failed");
+    // An attempt without a time has 0.
+    let times = || untold.iter().map(|f| f.at).filter(|at| *at > 0);
+    let span = times().min().map(when).zip(times().max().map(when));
+    let all = times().count() as i64 == total;
+    let one_time = all && span.as_ref().is_some_and(|(first, last)| first == last);
+    match (before, &span) {
+        (Some(_), Some(_)) => body.push_str(" since the last alert,"),
+        (Some(a), None) => body.push_str(&format!(" since the last alert ({})", when(a.last_at))),
+        (None, _) => {}
+    }
+    match &span {
+        Some((_, last)) if one_time => body.push_str(&format!(" at {last}")),
+        Some((first, last)) if all => body.push_str(&format!(" between {first} and {last}")),
+        Some((_, last)) => body.push_str(&format!(" the latest at {last}")),
+        None => {}
+    }
+    body.push('.');
+    if before.is_some_and(|a| a.pending > 0) {
+        body.push_str(" Held back until now by the rule's quiet time.");
+    }
+    if !details {
+        return body;
+    }
+
+    // Per user and address, the latest first: how often, and when last.
+    let mut who: Vec<(String, i64, i64)> = Vec::new();
+    for f in untold.iter().rev() {
+        let text = format!(
+            "{} from {}",
+            or_unknown(f.user.as_deref().unwrap_or_default()),
+            or_unknown(f.source.as_deref().unwrap_or_default())
+        );
+        match who.iter_mut().find(|(t, ..)| *t == text) {
+            Some((_, n, at)) => {
+                *n += 1;
+                *at = f.at.max(*at);
+            }
+            None => who.push((text, 1, f.at)),
+        }
+    }
+    who.truncate(MAX_FAILED_LINES);
+    let mut rest = total;
+    for (text, n, at) in &who {
+        rest -= n;
+        body.push_str(&format!("\n{text}"));
+        if !one_time && *at > 0 {
+            body.push_str(&format!(", {}", when(*at)));
+        }
+        if *n > 1 {
+            body.push_str(&format!(" ({n} times)"));
+        }
+    }
+    if rest > 0 && !who.is_empty() {
+        body.push_str(&format!("\nand {rest} more."));
+    }
+    body
+}
+
 /// The rules' side of one poll.
 struct Poll<'a, 'b> {
     tx: &'a HostTx<'b>,
@@ -381,27 +454,12 @@ impl Poll<'_, '_> {
             return Ok(());
         }
         self.set(rule, "failed", now, 0)?;
-        let mut body = if total == 1 {
-            "1 login attempt failed.".to_string()
-        } else {
-            format!("{total} login attempts failed.")
-        };
-        if let Some(d) = data.filter(|_| details) {
-            let mut lines: Vec<String> = Vec::new();
-            for f in d.failed_logins.recent.iter().rev() {
-                let line = format!(
-                    "{} from {}",
-                    or_unknown(f.user.as_deref().unwrap_or_default()),
-                    or_unknown(f.source.as_deref().unwrap_or_default())
-                );
-                if !lines.contains(&line) && lines.len() < 5 {
-                    lines.push(line);
-                }
-            }
-            if !lines.is_empty() {
-                body.push_str(&format!(" The latest:\n{}", lines.join("\n")));
-            }
-        }
+        // `recent` has one entry per attempt, the newest last, so those not
+        // told yet are its last `total`, or all of it if it was cut.
+        let recent = data.map_or(&[][..], |d| &d.failed_logins.recent);
+        let untold = usize::try_from(total).unwrap_or(usize::MAX);
+        let untold = &recent[recent.len().saturating_sub(untold)..];
+        let body = failed_body(total, before.as_ref(), untold, details);
         let title = format!("Failed logins on {}", self.seen.name);
         self.send(rule, "host_failed_logins", "security", title, body)
     }
@@ -667,7 +725,7 @@ mod tests {
     use crate::control::notify::outbox;
     use crate::control::notify::rules::RuleSpec;
     use crate::control::testing::{self, TestApp};
-    use crate::hostwatch::{FailedLogin, FailedLogins, Update};
+    use crate::hostwatch::{FailedLogins, Update};
 
     const KEY: &str = "SHA256:abc";
     const T0: i64 = 1_800_000_000;
@@ -986,38 +1044,134 @@ mod tests {
         }
     }
 
+    fn failed_rule(include_details: bool) -> Kind {
+        Kind::HostFailedLogins {
+            cooldown_secs: 3600,
+            include_details,
+        }
+    }
+
+    fn attempt(at: i64, user: &str) -> FailedLogin {
+        FailedLogin {
+            at,
+            user: Some(user.into()),
+            source: Some("203.0.113.9".into()),
+        }
+    }
+
+    /// `total` attempts so far, of which the collector keeps the latest 20.
+    fn failed(total: u64, attempts: &[FailedLogin]) -> HostData {
+        let mut d = data(vec![]);
+        d.failed_logins = FailedLogins {
+            total,
+            recent: attempts[attempts.len().saturating_sub(20)..].to_vec(),
+        };
+        d
+    }
+
     #[tokio::test]
     async fn failed_logins() {
-        let kind = Kind::HostFailedLogins {
-            cooldown_secs: 600,
-            include_details: true,
-        };
-        let t = with_rules("http://127.0.0.1:9", &[kind]).await;
+        let t = with_rules("http://127.0.0.1:9", &[failed_rule(true)]).await;
         let app = &t.app;
-        let failed = |total| {
-            let mut d = data(vec![]);
-            d.failed_logins = FailedLogins {
-                total,
-                recent: vec![FailedLogin {
-                    at: T0,
-                    user: Some("@everyone".into()),
-                    source: Some("203.0.113.9".into()),
-                }],
-            };
-            d
-        };
-        poll(app, &failed(100), T0);
+        let mut all = vec![attempt(T0 - 500, "old")];
+        poll(app, &failed(100, &all), T0);
         assert!(waiting(app).is_empty(), "from before");
-        poll(app, &failed(101), T0);
+        all.push(attempt(T0, "@everyone"));
+        poll(app, &failed(101, &all), T0);
         assert_eq!(
             one(app)["body"],
-            "1 login attempt failed. The latest:\n?everyone from 203.0.113.9"
+            "1 login attempt failed at 2027-01-15 08:00 UTC.\n?everyone from 203.0.113.9"
         );
-        poll(app, &failed(150), T0 + 10);
-        poll(app, &failed(200), T0 + 20);
+        // Nothing held back: nothing to say, and the next is a first again.
+        poll(app, &failed(101, &all), T0 + 3600);
         assert!(waiting(app).is_empty());
-        poll(app, &failed(200), T0 + 600);
-        assert!(one(app)["body"].as_str().unwrap().starts_with("99 login"));
+        all.push(attempt(T0 + 3660, "root"));
+        poll(app, &failed(102, &all), T0 + 3660);
+        assert_eq!(
+            one(app)["body"],
+            "1 login attempt failed at 2027-01-15 09:01 UTC.\nroot from 203.0.113.9"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_logins_held_back() {
+        let kinds = [failed_rule(true), failed_rule(false)];
+        let t = with_rules("http://127.0.0.1:9", &kinds).await;
+        let app = &t.app;
+        let mut all = vec![attempt(T0, "root")];
+        poll(app, &failed(0, &[]), T0);
+        poll(app, &failed(1, &all), T0);
+        assert_eq!(waiting(app).len(), 2);
+        all.push(attempt(T0 + 3, "admin"));
+        poll(app, &failed(2, &all), T0 + 10);
+        poll(app, &failed(2, &all), T0 + 3599);
+        assert!(waiting(app).is_empty(), "held back");
+        poll(app, &failed(2, &all), T0 + 3600);
+        let said = "1 more login attempt failed since the last alert, at 2027-01-15 08:00 UTC. \
+                    Held back until now by the rule's quiet time.";
+        let m = waiting(app);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0]["body"], format!("{said}\nadmin from 203.0.113.9"));
+        assert_eq!(m[1]["body"], said, "no names or addresses");
+    }
+
+    #[tokio::test]
+    async fn many_failed_logins_held_back() {
+        let t = with_rules("http://127.0.0.1:9", &[failed_rule(true)]).await;
+        let app = &t.app;
+        let mut all = vec![attempt(T0, "first")];
+        poll(app, &failed(0, &[]), T0);
+        poll(app, &failed(1, &all), T0);
+        one(app);
+
+        // The same user and address is one line, with how often.
+        all.extend([
+            attempt(T0 + 60, "root"),
+            attempt(T0 + 120, "admin"),
+            attempt(T0 + 180, "root"),
+        ]);
+        poll(app, &failed(4, &all), T0 + 200);
+        poll(app, &failed(4, &all), T0 + 3600);
+        assert_eq!(
+            one(app)["body"],
+            "3 more login attempts failed since the last alert, \
+             between 2027-01-15 08:01 UTC and 2027-01-15 08:03 UTC. \
+             Held back until now by the rule's quiet time.\n\
+             root from 203.0.113.9, 2027-01-15 08:03 UTC (2 times)\n\
+             admin from 203.0.113.9, 2027-01-15 08:02 UTC"
+        );
+
+        // More than the collector keeps: when the first was isn't known.
+        all.extend((1..=30).map(|n| attempt(T0 + 3600 + n * 60, "root")));
+        poll(app, &failed(34, &all), T0 + 5400);
+        poll(app, &failed(34, &all), T0 + 7200);
+        assert_eq!(
+            one(app)["body"],
+            "30 more login attempts failed since the last alert, \
+             the latest at 2027-01-15 09:30 UTC. \
+             Held back until now by the rule's quiet time.\n\
+             root from 203.0.113.9, 2027-01-15 09:30 UTC (20 times)\n\
+             and 10 more."
+        );
+
+        // Seven users: five lines.
+        all.extend((1..=7).map(|n| attempt(T0 + 7210, &format!("user{n}"))));
+        poll(app, &failed(41, &all), T0 + 7220);
+        poll(app, &failed(41, &all), T0 + 10_800);
+        let body = one(app)["body"].as_str().unwrap().to_string();
+        assert_eq!(body.lines().count(), 7, "{body}");
+        assert!(body.contains("\nuser7 from") && !body.contains("user2"));
+        assert!(body.ends_with("\nand 2 more."), "{body}");
+
+        // The machine is offline when the quiet time ends.
+        all.push(attempt(T0 + 10_810, "root"));
+        poll(app, &failed(42, &all), T0 + 10_820);
+        poll_with(app, None, T0 + 14_400);
+        assert_eq!(
+            one(app)["body"],
+            "1 more login attempt failed since the last alert (2027-01-15 11:00 UTC). \
+             Held back until now by the rule's quiet time."
+        );
     }
 
     #[tokio::test]

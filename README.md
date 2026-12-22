@@ -171,7 +171,7 @@ Driftwatch can tell you about the servers themselves: a login it doesn't know, u
 | --- | --- | --- |
 | **Unknown login** | an SSH login isn't approved, or anyone logs in on the console | a quiet time per user, key and address, during which more of the same are counted and then sent as one; whether the address and key go in the notification |
 | **Host unwatched** | the collector stands still for 2 minutes while the machine is online, its data is gone or unreadable, or its login history was reset or has a gap | – |
-| **Failed logins** | logins fail | a quiet time and whether names and addresses go in the notification, as above |
+| **Failed logins** | logins fail | a quiet time and whether names and addresses go in the notification, as above. An alert says when the attempts were and lists only those not told yet |
 | **Host needs attention** | a restart is needed, updates wait, a service failed, or the package lists are more than 3 days old | which of these |
 
 - **Approving**: *Settings → Server logins* and the machine's page list each login seen, once per user, key and address. Approve one for its address or for a range; user, key and address must all match, on that machine. Nothing is approved by itself, and password and console logins can't be.
