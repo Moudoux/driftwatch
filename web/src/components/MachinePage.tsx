@@ -1,10 +1,10 @@
-import { ArrowDown, ArrowUp } from "lucide-react";
+import { ArrowDown, ArrowUp, Box } from "lucide-react";
 import { useMemo, useState } from "react";
 import { bytes, health, percent, relativeTime, stateColor, uptime } from "../lib/format";
-import { href } from "../lib/router";
+import { href, navigate } from "../lib/router";
 import type { ContainerInfo, ContainerSize, ContainerStats, Machine } from "../lib/types";
 import { HostState } from "./HostState";
-import { Card, cx, ErrorNote, PageHeader, StatusDot } from "./ui";
+import { Card, cx, EmptyState, ErrorNote, Note, PageHeader, StatusDot } from "./ui";
 import { hardware, HostUsage, NetRates, NetTotals, software } from "./Usage";
 import { UsageHistory } from "./UsageHistory";
 
@@ -20,16 +20,16 @@ const byName = (a: Entry, b: Entry) =>
 
 /** What each column sorts by; containers without a value go last. */
 const COLUMNS = {
-  cpu: { title: "CPU", hint: "100% is one core", value: (e: Entry) => e.s?.cpu },
+  cpu: { title: "CPU", hint: "100% is one full core", value: (e: Entry) => e.s?.cpu },
   mem: { title: "Memory", hint: undefined, value: (e: Entry) => e.s?.mem?.used },
   net: {
     title: "Network",
-    hint: "Now, and since the container started",
+    hint: "Current rate, then the total since the container started",
     value: (e: Entry) => (e.s?.net ? (e.s.net.rxRate ?? 0) + (e.s.net.txRate ?? 0) : null),
   },
   disk: {
     title: "Disk",
-    hint: "Written inside the container, without volumes; then its image",
+    hint: "Data written inside the container (without volumes), then the size of its image",
     value: (e: Entry) => e.size?.written,
   },
   up: {
@@ -66,9 +66,9 @@ export function MachinePage({ m }: { m: Machine }) {
       >
         <button
           type="button"
-          title={hint}
+          title={hint ? `Sort by ${title.toLowerCase()}. ${hint}` : `Sort by ${title.toLowerCase()}`}
           onClick={() => setSort({ by, desc: active ? !sort.desc : by !== "name" })}
-          className={cx("inline-flex items-center gap-1 hover:text-fg", active && "text-fg")}
+          className={cx("inline-flex items-center gap-1 rounded hover:text-fg", active && "text-fg")}
         >
           {title}
           {active && <Arrow className="size-3" />}
@@ -97,9 +97,14 @@ export function MachinePage({ m }: { m: Machine }) {
           )
         }
       />
-      <div className="space-y-5 px-5 pb-12 pt-6 sm:px-8">
+      <div className="space-y-5 px-5 pb-16 pt-6 sm:px-8">
         {!m.online && (
-          <ErrorNote error={`${m.error ?? "Not reachable yet"} (last seen ${relativeTime(m.lastSeen)})`} />
+          <Note tone="bad">
+            <div className="font-medium">
+              {m.lastSeen ? `Offline, last seen ${relativeTime(m.lastSeen)}` : "Not connected yet"}
+            </div>
+            {m.error && <div className="mt-0.5">{m.error}</div>}
+          </Note>
         )}
         {m.online && (
           <Card className="px-5 py-4">
@@ -109,11 +114,17 @@ export function MachinePage({ m }: { m: Machine }) {
         <Card className="px-5 py-4">
           <UsageHistory m={m} />
         </Card>
-        <HostState m={m} />
         {m.stats?.containersError && (
           <ErrorNote
-            error={`Docker gives no usage per container: ${m.stats.containersError.slice(0, 200)}. If a proxy guards the Docker API, let GET /containers/<id>/stats through.`}
+            error={`Docker doesn't report usage per container: ${m.stats.containersError.slice(0, 200)}. If a proxy guards the Docker API, allow GET /containers/<id>/stats.`}
           />
+        )}
+        {m.online && m.containers.length === 0 && (
+          <Card>
+            <EmptyState icon={<Box className="size-5" />} title="No containers">
+              Docker containers on this machine show up here.
+            </EmptyState>
+          </Card>
         )}
         {m.online && m.containers.length > 0 && (
           <Card className="relative overflow-x-auto">
@@ -132,6 +143,7 @@ export function MachinePage({ m }: { m: Machine }) {
             </table>
           </Card>
         )}
+        <HostState m={m} />
       </div>
     </div>
   );
@@ -139,9 +151,9 @@ export function MachinePage({ m }: { m: Machine }) {
 
 function Value({ top, bottom }: { top: React.ReactNode; bottom?: React.ReactNode }) {
   return (
-    <td className="whitespace-nowrap px-4 py-2.5 text-right align-top tabular-nums text-fg last:pr-5">
+    <td className="whitespace-nowrap px-4 py-3 text-right align-top tabular-nums text-fg last:pr-5">
       {top}
-      <div className="text-xs text-fg-faint">{bottom}</div>
+      <div className="mt-0.5 text-xs text-fg-faint">{bottom}</div>
     </td>
   );
 }
@@ -151,17 +163,24 @@ function Row({ e: { c, s, size }, m }: { e: Entry; m: Machine }) {
   const shares = s?.netFrom ? m.containers.find((x) => x.id === s.netFrom) : undefined;
   const h = health(c.status);
   return (
-    <tr className="border-b border-line transition-colors duration-75 last:border-b-0 hover:bg-hover">
-      <td className="max-w-64 py-2.5 pl-5 pr-4 align-top">
+    <tr
+      // The whole row opens the container, as its link does. Not after selecting text in it.
+      onClick={(ev) => {
+        if ((ev.target as HTMLElement).closest("a") || window.getSelection()?.toString()) return;
+        navigate({ name: "container", machine: m.id, container: c.name });
+      }}
+      className="group cursor-pointer border-b border-line transition-colors duration-75 last:border-b-0 hover:bg-hover"
+    >
+      <td className="max-w-64 py-3 pl-5 pr-4 align-top">
         <a
           href={href({ name: "container", machine: m.id, container: c.name })}
           title={`${c.name}\n${c.image}`}
-          className="flex items-center gap-2 text-fg hover:underline"
+          className="flex items-center gap-2 text-fg group-hover:underline"
         >
           <span className={cx("size-1.5 shrink-0 rounded-full", stateColor(c.state))} />
           <span className="truncate font-medium">{label(c)}</span>
         </a>
-        <div className="truncate pl-3.5 text-xs text-fg-faint">{c.project ?? c.image}</div>
+        <div className="mt-0.5 truncate pl-3.5 text-xs text-fg-faint">{c.project ?? c.image}</div>
       </td>
       <Value top={percent(s?.cpu)} />
       <Value top={bytes(s?.mem?.used)} bottom={limited && s?.mem ? `of ${bytes(s.mem.total)}` : undefined} />
@@ -178,7 +197,7 @@ function Row({ e: { c, s, size }, m }: { e: Entry; m: Machine }) {
           ) : c.state === "running" ? (
             h
           ) : (
-            c.status.replace(/^Exited /, "")
+            c.status.replace(/^Exited \((\d+)\)/, "code $1,")
           )
         }
       />

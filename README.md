@@ -35,7 +35,7 @@ The control server opens connections to the agents; agents never connect out. An
 | Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
 | Notifications | Only `POST /api/v1/notify` with the source's token goes to Switchboard, at the address in `DRIFTWATCH_SWITCHBOARD_URL` (https, or http only to loopback or a container name on the same Docker network). Redirects aren't followed. The token is kept in the database and never sent back to the browser, which sees its last four characters. A log rule can leave the line itself out of the notification. |
 | Host alerts | The agent gets no access to the host for these: it reads two small files from a read-only mount, written by a collector you run there. Their content is treated as untrusted, bounded and cleaned on both sides. Which logins are approved is decided and stored on the control server, so a compromised server can't approve its own. Someone with root on a server can still stop or fake its collector. Host data isn't available through MCP. |
-| MCP | `POST /mcp` takes only a bearer key (`dwmcp_…`), never a cookie, and refuses a browser `Origin` other than the UI's own. Keys are stored as SHA-256, expire within a year, are scoped to machines and container name patterns, and have separate switches for logs (optionally only the last hours), usage and notifications. Every tool is read only. Each call is logged for 30 days, under *Settings → MCP*. |
+| MCP | `POST /mcp` takes only a bearer key (`dwmcp_…`), never a cookie, and refuses a browser `Origin` other than the UI's own. Keys are stored as SHA-256, expire within a year, are scoped to machines and container name patterns, and have separate switches for logs (optionally only the last hours), usage and notifications. Every tool is read only. Each call is logged for 30 days, under *Settings → MCP access*. |
 | Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
 
 ## Setup
@@ -77,7 +77,7 @@ Driftwatch can also sign you in through any OpenID Connect provider.
 
 1. In your provider, create a **confidential** client (with a client secret) and register the redirect URL `<DRIFTWATCH_PUBLIC_URL>/api/auth/oidc/callback`, e.g. `https://logs.example.lan/api/auth/oidc/callback`. Driftwatch asks for the scopes `openid profile email` by default.
 2. Set `DRIFTWATCH_OIDC_ISSUER`, `DRIFTWATCH_OIDC_CLIENT_ID` and `DRIFTWATCH_OIDC_CLIENT_SECRET` (see the commented lines in [deploy/control/compose.yaml](deploy/control/compose.yaml)). If the provider's certificate comes from a private CA, mount that CA's PEM file and point `DRIFTWATCH_OIDC_CA_FILE` at it.
-3. Link your account: sign in with your passkey, open **Settings → Sign-in** and click **Link single sign-on**. On a fresh install, open the `invite` link and choose the single sign-on button instead of creating a passkey.
+3. Link your account: sign in with your passkey, open **Settings → Sign-in** and click **Link account**. On a fresh install, open the `invite` link and choose the single sign-on button instead of creating a passkey.
 4. Optionally set `DRIFTWATCH_PASSKEY_LOGIN=false` so the login page only offers single sign-on. It only takes effect while an identity of the configured issuer is linked (or right away with auto-register on, see below), and `driftwatch invite` still works as a way back in.
 
 By default only linked accounts can sign in: having an account at the provider is not enough.
@@ -128,7 +128,7 @@ Short agent addresses such as `driftwatch-nas` are expanded with your tailnet do
 
 ## Usage
 
-The overview shows each machine's CPU, memory, disk, network and uptime. Click a machine for a sortable table of its containers, and open a container or compose project to see its usage above the logs.
+The overview lists what needs attention (machines that are offline, containers that are unhealthy, restarting or dead) and shows each machine's CPU, memory, disk, network and uptime. Click a machine for a sortable table of its containers, and open a container or compose project to see its usage above the logs.
 
 - Live usage is collected only while the UI is open, every 5 seconds, and reaches the browser over server-sent events (`/api/machines/events`). Closing or hiding the tab stops it.
 - **History**: the control server also samples each machine's own CPU, memory and network once a minute, whether the UI is open or not, and keeps it in its database for `DRIFTWATCH_USAGE_HISTORY_DAYS` (7 by default). This sample reads only the host's counters, not Docker. The machine page graphs the last hour, day or week; longer ranges are averaged, and CPU also shows the peak of each stretch. A machine that was unreachable leaves a gap. Container usage has no history.
@@ -174,14 +174,14 @@ Driftwatch can tell you about the servers themselves: a login it doesn't know, u
 | **Failed logins** | logins fail | a quiet time and whether names and addresses go in the notification, as above |
 | **Host needs attention** | a restart is needed, updates wait, a service failed, or the package lists are more than 3 days old | which of these |
 
-- **Approving**: *Settings → Logins* and the machine's page list each login seen, once per user, key and address. Approve one for its address or for a range; user, key and address must all match, on that machine. Nothing is approved by itself, and password and console logins can't be.
+- **Approving**: *Settings → Server logins* and the machine's page list each login seen, once per user, key and address. Approve one for its address or for a range; user, key and address must all match, on that machine. Nothing is approved by itself, and password and console logins can't be.
 - **Nothing is lost**: these alerts are stored with the read position and sent until Switchboard takes them, over an outage of Switchboard and a restart of the control server. After a crash one may come twice, with the same `data.alertId`. With notifications (or the rule) off, logins are still listed, but not sent later.
 - What needs attention is said once: an update once per version, a service until it has been well for 10 minutes.
 - Notifications carry the tag `security` (logins, unwatched) or `maintenance` (attention), for routing in Switchboard.
 
 ## MCP for AI agents
 
-*Settings → MCP* makes keys for the endpoint `https://<your public URL>/mcp` (MCP's Streamable HTTP, stateless). The key is shown once, with the command for Claude Code:
+*Settings → MCP access* makes keys for the endpoint `https://<your public URL>/mcp` (MCP's Streamable HTTP, stateless). The key is shown once, with the command for Claude Code:
 
 ```sh
 claude mcp add --transport http driftwatch https://logs.example.lan/mcp \

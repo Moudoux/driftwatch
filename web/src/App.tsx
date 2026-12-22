@@ -1,7 +1,7 @@
-import { Box, Layers, Menu, Server } from "lucide-react";
+import { Box, Layers, Menu, Server, Unplug } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, MACHINE_EVENTS_URL, onUnauthorized } from "./lib/api";
-import { useRoute } from "./lib/router";
+import { href, useRoute } from "./lib/router";
 import type { AuthStatus, ContainerInfo, Machine } from "./lib/types";
 import { Admin } from "./components/admin/Admin";
 import { InviteRegister, Login } from "./components/Login";
@@ -10,7 +10,7 @@ import { LogViewer } from "./components/LogViewer";
 import { MachinePage } from "./components/MachinePage";
 import { Overview } from "./components/Overview";
 import { Sidebar } from "./components/Sidebar";
-import { cx, EmptyState, IconButton, Spinner } from "./components/ui";
+import { Button, cx, EmptyState, IconButton, Spinner, Toaster } from "./components/ui";
 import { ContainersUsage } from "./components/Usage";
 
 export function App() {
@@ -33,8 +33,17 @@ export function App() {
 
   if (!auth) {
     return (
-      <div className="flex h-full items-center justify-center text-[13px] text-fg-muted">
-        {authError ? `Cannot reach the control server: ${authError}` : <Spinner />}
+      <div className="flex h-full items-center justify-center p-6">
+        {authError ? (
+          <EmptyState icon={<Unplug className="size-5" />} title="Can't reach Driftwatch">
+            {authError}
+            <div className="mt-5">
+              <Button onClick={checkAuth}>Try again</Button>
+            </div>
+          </EmptyState>
+        ) : (
+          <Spinner />
+        )}
       </div>
     );
   }
@@ -154,6 +163,24 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           : [],
   );
 
+  // Names the browser tab after what it shows.
+  const place =
+    route.name === "container"
+      ? route.container
+      : route.name === "project"
+        ? route.project
+        : route.name === "machine"
+          ? m?.name
+          : route.name === "admin"
+            ? "Settings"
+            : undefined;
+  useEffect(() => {
+    document.title = place ? `${place} · Driftwatch` : "Driftwatch";
+    return () => {
+      document.title = "Driftwatch";
+    };
+  }, [place]);
+
   let main: React.ReactNode;
   if (route.name === "container" || route.name === "project") {
     if (!m || containers.length === 0) {
@@ -165,10 +192,16 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         <div className="flex h-full items-center justify-center">
           <EmptyState
             icon={route.name === "project" ? <Layers className="size-5" /> : <Box className="size-5" />}
-            title="Not found"
+            title={route.name === "project" ? "Project not found" : "Container not found"}
           >
-            This {route.name === "project" ? "compose project" : "container"} doesn't exist on{" "}
-            {m?.name ?? "that machine"} anymore.
+            {m && !m.online
+              ? `${m.name} is offline, so its containers can't be shown.`
+              : `${route.name === "project" ? route.project : route.container} isn't on ${m?.name ?? "that machine"} anymore.`}
+            <div className="mt-5">
+              <a href={m ? href({ name: "machine", machine: m.id }) : "#/"} className="text-accent hover:underline">
+                {m ? `Go to ${m.name}` : "Go to the overview"}
+              </a>
+            </div>
           </EmptyState>
         </div>
       );
@@ -197,8 +230,13 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     ) : (
       <div className="flex h-full items-center justify-center">
         {loaded ? (
-          <EmptyState icon={<Server className="size-5" />} title="Not found">
-            This machine isn't in Driftwatch anymore.
+          <EmptyState icon={<Server className="size-5" />} title="Machine not found">
+            It isn't in Driftwatch anymore.
+            <div className="mt-5">
+              <a href="#/" className="text-accent hover:underline">
+                Go to the overview
+              </a>
+            </div>
           </EmptyState>
         ) : (
           <Spinner />
@@ -231,7 +269,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       </div>
       <main className="flex min-w-0 flex-1 flex-col">
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-line px-3 md:hidden">
-          <IconButton label="Menu" onClick={() => setNavOpen(true)}>
+          <IconButton label="Open menu" onClick={() => setNavOpen(true)}>
             <Menu className="size-4" />
           </IconButton>
           <a href="#/">
@@ -240,6 +278,7 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         </div>
         <div className="min-h-0 flex-1">{main}</div>
       </main>
+      <Toaster />
     </div>
   );
 }

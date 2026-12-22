@@ -1,10 +1,26 @@
-import { LogIn, Trash2, UserRound } from "lucide-react";
+import { Plus, Unlink, UserRound } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
 import { ssoResult, startSso } from "../../lib/sso";
 import type { Identity, SsoInfo } from "../../lib/types";
-import { Badge, Button, Card, Code, ErrorNote, IconButton, Modal, ModalActions, SectionHeader, Spinner } from "../ui";
+import {
+  Badge,
+  Button,
+  Card,
+  Code,
+  ConfirmDialog,
+  CopyButton,
+  EmptyState,
+  ErrorNote,
+  Footnote,
+  List,
+  ListItem,
+  Loading,
+  Menu,
+  Section,
+  toast,
+} from "../ui";
 
 /** Linked OpenID Connect identities. Hidden unless single sign-on is configured or something is linked. */
 export function SingleSignOn() {
@@ -20,6 +36,12 @@ export function SingleSignOn() {
       .catch((e) => setError(e.message));
   }, []);
   useEffect(load, [load]);
+  // Back from the provider after linking: say so once.
+  useEffect(() => {
+    if (!ssoResult.linked) return;
+    ssoResult.linked = false;
+    toast("Account linked. You can now sign in with it.");
+  }, []);
 
   const link = async () => {
     setLinking(true);
@@ -32,125 +54,131 @@ export function SingleSignOn() {
     }
   };
 
-  const unlink = async (i: Identity) => {
-    try {
-      await api.unlinkIdentity(i.id);
-      load();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-    setUnlinking(null);
-  };
-
-  if (!info)
-    return error ? (
-      <ErrorNote error={error} />
-    ) : (
-      <div className="flex justify-center py-12">
-        <Spinner />
-      </div>
-    );
+  if (!info) return <Loading error={error} onRetry={load} />;
   if (!info.enabled && info.identities.length === 0) return null;
 
   return (
-    <div className="space-y-4">
-      <SectionHeader
-        title="Single sign-on"
-        description={
-          !info.enabled
-            ? "Single sign-on is not configured (DRIFTWATCH_OIDC_ISSUER), so these links are unused."
-            : info.autoRegister
-              ? "Anyone the provider lets through can sign in and is linked here on first sign-in. Who that is is set in the provider."
-              : "OpenID Connect accounts linked here can sign in. Other accounts at the provider are refused."
-        }
-        actions={
-          info.enabled && (
-            <Button variant="primary" icon={<LogIn className="size-3.5" />} onClick={link} loading={linking}>
-              Link single sign-on
-            </Button>
-          )
-        }
-      />
-      {ssoResult.linked && !error && (
-        <p className="text-[13px] text-fg-muted">Single sign-on linked. You can now use “{info.label}”.</p>
-      )}
+    <Section
+      title="Single sign-on"
+      description={
+        !info.enabled
+          ? "Single sign-on isn't set up on this server (DRIFTWATCH_OIDC_ISSUER), so these accounts can't be used."
+          : info.autoRegister
+            ? "Anyone your provider lets through can sign in, and is added here the first time."
+            : "Only accounts linked here can sign in. Others at your provider are refused."
+      }
+      actions={
+        info.enabled && (
+          <Button icon={<Plus className="size-4" />} onClick={link} loading={linking}>
+            Link account
+          </Button>
+        )
+      }
+    >
       <ErrorNote error={error} />
-
-      {info.identities.length > 0 ? (
-        <Card className="overflow-hidden">
-          <ul className="divide-y divide-line">
+      <Card className="overflow-hidden">
+        {info.identities.length === 0 ? (
+          <EmptyState icon={<UserRound className="size-5" />} title="No accounts linked">
+            {info.autoRegister
+              ? "Accounts show up here after they sign in."
+              : "Link your account to sign in with it from now on."}
+          </EmptyState>
+        ) : (
+          <List>
             {info.identities.map((i) => (
-              <li key={i.id} className="flex items-center gap-3 px-5 py-3.5">
-                <UserRound className="size-4 shrink-0 text-fg-faint" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-[13px] font-medium text-fg">{i.name}</span>
+              <ListItem
+                key={i.id}
+                icon={<UserRound className="size-4" />}
+                title={i.name}
+                badges={
+                  <>
                     {i.current && <Badge tone="accent">This session</Badge>}
                     {!i.active && <Badge>Other provider</Badge>}
-                  </div>
-                  <div className="mt-0.5 truncate text-xs text-fg-faint" title={`${i.issuer} · ${i.subject}`}>
-                    {i.issuer} · linked {formatDate(i.createdAt)} · last used {relativeTime(i.lastUsedAt)}
-                  </div>
-                </div>
-                <IconButton label="Unlink" onClick={() => setUnlinking(i)} className="hover:!text-bad">
-                  <Trash2 className="size-3.5" />
-                </IconButton>
-              </li>
+                  </>
+                }
+                actions={
+                  <Menu
+                    items={[
+                      {
+                        label: "Unlink",
+                        icon: <Unlink className="size-3.5" />,
+                        danger: true,
+                        onSelect: () => setUnlinking(i),
+                      },
+                    ]}
+                  />
+                }
+              >
+                <span className="block break-all" title={i.subject}>
+                  {i.issuer}
+                </span>
+                <span className="block text-fg-faint">
+                  Linked {formatDate(i.createdAt)} ·{" "}
+                  {i.lastUsedAt ? `last used ${relativeTime(i.lastUsedAt)}` : "never used"}
+                </span>
+              </ListItem>
             ))}
-          </ul>
+          </List>
+        )}
+      </Card>
+      {info.enabled && (
+        <Card>
+          <dl className="divide-y divide-line text-[13px]">
+            {info.redirectUrl && (
+              <div className="flex items-center gap-4 py-3 pl-5 pr-2">
+                <div className="min-w-0 flex-1">
+                  <dt className="font-medium text-fg">Redirect URL</dt>
+                  <dd className="mt-0.5 break-all text-xs text-fg-muted">{info.redirectUrl}</dd>
+                </div>
+                <CopyButton text={info.redirectUrl} />
+              </div>
+            )}
+            {info.allowedGroups.length > 0 && (
+              <div className="px-5 py-3">
+                <dt className="font-medium text-fg">Allowed groups</dt>
+                <dd className="mt-0.5 text-xs text-fg-muted">{info.allowedGroups.join(", ")}</dd>
+              </div>
+            )}
+            <div className="px-5 py-3">
+              <dt className="font-medium text-fg">Passkeys on the sign-in page</dt>
+              <dd className="mt-0.5 text-xs leading-relaxed text-fg-muted">
+                {info.passkeyLogin ? (
+                  <>
+                    Offered next to single sign-on. To hide them, set <Code>DRIFTWATCH_PASSKEY_LOGIN=false</Code>
+                    {info.autoRegister ? "." : " once an account is linked."}
+                  </>
+                ) : (
+                  "Hidden. An invite link still works as a way back in."
+                )}
+              </dd>
+            </div>
+          </dl>
         </Card>
-      ) : (
-        <p className="text-[13px] text-fg-muted">No account is linked yet.</p>
-      )}
-
-      {info.enabled && info.allowedGroups.length > 0 && (
-        <p className="text-xs leading-relaxed text-fg-faint">
-          Only members of {info.allowedGroups.map((g, n) => (
-            <span key={g}>
-              {n > 0 && ", "}
-              <Code>{g}</Code>
-            </span>
-          ))}{" "}
-          can sign in.
-        </p>
       )}
       {info.enabled && info.autoRegister && info.identities.length > 0 && (
-        <p className="text-xs leading-relaxed text-fg-faint">
-          Unlinking signs that account out, but it is linked again the next time it signs in. To keep someone out,
-          remove their access in the provider.
-        </p>
-      )}
-      {info.enabled && (
-        <p className="text-xs leading-relaxed text-fg-faint">
-          {info.passkeyLogin ? (
-            <>
-              To only offer single sign-on on the login page, set <Code>DRIFTWATCH_PASSKEY_LOGIN=false</Code>
-              {info.autoRegister ? "." : " once an account is linked."}
-            </>
-          ) : (
-            <>Passkey sign-in is turned off. An invite link still works as a way back in.</>
-          )}{" "}
-          Redirect URL to register with the provider: <Code>{info.redirectUrl}</Code>
-        </p>
+        <Footnote>
+          An unlinked account is added again the next time it signs in. To keep someone out, remove their access at your
+          provider.
+        </Footnote>
       )}
 
       {unlinking && (
-        <Modal
-          open
+        <ConfirmDialog
+          title={`Unlink “${unlinking.name}”?`}
+          description={
+            info.autoRegister
+              ? "This account is signed out everywhere. It is linked again if it signs in."
+              : "This account is signed out everywhere, and can't sign in until it's linked again."
+          }
+          action="Unlink"
           onClose={() => setUnlinking(null)}
-          title={`Unlink "${unlinking.name}"?`}
-          description="Sessions started with this account end, and it can't sign in until it is linked again."
-        >
-          <ModalActions>
-            <Button variant="ghost" onClick={() => setUnlinking(null)}>
-              Cancel
-            </Button>
-            <Button variant="danger" icon={<Trash2 className="size-3.5" />} onClick={() => unlink(unlinking)}>
-              Unlink
-            </Button>
-          </ModalActions>
-        </Modal>
+          onConfirm={async () => {
+            await api.unlinkIdentity(unlinking.id);
+            toast("Account unlinked");
+            load();
+          }}
+        />
       )}
-    </div>
+    </Section>
   );
 }

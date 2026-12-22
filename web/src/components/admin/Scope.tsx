@@ -32,28 +32,30 @@ export function validPattern(p: string): boolean {
 
 export function scopeSummary(machines: string[] | null, containers: string[] | null, all: Machine[] | null) {
   const names = (ids: string[]) => ids.map((id) => all?.find((m) => m.id === id)?.name ?? `${id} (removed)`).join(", ");
-  const m = machines === null ? "Every machine" : names(machines);
-  const c = containers === null ? "every container" : containers.join(", ");
+  const m = machines === null ? "All machines" : all ? names(machines) : "…";
+  const c = containers === null ? "all containers" : containers.join(", ");
   return { machines: m, containers: c };
 }
 
-/** Whether a scope can be saved: "only these" needs at least one. */
-export function scopeOk(v: string[] | null): boolean {
-  return v === null || v.length > 0;
+/** What keeps a scope from being saved, if anything: a choice needs at least one. */
+export function scopeProblem(machines: string[] | null, containers: string[] | null): string | null {
+  if (machines?.length === 0) return "Select at least one machine, or choose all machines.";
+  if (containers?.length === 0) return "Enter at least one container name, or choose all containers.";
+  if (containers?.some((p) => !validPattern(p)))
+    return "Container names can only have letters, digits, _ . - and the wildcards * and ?";
+  return null;
 }
 
 export function MachineScope({
   value,
   onChange,
   machines,
-  label = "Machines",
 }: {
   value: string[] | null;
   onChange: (v: string[] | null) => void;
   machines: Machine[] | null;
-  label?: string;
 }) {
-  // What "Only these" had, so switching to "All" and back keeps it.
+  // What "Selected" had, so switching to "All" and back keeps it.
   const last = useRef<string[]>(value ?? []);
   if (value !== null) last.current = value;
   const known = machines ?? [];
@@ -62,49 +64,39 @@ export function MachineScope({
   const toggle = (id: string, on: boolean) =>
     onChange(on ? [...(value ?? []), id] : (value ?? []).filter((x) => x !== id));
   return (
-    <Field
-      group
-      label={label}
-      hint={value !== null && value.length === 0 ? <span className="text-warn">Choose at least one.</span> : undefined}
-    >
-      <div className="space-y-2">
-        <Segmented
-          value={value === null ? "all" : "some"}
-          onChange={(v) => onChange(v === "all" ? null : last.current)}
-          items={[
-            { value: "all", label: "All, and new ones" },
-            { value: "some", label: "Only these" },
-          ]}
-        />
-        {value !== null && (
-          <div className="grid gap-x-4 gap-y-2 rounded-md border border-line bg-panel px-3 py-2.5 sm:grid-cols-2">
-            {machines === null && <span className="text-[13px] text-fg-faint">Loading…</span>}
-            {machines !== null && known.length === 0 && removed.length === 0 && (
-              <span className="text-[13px] text-fg-faint">No machines yet.</span>
-            )}
-            {known.map((m) => (
-              <Checkbox
-                key={m.id}
-                checked={value.includes(m.id)}
-                onChange={(on) => toggle(m.id, on)}
-                label={m.name}
-              />
-            ))}
-            {removed.map((id) => (
-              <Checkbox
-                key={id}
-                checked
-                onChange={(on) => toggle(id, on)}
-                label={
-                  <>
-                    {id} <span className="text-fg-faint">(removed)</span>
-                  </>
-                }
-              />
-            ))}
-          </div>
-        )}
-      </div>
+    <Field group label="Machines" hint={value === null ? "Includes machines you add later." : undefined}>
+      <Segmented
+        className="flex w-full"
+        value={value === null ? "all" : "some"}
+        onChange={(v) => onChange(v === "all" ? null : last.current)}
+        items={[
+          { value: "all", label: "All machines" },
+          { value: "some", label: "Selected" },
+        ]}
+      />
+      {value !== null && (
+        <div className="max-h-52 space-y-2.5 overflow-y-auto rounded-lg border border-line px-3.5 py-3">
+          {machines === null && <span className="text-[13px] text-fg-muted">Loading…</span>}
+          {machines !== null && known.length === 0 && removed.length === 0 && (
+            <span className="text-[13px] text-fg-muted">There are no machines yet.</span>
+          )}
+          {known.map((m) => (
+            <Checkbox key={m.id} checked={value.includes(m.id)} onChange={(on) => toggle(m.id, on)} label={m.name} />
+          ))}
+          {removed.map((id) => (
+            <Checkbox
+              key={id}
+              checked
+              onChange={(on) => toggle(id, on)}
+              label={
+                <>
+                  {id} <span className="text-fg-faint">(removed)</span>
+                </>
+              }
+            />
+          ))}
+        </div>
+      )}
     </Field>
   );
 }
@@ -133,48 +125,47 @@ export function ContainerScope({
     return [...names].sort();
   }, [machines, machineScope, patterns]);
 
-  let hint: React.ReactNode;
+  let hint: React.ReactNode = "Includes containers you add later.";
   if (value !== null) {
     if (invalid.length > 0)
       hint = (
         <span className="text-bad">
-          Not a name pattern: {invalid.join(", ")}. Use letters, digits, _ . - and the wildcards * ?
+          {invalid.join(", ")} can't be a container name. Use letters, digits, _ . - and the wildcards * and ?
         </span>
       );
-    else if (patterns.length === 0)
-      hint = (
-        <span className="text-warn">Give one or more names, separated by commas. * matches any run, ? one character.</span>
-      );
+    else if (patterns.length === 0) hint = "Separate names with commas. Use * for any text and ? for one character.";
     else if (matched && matched.length > 0)
-      hint = `Matches now: ${matched.slice(0, 12).join(", ")}${matched.length > 12 ? `, and ${matched.length - 12} more` : ""}.`;
-    else hint = "Matches no container right now. Names match whole: * for any run of characters, ? for one.";
+      hint = `Matches ${matched.slice(0, 12).join(", ")}${matched.length > 12 ? ` and ${matched.length - 12} more` : ""}.`;
+    else if (matched)
+      hint = <span className="text-warn">No container matches right now. Use * for any text, as in web-*.</span>;
+    else hint = undefined;
   }
 
   return (
-    <Field label="Containers" hint={hint}>
-      <div className="space-y-2">
-        <Segmented
-          value={value === null ? "all" : "some"}
-          onChange={(v) => onChange(v === "all" ? null : patterns)}
-          items={[
-            { value: "all", label: "All, and new ones" },
-            { value: "some", label: "Names matching" },
-          ]}
+    <Field group label="Containers" hint={hint}>
+      <Segmented
+        className="flex w-full"
+        value={value === null ? "all" : "some"}
+        onChange={(v) => onChange(v === "all" ? null : patterns)}
+        items={[
+          { value: "all", label: "All containers" },
+          { value: "some", label: "By name" },
+        ]}
+      />
+      {value !== null && (
+        <Input
+          value={text}
+          aria-label="Container names"
+          autoFocus={patterns.length === 0}
+          spellCheck={false}
+          placeholder="caddy, immich-*, *-db"
+          className="[&_input]:font-mono"
+          onChange={(e) => {
+            setText(e.target.value);
+            onChange(parsePatterns(e.target.value));
+          }}
         />
-        {value !== null && (
-          <Input
-            value={text}
-            autoFocus={patterns.length === 0}
-            spellCheck={false}
-            placeholder="cashpulse, ferrofluid*, *-db"
-            className="[&_input]:font-mono"
-            onChange={(e) => {
-              setText(e.target.value);
-              onChange(parsePatterns(e.target.value));
-            }}
-          />
-        )}
-      </div>
+      )}
     </Field>
   );
 }

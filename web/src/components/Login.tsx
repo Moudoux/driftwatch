@@ -5,7 +5,7 @@ import { ssoResult, startSso } from "../lib/sso";
 import type { AuthStatus } from "../lib/types";
 import { guessDeviceName, passkeysSupported, registerPasskey, signInWithPasskey } from "../lib/webauthn";
 import { LogoMark } from "./Logo";
-import { Button, Code, ErrorNote, Field, Input } from "./ui";
+import { Button, Code, CodeBlock, ErrorNote, Field, Input } from "./ui";
 
 function Shell({
   title,
@@ -23,12 +23,12 @@ function Shell({
       <div className="w-full max-w-[360px] animate-rise">
         <LogoMark className="mb-6 size-8" />
         <h1 className="text-xl font-semibold tracking-tight text-fg">{title}</h1>
-        <p className="mt-1 text-[13px] text-fg-muted">{subtitle}</p>
+        <p className="mt-1.5 text-[13px] leading-relaxed text-fg-muted">{subtitle}</p>
         <div className="mt-6">{children}</div>
-        <p className="mt-8 text-xs text-fg-faint">
+        <p className="mt-8 text-xs leading-relaxed text-fg-faint">
           {sso
-            ? "Sign in with a passkey or single sign-on. There are no passwords."
-            : "Driftwatch uses passkeys only. There are no passwords."}
+            ? "There are no passwords: use a passkey or single sign-on."
+            : "There are no passwords: a passkey uses your fingerprint, face or device PIN."}
         </p>
       </div>
     </div>
@@ -63,7 +63,7 @@ function useSso() {
 }
 
 function Unsupported() {
-  return <ErrorNote error="This browser does not support passkeys, or the page is not served over HTTPS." />;
+  return <ErrorNote error="Passkeys don't work here. Use a browser that supports them, and open Driftwatch over HTTPS." />;
 }
 
 export function Login({ status, onSignedIn }: { status: AuthStatus; onSignedIn: () => void }) {
@@ -86,14 +86,13 @@ export function Login({ status, onSignedIn }: { status: AuthStatus; onSignedIn: 
 
   if (status.setupRequired) {
     return (
-      <Shell title="Finish setting up" subtitle="No passkey is registered yet.">
+      <Shell title="Finish setting up" subtitle="Nobody can sign in yet. Create the first passkey to get started.">
         <div className="space-y-3 text-[13px] leading-relaxed text-fg-muted">
-          <p>On the machine running the control server, create a one-time sign-up link:</p>
-          <pre className="overflow-x-auto rounded-md border border-line bg-sunken px-3 py-2.5 font-mono text-xs text-fg">
-            docker exec -it driftwatch driftwatch invite
-          </pre>
-          <p className="text-xs text-fg-faint">
-            Replace <Code>driftwatch</Code> with your container name, then open the printed link in this browser.
+          <p>Run this on the machine with the control server:</p>
+          <CodeBlock filename="Terminal" code="docker exec -it driftwatch driftwatch invite" />
+          <p>
+            Then open the link it prints in this browser. If your container has another name, replace the first{" "}
+            <Code>driftwatch</Code>.
           </p>
         </div>
       </Shell>
@@ -128,7 +127,7 @@ export function Login({ status, onSignedIn }: { status: AuthStatus; onSignedIn: 
               icon={<Fingerprint className="size-4" />}
               disabled={!passkeysSupported()}
             >
-              Sign in with passkey
+              Sign in with a passkey
             </Button>
           </>
         )}
@@ -169,11 +168,11 @@ export function InviteRegister({
 
   return (
     <Shell
-      title={status.oidc ? "Set up sign-in" : "Register a passkey"}
+      title={status.oidc ? "Set up sign-in" : "Create your passkey"}
       subtitle={
         status.oidc
-          ? "This invite link works once. Link your single sign-on account, or create a passkey that stays on this device or in your password manager."
-          : "This invite link works once. The passkey stays on this device or in your password manager."
+          ? "Link your single sign-on account, or create a passkey. This invite link works once."
+          : "It is saved on this device or in your password manager. This invite link works once."
       }
       sso={!!status.oidc}
     >
@@ -195,7 +194,7 @@ export function InviteRegister({
       <form onSubmit={register} className="space-y-4">
         {!passkeysSupported() && <Unsupported />}
         <Field label="Passkey name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus className="[&_input]:h-9" />
+          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus className="[&_input]:h-10" />
         </Field>
         <Button
           type="submit"

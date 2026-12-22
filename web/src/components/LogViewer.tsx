@@ -6,7 +6,7 @@ import { isoTime, logTime, stateColor, tagColor } from "../lib/format";
 import { href } from "../lib/router";
 import { useAppendVirtualizer } from "../lib/virtual";
 import type { ContainerInfo, LogEvent } from "../lib/types";
-import { cx, IconButton, Input, Kbd, Segmented, Select } from "./ui";
+import { Button, cx, IconButton, Input, Kbd, Segmented, Select } from "./ui";
 
 const MAX_LINES = 50_000;
 /** Trim in chunks so the buffer isn't spliced on every batch once full. */
@@ -497,22 +497,24 @@ export const LogViewer = memo(function LogViewer({
   return (
     <div className="flex h-full min-w-0 flex-1 flex-col">
       <header className="shrink-0 border-b border-line">
-        <div className="flex items-center gap-3 px-4 pb-2 pt-3">
+        <div className="flex items-start gap-4 px-5 pb-2 pt-4">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 text-xs text-fg-faint">
-              <span className="truncate">{machineName}</span>
+              <a href={href({ name: "machine", machine: machineId })} className="truncate rounded hover:text-fg hover:underline">
+                {machineName}
+              </a>
               {project && !isProject && (
                 <>
                   <span>/</span>
-                  <a href={href({ name: "project", machine: machineId, project })} className="truncate hover:text-fg">
+                  <a href={href({ name: "project", machine: machineId, project })} className="truncate rounded hover:text-fg hover:underline">
                     {project}
                   </a>
                 </>
               )}
             </div>
-            <div className="mt-0.5 flex min-w-0 items-center gap-2">
+            <div className="mt-1 flex min-w-0 items-center gap-2">
               {single && <span className={cx("size-1.5 shrink-0 rounded-full", stateColor(single.state))} />}
-              <h1 className="truncate text-[15px] font-semibold text-fg">{title}</h1>
+              <h1 className="truncate text-base font-semibold tracking-tight text-fg">{title}</h1>
               {single && <span className="hidden truncate font-mono text-xs text-fg-faint md:inline">{single.image}</span>}
               {multi && <span className="text-xs text-fg-faint">{containers.length} containers</span>}
             </div>
@@ -521,18 +523,21 @@ export const LogViewer = memo(function LogViewer({
         </div>
         {usage}
 
-        <div className="flex flex-wrap items-center gap-1.5 px-4 pb-2.5">
+        <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
           <Input
             ref={filterRef}
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             onKeyDown={(e) => e.key === "Escape" && setFilter("")}
-            placeholder="Filter"
+            placeholder="Filter lines"
+            aria-label="Filter lines"
+            onClear={() => setFilter("")}
             icon={<Search className="size-3.5" />}
             trailing={<Kbd>/</Kbd>}
-            className="w-full min-w-40 max-w-64 flex-1 [&_input]:h-7"
+            className="w-full min-w-40 flex-1 sm:max-w-80 [&_input]:h-8"
           />
           <Segmented
+            className="h-8"
             value={streamFilter}
             onChange={setStreamFilter}
             items={[
@@ -541,25 +546,31 @@ export const LogViewer = memo(function LogViewer({
               { value: "e", label: "stderr" },
             ]}
           />
-          <div className="mx-1 h-4 w-px bg-line" />
-          <IconButton label="Timestamps" active={showTs} onClick={() => setShowTs(!showTs)}>
-            <Clock className="size-3.5" />
-          </IconButton>
-          <IconButton label="Wrap lines" active={wrap} onClick={() => setWrap(!wrap)}>
-            <WrapText className="size-3.5" />
-          </IconButton>
-          <IconButton label={paused ? "Resume" : "Pause"} active={paused} onClick={() => setPaused(!paused)}>
-            {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-          </IconButton>
-          <IconButton label="Clear" onClick={clear}>
-            <Eraser className="size-3.5" />
-          </IconButton>
-          <IconButton label="Download shown lines" onClick={download} disabled={!count}>
-            <Download className="size-3.5" />
-          </IconButton>
-          <label className="ml-auto flex items-center gap-2 text-xs text-fg-faint">
-            History
-            <Select value={tail} onChange={(e) => setTail(Number(e.target.value))} className="w-auto">
+          <Button
+            size="sm"
+            title={paused ? "Show new lines again" : "Stop adding new lines, to read in peace"}
+            icon={paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+            onClick={() => setPaused(!paused)}
+          >
+            {paused ? "Resume" : "Pause"}
+          </Button>
+          <div className="flex items-center gap-0.5">
+            <IconButton label={showTs ? "Hide timestamps" : "Show timestamps"} active={showTs} onClick={() => setShowTs(!showTs)}>
+              <Clock className="size-4" />
+            </IconButton>
+            <IconButton label={wrap ? "Don't wrap long lines" : "Wrap long lines"} active={wrap} onClick={() => setWrap(!wrap)}>
+              <WrapText className="size-4" />
+            </IconButton>
+            <IconButton label="Clear the view" onClick={clear}>
+              <Eraser className="size-4" />
+            </IconButton>
+            <IconButton label="Download the lines shown" onClick={download} disabled={!count}>
+              <Download className="size-4" />
+            </IconButton>
+          </div>
+          <label className="ml-auto flex items-center gap-2 text-xs text-fg-muted" title="How many past lines to load">
+            Load last
+            <Select value={tail} onChange={(e) => setTail(Number(e.target.value))} className="h-8">
               {TAILS.map((t) => (
                 <option key={t} value={t}>
                   {t.toLocaleString()} lines
@@ -570,18 +581,19 @@ export const LogViewer = memo(function LogViewer({
         </div>
 
         {multi && (
-          <div className="flex flex-wrap gap-1 px-3 pb-2.5">
+          <div className="flex flex-wrap gap-1.5 px-5 pb-3">
             {containers.map((c) => {
               const off = hidden.has(c.id);
               const name = names.get(c.id) ?? c.id;
               return (
                 <button
                   key={c.id}
+                  type="button"
                   onClick={() => toggleHidden(c.id)}
                   aria-pressed={!off}
-                  title={off ? "Show this container" : "Hide this container"}
+                  title={off ? `Show lines from ${name}` : `Hide lines from ${name}`}
                   className={cx(
-                    "inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-xs transition-colors duration-75",
+                    "inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors duration-75",
                     off ? "border-line text-fg-faint line-through" : "border-line-strong text-fg hover:bg-hover",
                   )}
                 >
@@ -603,8 +615,20 @@ export const LogViewer = memo(function LogViewer({
           style={{ contain: "strict" }}
         >
           {count === 0 ? (
-            <div className="flex h-full items-center justify-center font-sans text-[13px] text-fg-faint">
-              {conn === "connecting" ? "Connecting…" : filtering ? "No lines match" : "Waiting for log output…"}
+            <div className="flex h-full flex-col items-center justify-center gap-3 font-sans text-[13px] text-fg-muted">
+              {conn === "connecting" ? "Connecting…" : filtering && total > 0 ? "No lines match your filters." : "No log output yet."}
+              {conn !== "connecting" && filtering && total > 0 && (
+                <Button
+                  size="sm"
+                  onClick={() => {
+                    setFilter("");
+                    setStreamFilter("all");
+                    setHidden(new Set());
+                  }}
+                >
+                  Clear filters
+                </Button>
+              )}
             </div>
           ) : (
             <div
@@ -618,11 +642,12 @@ export const LogViewer = memo(function LogViewer({
 
         {(!follow || (paused && pendingCount > 0)) && count > 0 && (
           <button
+            type="button"
             onClick={() => {
               setPaused(false);
               setFollow(true);
             }}
-            className="absolute bottom-4 left-1/2 inline-flex h-8 -translate-x-1/2 animate-rise items-center gap-1.5 rounded-full bg-fg px-3.5 text-xs font-medium text-canvas shadow-md hover:opacity-90"
+            className="absolute bottom-4 left-1/2 inline-flex h-9 -translate-x-1/2 animate-rise items-center gap-1.5 rounded-full bg-fg px-4 text-[13px] font-medium text-canvas shadow-md hover:opacity-90"
           >
             <ArrowDown className="size-3.5" />
             {paused && pendingCount > 0 ? `Resume · ${pendingCount.toLocaleString()} new` : "Jump to latest"}
@@ -630,11 +655,11 @@ export const LogViewer = memo(function LogViewer({
         )}
       </div>
 
-      <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-line px-4 text-[11px] tabular-nums text-fg-faint">
+      <footer className="flex h-8 shrink-0 items-center gap-3 border-t border-line px-5 text-xs tabular-nums text-fg-faint">
         <span>{total.toLocaleString()} lines</span>
         {filtering && <span className="text-fg-muted">{count.toLocaleString()} shown</span>}
-        {total >= MAX_LINES && <span>keeping the latest {MAX_LINES.toLocaleString()}</span>}
-        <span className="ml-auto">{follow ? "Following" : "Scrolled up"}</span>
+        {total >= MAX_LINES && <span>only the latest {MAX_LINES.toLocaleString()} are kept</span>}
+        <span className="ml-auto">{follow ? "Following new lines" : "Not following"}</span>
       </footer>
     </div>
   );
@@ -659,8 +684,8 @@ function ConnStatus({ conn, paused, online }: { conn: Conn; paused: boolean; onl
     text = "Ended";
   }
   return (
-    <span className="flex shrink-0 items-center gap-1.5 text-xs text-fg-muted">
-      <span className={cx("size-1.5 rounded-full", dot)} />
+    <span role="status" className="flex h-7 shrink-0 items-center gap-2 rounded-lg bg-active px-2.5 text-xs font-medium text-fg">
+      <span className={cx("size-2 rounded-full", dot)} />
       {text}
     </span>
   );

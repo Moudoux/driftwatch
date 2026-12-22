@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { bytes, percent, rate } from "../lib/format";
 import type { Machine, UsageBucket, UsageHistory as History } from "../lib/types";
-import { Segmented } from "./ui";
+import { CardTitle, Segmented } from "./ui";
 
 const RANGES = [
-  { value: "3600", label: "1h", seconds: 3600 },
-  { value: "86400", label: "24h", seconds: 86400 },
-  { value: "604800", label: "7d", seconds: 604800 },
+  { value: "3600", label: "Hour", seconds: 3600 },
+  { value: "86400", label: "Day", seconds: 86400 },
+  { value: "604800", label: "Week", seconds: 604800 },
 ] as const;
 type Range = (typeof RANGES)[number]["value"];
 
@@ -48,9 +48,9 @@ export function UsageHistory({ m }: { m: Machine }) {
   let body: React.ReactNode;
   if (error) body = <Note>Couldn't load the history: {error}</Note>;
   else if (!history) body = <Note>Loading…</Note>;
-  else if (history.keepDays === 0) body = <Note>The usage history is off (DRIFTWATCH_USAGE_HISTORY_DAYS=0).</Note>;
+  else if (history.keepDays === 0) body = <Note>Usage history is turned off (DRIFTWATCH_USAGE_HISTORY_DAYS=0).</Note>;
   else if (history.points.length === 0)
-    body = <Note>Nothing recorded yet. A point is taken every minute, the first rates after two.</Note>;
+    body = <Note>Nothing recorded yet. The first values appear in a minute or two.</Note>;
   else {
     const p = history.points;
     const memTotal = p.reduce((t, b) => Math.max(t, b.memTotal ?? 0), 0);
@@ -97,9 +97,12 @@ export function UsageHistory({ m }: { m: Machine }) {
 
   return (
     <div>
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <div className="text-xs text-fg-faint">
-          History{history && history.step > 60 ? `, averaged over ${duration(history.step)}` : ""}
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <div className="flex flex-wrap items-baseline gap-x-2">
+          <CardTitle>History</CardTitle>
+          {history && history.step > 60 && (
+            <span className="text-xs text-fg-faint">{duration(history.step)} averages</span>
+          )}
         </div>
         <Segmented
           value={range}
@@ -263,7 +266,7 @@ function TimeChart({
         <span className="truncate text-xs text-fg-faint">
           {hover !== null
             ? new Date(shown.at * 1000).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" })
-            : "latest"}
+            : "Latest"}
         </span>
       </div>
       {/* The values in text: the legend, and the readout for the hovered time. */}

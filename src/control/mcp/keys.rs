@@ -1,4 +1,4 @@
-//! MCP keys, managed from Settings → MCP under `/api/mcp/keys`.
+//! MCP keys, managed from Settings → MCP access under `/api/mcp/keys`.
 //!
 //! Keys belong to the account, like agents: anyone signed in sees, changes
 //! and revokes all of them. A key is shown once, when it is made; only its

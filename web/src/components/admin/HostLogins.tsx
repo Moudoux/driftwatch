@@ -2,12 +2,13 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../../lib/api";
 import type { HostLogins as Data } from "../../lib/types";
 import { KnownLogins, Logins } from "../HostState";
-import { Card, ErrorNote, SectionHeader, Spinner } from "../ui";
+import { Card, ErrorNote, Loading, Section, Segmented } from "../ui";
 import { useMachines } from "./Scope";
 
 export function HostLogins() {
   const [data, setData] = useState<Data | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [show, setShow] = useState<"all" | "unknown">("all");
   const machines = useMachines();
   const names = useMemo(() => new Map((machines ?? []).map((m) => [m.id, m.name])), [machines]);
   const load = useCallback(() => {
@@ -25,35 +26,49 @@ export function HostLogins() {
     return () => clearInterval(t);
   }, [load]);
 
-  if (!data)
-    return error ? (
-      <ErrorNote error={error} />
-    ) : (
-      <div className="flex justify-center py-12">
-        <Spinner />
-      </div>
-    );
+  if (!data) return <Loading error={error} onRetry={load} />;
+  const unknown = data.logins.filter((l) => !l.known);
   return (
-    <div className="space-y-10">
+    <div className="space-y-12">
       <ErrorNote error={error} />
-      <section className="space-y-4">
-        <SectionHeader
-          title="Approved logins"
-          description="These raise no alert. User, key and address must all match, on that machine."
-        />
+      <Section
+        title="Recent logins"
+        description="Approve the ones you recognize, and an “Unknown login” rule stays quiet about them. Password and console logins can't be approved."
+        actions={
+          data.logins.length > 0 && (
+            <Segmented
+              value={show}
+              onChange={setShow}
+              items={[
+                { value: "all", label: `All (${data.logins.length})` },
+                { value: "unknown", label: `Not approved (${unknown.length})` },
+              ]}
+            />
+          )
+        }
+      >
+        <Card className="overflow-hidden">
+          <Logins
+            key={show}
+            logins={show === "all" ? data.logins : unknown}
+            machines={names}
+            onChanged={load}
+            empty={
+              data.logins.length > 0
+                ? { title: "Nothing to review", text: "Every login seen so far is approved." }
+                : undefined
+            }
+          />
+        </Card>
+      </Section>
+      <Section
+        title="Approved logins"
+        description="A login is only recognized if its user, key and address all match, on that machine."
+      >
         <Card className="overflow-hidden">
           <KnownLogins known={data.known} machines={names} onChanged={load} />
         </Card>
-      </section>
-      <section className="space-y-4">
-        <SectionHeader
-          title="Logins seen"
-          description="SSH and console logins on the machines that have a collector. Nothing is approved by itself, and console and password logins always alert."
-        />
-        <Card className="overflow-hidden">
-          <Logins logins={data.logins} machines={names} onChanged={load} />
-        </Card>
-      </section>
+      </Section>
     </div>
   );
 }

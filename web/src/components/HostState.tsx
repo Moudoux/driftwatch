@@ -1,9 +1,28 @@
-import { Check, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { ShieldAlert, ShieldCheck } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { formatDate, relativeTime } from "../lib/format";
 import type { HostView, KnownLogin, Machine, SeenLogin } from "../lib/types";
-import { Badge, Button, Card, Code, EmptyState, ErrorNote, Field, IconButton, Input, Modal, ModalActions } from "./ui";
+import {
+  Badge,
+  Button,
+  Card,
+  CardTitle,
+  Code,
+  ConfirmDialog,
+  cx,
+  EmptyState,
+  ErrorNote,
+  Field,
+  Footnote,
+  Input,
+  List,
+  ListItem,
+  Modal,
+  ModalActions,
+  Note,
+  toast,
+} from "./ui";
 
 const REFRESH = 15_000;
 
@@ -11,17 +30,17 @@ const REFRESH = 15_000;
 function trouble(h: HostView): string | null {
   switch (h.state) {
     case "ok":
-      return h.stopped ? "The collector has stopped, so this may be out of date and new logins aren't seen." : null;
+      return h.stopped ? "The host collector has stopped. This may be out of date, and new logins aren't noticed." : null;
     case "missing":
-      return "The collector's state file isn't there.";
+      return "The host collector's state file is missing.";
     case "invalid":
-      return `The collector's state file can't be used: ${h.reason ?? "unknown reason"}.`;
+      return `The host collector's state file can't be read: ${h.reason ?? "unknown reason"}.`;
     case "oldAgent":
-      return "This agent is from before host alerts. Update its image.";
+      return "This agent is too old to report on its host. Update its image.";
     case "failed":
-      return "The agent didn't answer for the host's state.";
+      return "The agent didn't report on its host.";
     case "notSetUp":
-      return h.expected ? "Host data was set up here before, but no longer is." : null;
+      return h.expected ? "The host collector was set up here before, but isn't anymore." : null;
     default:
       return null;
   }
@@ -31,7 +50,7 @@ function Item({ label, bad, children }: { label: string; bad?: boolean; children
   return (
     <div className="min-w-0">
       <dt className="text-xs text-fg-faint">{label}</dt>
-      <dd className={`mt-0.5 break-words text-[13px] ${bad ? "text-warn" : "text-fg"}`}>{children}</dd>
+      <dd className={`mt-1 break-words text-[13px] ${bad ? "text-warn" : "text-fg"}`}>{children}</dd>
     </div>
   );
 }
@@ -60,33 +79,36 @@ export function HostState({ m }: { m: Machine }) {
   if (host.state === "offline" && host.logins.length === 0) return null;
   if (host.state === "notSetUp" && !host.expected)
     return (
-      <p className="px-1 text-xs text-fg-faint">
-        Logins, updates and failed services aren't watched here: <Code>DRIFTWATCH_HOST_STATE</Code> isn't set.
-      </p>
+      <Footnote>
+        Logins, updates and failed services aren't watched on this machine. To set that up, see “Host alerts” in the
+        README (<Code>DRIFTWATCH_HOST_STATE</Code>).
+      </Footnote>
     );
 
   const why = trouble(host);
   const s = host.data?.status;
   const restart = s?.restartNeeded;
-  const unknown = <span className="text-fg-faint">not known</span>;
+  const unknown = <span className="text-fg-faint">Unknown</span>;
   return (
     <>
       <Card className="divide-y divide-line">
         <div className="space-y-4 px-5 py-4">
-          <h2 className="text-[13px] font-medium text-fg">Host</h2>
+          <CardTitle>Host</CardTitle>
           {why && (
-            <div className="flex flex-wrap items-center gap-3 text-[13px] text-warn">
-              <span className="min-w-0 flex-1">{why}</span>
+            <Note tone="warn">
+              {why}
               {host.expected && host.state !== "ok" && host.state !== "failed" && (
-                <Button size="sm" onClick={() => setForgetting(true)}>
-                  Stop expecting it
-                </Button>
+                <div className="mt-2.5">
+                  <Button size="sm" onClick={() => setForgetting(true)}>
+                    I removed it on purpose
+                  </Button>
+                </div>
               )}
-            </div>
+            </Note>
           )}
           <ErrorNote error={error} />
           {host.data && s && (
-            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-3 xl:grid-cols-5">
               <Item label="Restart" bad={!!restart}>
                 {restart === null
                   ? unknown
@@ -121,97 +143,104 @@ export function HostState({ m }: { m: Machine }) {
             </dl>
           )}
         </div>
-        <Logins logins={host.logins} onChanged={load} />
+        <div>
+          <div className="px-5 pt-4">
+            <CardTitle>Logins</CardTitle>
+          </div>
+          <Logins logins={host.logins} onChanged={load} />
+        </div>
       </Card>
       {forgetting && (
-        <Modal
-          open
+        <ConfirmDialog
+          title={`Stop watching for ${m.name}'s collector?`}
+          description="Use this if you removed the host collector. You won't be warned that it's missing anymore. Logins and approvals are kept, and watching resumes if the collector comes back."
+          action="Stop watching"
+          danger={false}
           onClose={() => setForgetting(false)}
-          title={`Stop expecting host data from ${m.name}?`}
-          description="For when you removed its collector. You aren't warned that it is missing any more. The logins and approvals stay, and it starts again by itself if the data comes back."
-        >
-          <ModalActions>
-            <Button variant="ghost" onClick={() => setForgetting(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              onClick={async () => {
-                setForgetting(false);
-                try {
-                  await api.forgetHost(m.id);
-                  load();
-                } catch (e) {
-                  setError((e as Error).message);
-                }
-              }}
-            >
-              Stop expecting it
-            </Button>
-          </ModalActions>
-        </Modal>
+          onConfirm={async () => {
+            await api.forgetHost(m.id);
+            load();
+          }}
+        />
       )}
     </>
   );
 }
+
+const LOGINS_PAGE = 6;
 
 /** Logins seen, each once per user, key and address, with a button to approve. */
 export function Logins({
   logins,
   machines,
   onChanged,
+  empty = { title: "No logins yet", text: "SSH and console logins show up here." },
 }: {
   logins: SeenLogin[];
   /** Names to show, where the list covers several machines. */
   machines?: Map<string, string>;
   onChanged: () => void;
+  /** What to say when there are none. */
+  empty?: { title: string; text: string };
 }) {
   const [approving, setApproving] = useState<SeenLogin | null>(null);
+  const [shown, setShown] = useState(LOGINS_PAGE);
   if (logins.length === 0)
     return (
-      <EmptyState icon={<ShieldCheck className="size-5" />} title="No logins seen yet">
-        SSH and console logins show up here.
+      <EmptyState icon={<ShieldCheck className="size-5" />} title={empty.title}>
+        {empty.text}
       </EmptyState>
     );
   return (
     <>
-      <ul className="max-h-[32rem] divide-y divide-line overflow-y-auto">
-        {logins.map((l) => {
-          const { login } = l;
-          const Icon = l.known ? ShieldCheck : ShieldAlert;
-          return (
-            <li key={login.id} className="flex items-center gap-4 px-5 py-3">
-              <Icon className={`size-4 shrink-0 ${l.known ? "text-ok" : "text-warn"}`} />
-              <div className="min-w-0 flex-1">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-fg">
-                  <span className="break-all font-medium">{login.user || "(no user)"}</span>
-                  <span className="break-all text-fg-muted">
-                    {login.kind === "console" ? `console ${login.source}` : login.source || "(no address)"}
+      <div>
+        <List>
+          {logins.slice(0, shown).map((l) => {
+            const { login } = l;
+            const Icon = l.known ? ShieldCheck : ShieldAlert;
+            return (
+              <ListItem
+                key={login.id}
+                icon={<Icon className={cx("size-4", l.known ? "text-ok" : "text-warn")} />}
+                title={login.user || "No user name"}
+                badges={machines && <Badge>{machines.get(login.machine) ?? login.machine}</Badge>}
+                actions={
+                  l.known ? (
+                    <Badge tone="ok">Approved</Badge>
+                  ) : l.approvable ? (
+                    <Button size="sm" onClick={() => setApproving(l)}>
+                      Approve
+                    </Button>
+                  ) : (
+                    <span className="text-xs text-fg-faint" title="Only SSH logins with a key can be approved.">
+                      Can't be approved
+                    </span>
+                  )
+                }
+              >
+                <span className="block break-words">
+                  {login.kind === "console" ? `On the console (${login.source})` : `From ${login.source || "an unknown address"}`}
+                  {" · "}
+                  <span title={`First seen ${formatDate(login.firstAt)}, last ${formatDate(login.lastAt)}`}>
+                    {relativeTime(login.lastAt)}
+                    {login.count > 1 && `, ${login.count} times in total`}
                   </span>
-                  {machines && <Badge>{machines.get(login.machine) ?? login.machine}</Badge>}
-                </div>
-                <div className="mt-0.5 break-all font-mono text-xs text-fg-faint">
-                  {login.key || login.method || "no key"}
-                </div>
-                <div className="mt-0.5 text-xs text-fg-faint" title={`First ${formatDate(login.firstAt)}`}>
-                  Last {relativeTime(login.lastAt)}, {login.count === 1 ? "once" : `${login.count} times`}
-                </div>
-              </div>
-              {l.known ? (
-                <Badge tone="ok">Approved</Badge>
-              ) : l.approvable ? (
-                <Button size="sm" icon={<Check className="size-3.5" />} onClick={() => setApproving(l)}>
-                  Approve
-                </Button>
-              ) : (
-                <span className="text-xs text-fg-faint" title="Only SSH logins with a key can be approved.">
-                  Always alerts
                 </span>
-              )}
-            </li>
-          );
-        })}
-      </ul>
+                <span className="block break-all text-fg-faint">
+                  {login.key ? <span className="font-mono">{login.key}</span> : login.method ? `Signed in with ${login.method}` : "Without a key"}
+                </span>
+              </ListItem>
+            );
+          })}
+        </List>
+        {logins.length > shown && (
+          <div className="border-t border-line p-2">
+            <Button variant="ghost" size="sm" className="w-full" onClick={() => setShown(logins.length)}>
+              Show all {logins.length}
+            </Button>
+          </div>
+        )}
+      </div>
       {approving && (
         <ApproveDialog
           key={approving.login.id}
@@ -220,6 +249,7 @@ export function Logins({
           onClose={() => setApproving(null)}
           onDone={() => {
             setApproving(null);
+            toast("Login approved");
             onChanged();
           }}
         />
@@ -248,7 +278,7 @@ function ApproveDialog({
       onClose={onClose}
       persistent={source !== login.source}
       title={`Approve ${login.user}${machine ? ` on ${machine}` : ""}?`}
-      description="Logins with this user, this key and this address are silent from now on. All three must match."
+      description="You won't be alerted about this login anymore. It only counts if the user, key and address all match."
     >
       <form
         className="space-y-5"
@@ -269,8 +299,8 @@ function ApproveDialog({
           <div className="break-all font-mono text-xs text-fg">{login.key}</div>
         </Field>
         <Field
-          label="From"
-          hint="This address, or a range that holds it, such as 192.168.1.0/24. A wider range means that a stolen key raises no alert from anywhere in it."
+          label="Address or range"
+          hint="You can use a range that includes this address, such as 192.168.1.0/24. Keep it small: with a stolen key, anyone in the range could log in without an alert."
         >
           <Input className="[&_input]:font-mono" value={source} spellCheck={false} onChange={(e) => setSource(e.target.value)} />
         </Field>
@@ -280,7 +310,7 @@ function ApproveDialog({
             Cancel
           </Button>
           <Button type="submit" variant="primary" loading={saving} disabled={!source.trim()}>
-            Approve
+            Approve login
           </Button>
         </ModalActions>
       </form>
@@ -297,46 +327,48 @@ export function KnownLogins({
   machines: Map<string, string>;
   onChanged: () => void;
 }) {
-  const [error, setError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<KnownLogin | null>(null);
   if (known.length === 0)
     return (
       <EmptyState icon={<ShieldCheck className="size-5" />} title="No approved logins">
-        Until you approve one, every login alerts.
+        Logins you approve above are listed here.
       </EmptyState>
     );
   return (
     <>
-      <ErrorNote error={error} />
-      <ul className="divide-y divide-line">
+      <List>
         {known.map((k) => (
-          <li key={k.id} className="flex items-center gap-4 px-5 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-fg">
-                <span className="break-all font-medium">{k.user}</span>
-                <span className="break-all text-fg-muted">{k.source.replace(/\/(32|128)$/, "")}</span>
-                <Badge>{machines.get(k.machine) ?? k.machine}</Badge>
-              </div>
-              <div className="mt-0.5 break-all font-mono text-xs text-fg-faint">{k.key}</div>
-              <div className="mt-0.5 text-xs text-fg-faint">Approved {formatDate(k.createdAt)}</div>
-            </div>
-            <IconButton
-              label="Remove approval"
-              className="hover:!text-bad"
-              onClick={async () => {
-                setError(null);
-                try {
-                  await api.removeKnownLogin(k.id);
-                } catch (e) {
-                  setError((e as Error).message);
-                }
-                onChanged();
-              }}
-            >
-              <Trash2 className="size-3.5" />
-            </IconButton>
-          </li>
+          <ListItem
+            key={k.id}
+            icon={<ShieldCheck className="size-4 text-ok" />}
+            title={k.user}
+            badges={<Badge>{machines.get(k.machine) ?? k.machine}</Badge>}
+            actions={
+              <Button size="sm" variant="ghost" onClick={() => setRemoving(k)}>
+                Remove
+              </Button>
+            }
+          >
+            <span className="block break-words">
+              From {k.source.replace(/\/(32|128)$/, "")} · approved {formatDate(k.createdAt)}
+            </span>
+            <span className="block break-all font-mono text-fg-faint">{k.key}</span>
+          </ListItem>
         ))}
-      </ul>
+      </List>
+      {removing && (
+        <ConfirmDialog
+          title={`Remove the approval for ${removing.user}?`}
+          description="This doesn't block the login. It only counts as unknown again."
+          action="Remove approval"
+          onClose={() => setRemoving(null)}
+          onConfirm={async () => {
+            await api.removeKnownLogin(removing.id);
+            toast("Approval removed");
+            onChanged();
+          }}
+        />
+      )}
     </>
   );
 }

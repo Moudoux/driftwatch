@@ -4,7 +4,7 @@
 //! - Transport: MCP's Streamable HTTP, stateless. Each `POST /mcp` carries
 //!   one JSON-RPC message (or a batch) and gets a plain JSON answer; there
 //!   are no sessions and no server-initiated stream, so `GET` is 405.
-//! - Auth: `Authorization: Bearer dwmcp_…`, a key made under Settings → MCP.
+//! - Auth: `Authorization: Bearer dwmcp_…`, a key made under Settings → MCP access.
 //!   Only its SHA-256 is stored, every key expires, and each has its own
 //!   [`keys::Permissions`]. Cookies are never read here, so a web page can't
 //!   make a signed-in browser call it.

@@ -28,7 +28,7 @@ function Meter({ label, value }: { label: string; value: number | null }) {
       aria-valuemax={100}
       aria-valuenow={Math.round(v)}
       aria-valuetext={value === null ? "unknown" : percent(value)}
-      className="relative h-1 overflow-hidden rounded-full"
+      className="relative h-1.5 overflow-hidden rounded-full"
     >
       <div className={cx("absolute inset-0 opacity-15", tone)} />
       <div className={cx("absolute inset-y-0 left-0 rounded-full", tone)} style={{ width: `${v}%` }} />
@@ -51,7 +51,7 @@ function Cell({
 }) {
   return (
     <div className="min-w-0" title={title}>
-      <div className="text-xs text-fg-faint">{label}</div>
+      <div className="text-xs text-fg-muted">{label}</div>
       <div className="mt-0.5 truncate text-[15px] font-semibold tabular-nums tracking-tight text-fg">{value}</div>
       {meter !== undefined && (
         <div className="my-1.5">
@@ -85,7 +85,7 @@ const share = (a: { used: number; total: number } | null | undefined) =>
 /** CPU, memory, disk, network and uptime of a machine. */
 export function HostUsage({ m }: { m: Machine }) {
   const s = m.stats;
-  if (m.statsError) return <div className="text-xs text-fg-muted">No usage: {m.statsError}</div>;
+  if (m.statsError) return <div className="text-xs text-fg-muted">Usage isn't available: {m.statsError}</div>;
   // What df shows: reserved blocks count as neither used nor available.
   const disk = s?.disk ?? null;
   const diskShare = disk ? share({ used: disk.used, total: disk.used + disk.available }) : null;
@@ -112,7 +112,7 @@ export function HostUsage({ m }: { m: Machine }) {
       />
       <div className="order-last col-span-2 min-w-0 sm:order-none">
         {s && !s.net ? (
-          <Cell label="Network" value="–" detail="Needs the host’s /sys mounts, see the README" />
+          <Cell label="Network" value="–" detail="Needs the /sys mounts, see the README" />
         ) : (
           <Cell
             label="Network"
@@ -163,7 +163,7 @@ export function ContainersUsage({ m, containers }: { m: Machine; containers: Con
     items.push(["Disk", bytes(sum(sizes.map((s) => s.written))), "Written inside the container, without volumes and the image"]);
   if (only) items.push(["Up", uptime(only.startedAt)]);
   return (
-    <div className="flex flex-wrap gap-x-4 gap-y-1 px-4 pb-2.5 text-xs tabular-nums">
+    <div className="flex flex-wrap gap-x-5 gap-y-1 px-5 pb-3 text-xs tabular-nums">
       {items.map(([label, value, title]) => (
         <span key={label} title={title} className="whitespace-nowrap text-fg-muted">
           <span className="text-fg-faint">{label}</span> {value}

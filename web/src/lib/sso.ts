@@ -11,10 +11,10 @@ export async function startSso(mode: "login" | "link" | "invite", invite?: strin
 
 const MESSAGES: Record<string, string> = {
   not_linked:
-    "This single sign-on account isn't linked to Driftwatch. Sign in with a passkey and link it under Settings → Sign-in, or open an invite link.",
-  expired: "The single sign-on attempt expired or was started in another browser. Please try again.",
-  state: "The provider's response didn't match this browser's sign-in attempt. Please try again.",
-  provider: "The provider didn't complete the sign-in (it was cancelled or denied).",
+    "This single sign-on account isn't linked to Driftwatch. Sign in with a passkey and link it under Settings → Sign-in, or use an invite link.",
+  expired: "The sign-in took too long or was started in another browser. Please try again.",
+  state: "The provider's answer didn't match this sign-in. Please try again.",
+  provider: "The sign-in was cancelled or denied at your provider.",
   failed: "Single sign-on failed. The control server's log has the details.",
   invite: "This invite link was already used or has expired.",
   groups: "Your single sign-on account isn't in a group that is allowed to use Driftwatch.",

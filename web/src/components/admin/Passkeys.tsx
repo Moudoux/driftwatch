@@ -1,4 +1,4 @@
-import { Fingerprint, KeyRound, Link2, Pencil, Trash2 } from "lucide-react";
+import { Fingerprint, Link2, Pencil, Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
@@ -10,14 +10,20 @@ import {
   Card,
   Code,
   CodeBlock,
+  ConfirmDialog,
+  EmptyState,
   ErrorNote,
   Field,
-  IconButton,
+  Footnote,
   Input,
+  List,
+  ListItem,
+  Loading,
+  Menu,
   Modal,
   ModalActions,
-  SectionHeader,
-  Spinner,
+  Section,
+  toast,
 } from "../ui";
 
 export function Passkeys() {
@@ -31,129 +37,130 @@ export function Passkeys() {
   const load = useCallback(() => {
     api
       .passkeys()
-      .then(setKeys)
+      .then((k) => {
+        setKeys(k);
+        setError(null);
+      })
       .catch((e) => setError(e.message));
   }, []);
   useEffect(load, [load]);
 
-  const remove = async (p: Passkey) => {
-    try {
-      await api.deletePasskey(p.id);
-      load();
-    } catch (e) {
-      setError((e as Error).message);
-    }
-    setDeleting(null);
-  };
+  if (!keys) return <Loading error={error} onRetry={load} />;
 
   return (
-    <div className="space-y-4">
-      <SectionHeader
+    <>
+      <Section
         title="Passkeys"
-        description="Every passkey here can sign in. There are no passwords."
+        description="Everyone who signs in shares the same view and settings."
         actions={
           <>
             <Button
-              icon={<Link2 className="size-3.5" />}
+              icon={<Link2 className="size-4" />}
               onClick={async () => {
                 try {
                   setInvite(await api.createInvite());
                 } catch (e) {
-                  setError((e as Error).message);
+                  toast((e as Error).message, true);
                 }
               }}
             >
-              Invite device
+              Invite a device
             </Button>
-            <Button variant="primary" icon={<Fingerprint className="size-3.5" />} onClick={() => setAdding(true)}>
-              Add passkey here
+            <Button variant="primary" icon={<Plus className="size-4" />} onClick={() => setAdding(true)}>
+              Add passkey
             </Button>
           </>
         }
-      />
-      <ErrorNote error={error} />
-
-      <Card className="overflow-hidden">
-        {keys === null ? (
-          <div className="flex justify-center py-12">
-            <Spinner />
-          </div>
-        ) : (
-          <ul className="divide-y divide-line">
-            {keys.map((p) => (
-              <li key={p.id} className="flex items-center gap-3 px-5 py-3.5">
-                <KeyRound className="size-4 shrink-0 text-fg-faint" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate text-[13px] font-medium text-fg">{p.name}</span>
-                    {p.current && <Badge tone="accent">This session</Badge>}
-                  </div>
-                  <div className="mt-0.5 text-xs text-fg-faint">
-                    Added {formatDate(p.createdAt)} · last used {relativeTime(p.lastUsedAt)}
-                  </div>
-                </div>
-                <IconButton label="Rename" onClick={() => setRenaming(p)}>
-                  <Pencil className="size-3.5" />
-                </IconButton>
-                <IconButton
-                  label={keys.length <= 1 ? "You cannot delete your last passkey" : "Delete"}
-                  onClick={() => setDeleting(p)}
-                  disabled={keys.length <= 1}
-                  className="hover:!text-bad"
+      >
+        <ErrorNote error={error} />
+        <Card className="overflow-hidden">
+          {keys.length === 0 ? (
+            <EmptyState icon={<Fingerprint className="size-5" />} title="No passkeys yet">
+              Add one to sign in with your fingerprint, face or device PIN.
+            </EmptyState>
+          ) : (
+            <List>
+              {keys.map((p) => (
+                <ListItem
+                  key={p.id}
+                  icon={<Fingerprint className="size-4" />}
+                  title={p.name}
+                  badges={p.current && <Badge tone="accent">This session</Badge>}
+                  actions={
+                    <Menu
+                      items={[
+                        { label: "Rename", icon: <Pencil className="size-3.5" />, onSelect: () => setRenaming(p) },
+                        {
+                          label: "Delete",
+                          icon: <Trash2 className="size-3.5" />,
+                          danger: true,
+                          disabled: keys.length <= 1,
+                          hint: keys.length <= 1 ? "You can't delete your last passkey." : undefined,
+                          onSelect: () => setDeleting(p),
+                        },
+                      ]}
+                    />
+                  }
                 >
-                  <Trash2 className="size-3.5" />
-                </IconButton>
-              </li>
-            ))}
-          </ul>
-        )}
-      </Card>
+                  Added {formatDate(p.createdAt)} ·{" "}
+                  {p.lastUsedAt ? `last used ${relativeTime(p.lastUsedAt)}` : "never used"}
+                </ListItem>
+              ))}
+            </List>
+          )}
+        </Card>
+        <Footnote>
+          Locked out? Run <Code>docker exec -it driftwatch driftwatch invite</Code> on the control server to get a
+          one-time sign-up link.
+        </Footnote>
+      </Section>
 
-      <p className="text-xs leading-relaxed text-fg-faint">
-        Locked out? Run <Code>docker exec -it driftwatch driftwatch invite</Code> on the control machine for a one-time
-        registration link.
-      </p>
-
-      <AddPasskey open={adding} onClose={() => setAdding(false)} onAdded={load} />
+      {adding && <AddPasskey onClose={() => setAdding(false)} onAdded={load} />}
       {renaming && <Rename passkey={renaming} onClose={() => setRenaming(null)} onDone={load} />}
       {deleting && (
-        <Modal
-          open
+        <ConfirmDialog
+          title={`Delete “${deleting.name}”?`}
+          description="Devices signed in with this passkey are signed out, and can't use it again."
+          action="Delete passkey"
           onClose={() => setDeleting(null)}
-          title={`Delete "${deleting.name}"?`}
-          description="Devices using this passkey are signed out and can't sign in with it again."
-        >
-          <ModalActions>
-            <Button variant="ghost" onClick={() => setDeleting(null)}>
-              Cancel
-            </Button>
-            <Button variant="danger" icon={<Trash2 className="size-3.5" />} onClick={() => remove(deleting)}>
-              Delete passkey
-            </Button>
-          </ModalActions>
-        </Modal>
+          onConfirm={async () => {
+            await api.deletePasskey(deleting.id);
+            toast("Passkey deleted");
+            load();
+          }}
+        />
       )}
       {invite && (
         <Modal
           open
-          onClose={() => setInvite(null)}
-          title="Invite another device"
-          description={`Open this link on the other device. It works once and expires at ${new Date(invite.expiresAt * 1000).toLocaleTimeString()}.`}
           wide
+          onClose={() => setInvite(null)}
+          title="Invite a device"
+          description={`Open this link on the other device to set up sign-in there. It works once, until ${new Date(invite.expiresAt * 1000).toLocaleTimeString(undefined, { timeStyle: "short" })}.`}
         >
-          <CodeBlock filename="invite link" code={invite.url} />
+          <CodeBlock filename="Invite link" code={invite.url} />
+          <ModalActions>
+            <Button variant="primary" onClick={() => setInvite(null)}>
+              Done
+            </Button>
+          </ModalActions>
         </Modal>
       )}
-    </div>
+    </>
   );
 }
 
-function AddPasskey({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: () => void }) {
+function AddPasskey({ onClose, onAdded }: { onClose: () => void; onAdded: () => void }) {
   const [name, setName] = useState(guessDeviceName);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
-    <Modal open={open} onClose={onClose} title="Add a passkey on this device">
+    <Modal
+      open
+      onClose={onClose}
+      title="Add a passkey"
+      description="It is saved on this device or in your password manager. To add another device, invite it instead."
+    >
       <form
         className="space-y-4"
         onSubmit={async (e) => {
@@ -162,6 +169,7 @@ function AddPasskey({ open, onClose, onAdded }: { open: boolean; onClose: () => 
           setError(null);
           try {
             await registerPasskey(name);
+            toast("Passkey added");
             onAdded();
             onClose();
           } catch (err) {
@@ -171,7 +179,7 @@ function AddPasskey({ open, onClose, onAdded }: { open: boolean; onClose: () => 
           }
         }}
       >
-        <Field label="Name">
+        <Field label="Name" hint="So you can tell your passkeys apart.">
           <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus />
         </Field>
         <ErrorNote error={error} />
@@ -199,6 +207,7 @@ function Rename({ passkey, onClose, onDone }: { passkey: Passkey; onClose: () =>
           e.preventDefault();
           try {
             await api.renamePasskey(passkey.id, name);
+            toast("Passkey renamed");
             onDone();
             onClose();
           } catch (err) {
@@ -206,14 +215,16 @@ function Rename({ passkey, onClose, onDone }: { passkey: Passkey; onClose: () =>
           }
         }}
       >
-        <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus />
+        <Field label="Name">
+          <Input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} autoFocus />
+        </Field>
         <ErrorNote error={error} />
         <ModalActions>
           <Button type="button" variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" variant="primary">
-            Save
+          <Button type="submit" variant="primary" disabled={!name.trim()}>
+            Save changes
           </Button>
         </ModalActions>
       </form>
