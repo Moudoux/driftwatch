@@ -263,8 +263,8 @@ deploy/            example compose files
 
 ## CI
 
-- **CI** (`.github/workflows/ci.yml`): UI typecheck and build, `cargo fmt`, `clippy -D warnings`, tests, and `cargo audit -D warnings` (`scripts/audit.sh`).
-- **Build & publish** (`.github/workflows/release.yml`): multi-arch image to GHCR on every push to `main` (`latest`, `sha-…`) and on `v*` tags (semver tags). Tags also create a GitHub release with `driftwatch-linux-amd64` / `-arm64` binaries. The Rust code is cross-compiled on the runner, so the arm64 build needs no emulation.
+- **CI** (`.github/workflows/ci.yml`): UI typecheck and build, `cargo fmt`, `clippy -D warnings`, tests, and `cargo audit -D warnings` (`scripts/audit.sh`). Runs on pull requests, and as the first step of the workflow below.
+- **Build & publish** (`.github/workflows/release.yml`): once the tests pass, multi-arch image to GHCR on every push to `main` (`latest`, `sha-…`) and on `v*` tags (semver tags). Tags also create a GitHub release with `driftwatch-linux-amd64` / `-arm64` binaries. The Rust code is cross-compiled on the runner, so the arm64 build needs no emulation. A push to `main` then triggers the deploy to my own control server; agents are updated by hand.
 
 ## License
 

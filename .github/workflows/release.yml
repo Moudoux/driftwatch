@@ -1,8 +1,8 @@
 name: Build & publish
 
-# Builds the multi-arch image (linux/amd64 + linux/arm64) and pushes it to
-# GHCR on every push to main and on version tags. Tags also get a GitHub
-# release with standalone binaries.
+# Runs the tests (ci.yml), then builds the multi-arch image (linux/amd64 +
+# linux/arm64) and pushes it to GHCR on every push to main and on version tags.
+# Tags also get a GitHub release with standalone binaries.
 
 on:
   push:
@@ -19,7 +19,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  tests:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
   image:
+    needs: [tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,3 +89,16 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # Has my Raspberry Pi run the new image: a workflow in system-config looks it up by its commit,
+  # checks it and pins it. BUMP_TOKEN can only trigger workflows there. Skipped in forks.
+  deploy:
+    name: Deploy
+    needs: [tests, image]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'Moudoux/driftwatch'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: gh workflow run bump-image.yml -R Moudoux/system-config --ref master -f app=driftwatch -f commit="$GITHUB_SHA"

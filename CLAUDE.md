@@ -87,4 +87,4 @@ Stop test processes by PID: `pkill -f target/release/driftwatch` also matches th
 ## Repo conventions
 
 - GitHub: public `Moudoux/driftwatch`. Commit with the repo-local noreply email that is already configured (`git config user.email`).
-- CI: `.github/workflows/ci.yml` (UI build, fmt, clippy, tests, `cargo audit` with a pinned cargo-audit); `release.yml` builds and pushes the amd64+arm64 image on `main` and `v*` tags (tags also attach binaries to a release).
+- CI: `.github/workflows/ci.yml` (UI build, fmt, clippy, tests, `cargo audit` with a pinned cargo-audit), on pull requests and called by `release.yml`, which then builds and pushes the amd64+arm64 image on `main` and `v*` tags (tags also attach binaries to a release). A push to `main` then triggers system-config's `bump-image.yml`, which deploys the image to the Pi's control server; agents are updated by hand.
