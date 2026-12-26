@@ -32,6 +32,10 @@ use crate::pki::{self, Ca};
 use db::Db;
 use machines::{Machine, Registry};
 
+/// How long open requests get to finish when the server stops: less than the
+/// 10 seconds after which Docker kills it.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
 pub struct AppState {
     pub cfg: ControlConfig,
     pub db: Db,
@@ -285,9 +289,21 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
         cfg.http_listen,
         public.origin
     );
-    axum::serve(listener, app)
-        .with_graceful_shutdown(crate::shutdown_signal())
-        .await?;
+    let (stop, mut stopping) = tokio::sync::watch::channel(());
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        crate::shutdown_signal().await;
+        stop.send_replace(());
+    });
+    tokio::select! {
+        r = server => r?,
+        // An open UI's event streams never end by themselves.
+        _ = async {
+            if stopping.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => {}
+    }
     Ok(())
 }
 
