@@ -13,6 +13,11 @@
 //!   machine, restarted from the last line seen when that set or the rules
 //!   change. After a notification, further matches of a rule in the same
 //!   container are counted during its quiet time and sent as one.
+//! - **Upgrades**: replacing a container makes its neighbours log errors (a
+//!   proxy that can't reach it). A rule that is quiet during upgrades holds
+//!   each match for [`HOLD_SECS`], and leaves it out if another container on
+//!   the machine was replaced around the time of the line. What the replaced
+//!   container itself logs always counts.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,6 +41,23 @@ use crate::model::{ContainerInfo, LogEvent, StreamKind};
 /// again, so a restart loop doesn't say "running again" between crashes.
 const STABLE_SECS: u64 = 60;
 const MAX_LINE: usize = 2000;
+
+/// How long a match waits for the polls to show an upgrade.
+const HOLD_SECS: i64 = 90;
+/// ... of which one must have reached the machine this long after the match,
+const HOLD_POLL_SECS: i64 = 60;
+/// unless it has waited this long.
+const HOLD_MAX_SECS: i64 = 300;
+/// Matches this close together are held as one, which bounds what a busy
+/// log can keep in memory.
+const HOLD_STEP: i64 = 5;
+/// An upgrade explains lines from this long before the new container was
+/// created (`compose down` first) to this long after: compose creates it, then
+/// stops the old one, then starts it. Both times are the machine's own.
+const UPGRADE_BEFORE_SECS: i64 = 30;
+const UPGRADE_AFTER_SECS: i64 = 90;
+/// How long a container that is gone, or an upgrade, is remembered.
+const REMEMBER_SECS: i64 = 600;
 
 /// What a container looked like at one poll.
 #[derive(Debug, Clone)]
@@ -120,6 +142,67 @@ struct MachineState {
     containers: HashMap<String, Snap>,
     /// As the last poll that reached it listed them.
     listed: Vec<ContainerInfo>,
+    /// When a poll last reached it.
+    seen: i64,
+    /// The id behind each name and when it was last listed. Kept a while
+    /// after it is gone, for a poll between the old container and the new.
+    ids: HashMap<String, (String, i64)>,
+    upgrades: Vec<Upgrade>,
+}
+
+/// A container that was replaced by a new one of the same name.
+struct Upgrade {
+    name: String,
+    /// When the new one was created, by the machine's clock.
+    created: i64,
+    noticed: i64,
+}
+
+impl MachineState {
+    fn note_upgrades(&mut self, containers: &[ContainerInfo], now: i64) {
+        self.seen = now;
+        for c in containers {
+            let was = self.ids.insert(c.name.clone(), (c.id.clone(), now));
+            if was.is_some_and(|(id, _)| id != c.id) {
+                self.upgrades.push(Upgrade {
+                    name: c.name.clone(),
+                    created: c.created,
+                    noticed: now,
+                });
+            }
+        }
+        self.ids.retain(|_, (_, at)| now - *at < REMEMBER_SECS);
+        self.upgrades.retain(|u| now - u.noticed < REMEMBER_SECS);
+    }
+
+    /// The upgrade of another container that explains a line `container`
+    /// logged at `t`, unless it was itself being upgraded.
+    fn upgrade_behind(&self, container: &str, t: i64) -> Option<&str> {
+        let near = || {
+            self.upgrades.iter().filter(move |u| {
+                (u.created - UPGRADE_BEFORE_SECS..=u.created + UPGRADE_AFTER_SECS).contains(&t)
+            })
+        };
+        if near().any(|u| u.name == container) {
+            return None;
+        }
+        near().next().map(|u| u.name.as_str())
+    }
+}
+
+/// (rule, machine, container)
+type AlertKey = (i64, String, String);
+
+/// Matches that wait to see whether an upgrade explains them.
+struct Held {
+    /// When the first arrived here, and when it was logged (by the machine's
+    /// clock).
+    at: i64,
+    t: i64,
+    count: u64,
+    first: String,
+    /// The last, if there is more than one.
+    last: Option<String>,
 }
 
 /// A log line that matched a rule.
@@ -129,6 +212,8 @@ pub struct Hit {
     machine: String,
     container: String,
     stream: StreamKind,
+    /// When it was logged, in microseconds.
+    t: i64,
     line: String,
 }
 
@@ -160,8 +245,9 @@ pub struct Engine {
     hits: mpsc::UnboundedSender<Hit>,
     machines: HashMap<String, MachineState>,
     /// (rule, machine, container) told about and not well again since.
-    container_alerts: HashSet<(i64, String, String)>,
-    throttles: HashMap<(i64, String, String), Throttle>,
+    container_alerts: HashSet<AlertKey>,
+    throttles: HashMap<AlertKey, Throttle>,
+    held: HashMap<AlertKey, Vec<Held>>,
     watchers: HashMap<String, Watcher>,
     /// When the last host state that was handled had been read.
     host_read: HashMap<String, std::time::Instant>,
@@ -183,6 +269,7 @@ impl Engine {
             machines: HashMap::new(),
             container_alerts: HashSet::new(),
             throttles: HashMap::new(),
+            held: HashMap::new(),
             watchers: HashMap::new(),
             host_read: HashMap::new(),
         };
@@ -239,6 +326,9 @@ impl Engine {
                 alerted: HashSet::new(),
                 containers: HashMap::new(),
                 listed: Vec::new(),
+                seen: 0,
+                ids: HashMap::new(),
+                upgrades: Vec::new(),
             });
         st.machine = o.machine.clone();
         st.online = o.online;
@@ -305,6 +395,7 @@ impl Engine {
         }
 
         if o.online {
+            st.note_upgrades(&o.containers, now);
             let mut next = HashMap::new();
             for c in &o.containers {
                 let snap = Snap::of(c);
@@ -442,8 +533,7 @@ impl Engine {
             return;
         };
         let Kind::Log {
-            cooldown_secs,
-            include_line,
+            quiet_during_upgrades,
             ..
         } = rule.spec.kind
         else {
@@ -452,8 +542,7 @@ impl Engine {
         if !rule.spec.enabled {
             return;
         }
-        let now = now();
-        let key = (rule.id, h.machine.clone(), h.container.clone());
+        let key = (rule.id, h.machine, h.container);
         let line = format!(
             "{}{}",
             if h.stream == StreamKind::Stderr {
@@ -463,27 +552,94 @@ impl Engine {
             },
             shorten(&h.line, MAX_LINE)
         );
+        let held = Held {
+            at: now(),
+            t: h.t.div_euclid(1_000_000),
+            count: 1,
+            first: line,
+            last: None,
+        };
+        if !quiet_during_upgrades {
+            self.matched(&cur, key, held);
+            return;
+        }
+        let list = self.held.entry(key).or_default();
+        match list.last_mut() {
+            Some(l) if (0..HOLD_STEP).contains(&(held.t - l.t)) && held.at - l.at < HOLD_STEP => {
+                l.count += 1;
+                l.last = Some(held.first);
+            }
+            _ => list.push(held),
+        }
+    }
+
+    /// Lines of one container that matched and are news: sent, or counted
+    /// during the quiet time.
+    fn matched(&mut self, cur: &Current, key: AlertKey, m: Held) {
+        let Some(rule) = cur.rule(key.0).cloned() else {
+            return;
+        };
+        let Kind::Log {
+            cooldown_secs,
+            include_line,
+            ..
+        } = rule.spec.kind
+        else {
+            return;
+        };
+        let now = now();
+        // One that is over but still has matches to tell about is `flush`'s.
         if let Some(t) = self.throttles.get_mut(&key)
-            && now < t.until
+            && (now < t.until || t.pending > 0)
         {
-            t.pending += 1;
-            t.last = Some(line);
+            t.pending += m.count;
+            t.last = Some(m.last.unwrap_or(m.first));
             return;
         }
         let body = if include_line {
-            line
+            m.first
         } else {
             "A log line matched.".into()
         };
-        self.send_log(&cur, &rule, &h.machine, &h.container, body);
+        self.send_log(cur, &rule, &key.1, &key.2, body);
         self.throttles.insert(
             key,
             Throttle {
                 until: now + i64::from(cooldown_secs),
-                pending: 0,
-                last: None,
+                pending: m.count - 1,
+                last: m.last,
             },
         );
+    }
+
+    /// Passes on the held matches that no upgrade explains, once the polls
+    /// since would have shown one.
+    fn release(&mut self, cur: &Current) {
+        let now = now();
+        let mut news = Vec::new();
+        for (key, list) in &mut self.held {
+            let st = self.machines.get(&key.1);
+            let ready = |h: &Held| {
+                let age = now - h.at;
+                age >= HOLD_MAX_SECS
+                    || age >= HOLD_SECS && st.is_none_or(|s| s.seen >= h.at + HOLD_POLL_SECS)
+            };
+            for h in list.extract_if(.., |h| ready(h)) {
+                match st.and_then(|s| s.upgrade_behind(&key.2, h.t)) {
+                    Some(other) => tracing::info!(
+                        "left out {} matching line(s) of {} on {}: {other} was being upgraded",
+                        h.count,
+                        key.2,
+                        key.1
+                    ),
+                    None => news.push((key.clone(), h)),
+                }
+            }
+        }
+        self.held.retain(|_, list| !list.is_empty());
+        for (key, h) in news {
+            self.matched(cur, key, h);
+        }
     }
 
     fn send_log(&self, cur: &Current, rule: &Rule, machine: &str, container: &str, body: String) {
@@ -505,8 +661,9 @@ impl Engine {
 
     /// Sends what the quiet times held back.
     fn flush(&mut self) {
-        let now = now();
         let cur = self.app.notify.current();
+        self.release(&cur);
+        let now = now();
         let due: Vec<_> = self
             .throttles
             .iter()
@@ -563,6 +720,7 @@ impl Engine {
         let live = |id: i64| cur.rule(id).is_some_and(|r| r.spec.enabled);
         self.container_alerts.retain(|(r, _, _)| live(*r));
         self.throttles.retain(|(r, _, _), _| live(*r));
+        self.held.retain(|(r, _, _), _| live(*r));
         for st in self.machines.values_mut() {
             st.alerted.retain(|r| live(*r));
         }
@@ -592,6 +750,7 @@ impl Engine {
         self.host_read.retain(|id, _| ids.contains(id));
         self.container_alerts.retain(|(_, m, _)| ids.contains(m));
         self.throttles.retain(|(_, m, _), _| ids.contains(m));
+        self.held.retain(|(_, m, _), _| ids.contains(m));
     }
 
     /// Follows the logs the log rules need on this machine, and nothing else.
@@ -665,6 +824,7 @@ impl Engine {
                                 machine: machine.id.clone(),
                                 container: name.clone(),
                                 stream: s,
+                                t,
                                 line: m.clone(),
                             });
                         }
@@ -1005,6 +1165,7 @@ mod tests {
                 },
                 cooldown_secs: 60,
                 include_line: true,
+                quiet_during_upgrades: false,
             },
             None,
             None,
@@ -1024,6 +1185,7 @@ mod tests {
             machine: "pi".into(),
             container: "web".into(),
             stream: StreamKind::Stderr,
+            t: now_micros(),
             line: line.into(),
         };
         e.hit(hit("thread 'main' panicked at 1"));
@@ -1046,6 +1208,105 @@ mod tests {
             got[0].1["body"],
             "2 more lines matched. The last:\n[stderr] thread 'main' panicked at 3"
         );
+
+        // A match after the quiet time, but before what it held back is sent.
+        e.hit(hit("thread 'main' panicked at 4"));
+        for t in e.throttles.values_mut() {
+            t.until = 0;
+        }
+        e.hit(hit("thread 'main' panicked at 5"));
+        assert!(inbox.quiet().await);
+        e.flush();
+        let got = inbox.wait(1).await;
+        assert_eq!(
+            got[0].1["body"],
+            "2 more lines matched. The last:\n[stderr] thread 'main' panicked at 5"
+        );
+    }
+
+    #[tokio::test]
+    async fn quiet_during_upgrades() {
+        let (t, inbox) = connected(&[rule(
+            Kind::Log {
+                filter: FilterSpec {
+                    pattern: "error".into(),
+                    ..Default::default()
+                },
+                cooldown_secs: 60,
+                include_line: true,
+                quiet_during_upgrades: true,
+            },
+            None,
+            None,
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let rule_id = t.app.notify.current().rules[0].id;
+        let start = now();
+        let hit = |container: &str, t: i64, line: &str| Hit {
+            rule_id,
+            machine: "pi".into(),
+            container: container.into(),
+            stream: StreamKind::Stdout,
+            t: t * 1_000_000,
+            line: line.into(),
+        };
+        // As if the hold was over, and a poll had come since.
+        fn waited(e: &mut Engine) {
+            for h in e.held.values_mut().flatten() {
+                h.at -= HOLD_SECS;
+            }
+            e.flush();
+        }
+        let up = |n: &str| info(n, "running", "Up 2 hours");
+        observe(&mut e, "pi", true, vec![up("proxy"), up("app")]).await;
+
+        // Nothing was upgraded: held, then sent, with what came along.
+        e.hit(hit("proxy", start, "error 1"));
+        e.hit(hit("proxy", start, "error 2"));
+        e.flush();
+        assert!(inbox.quiet().await, "held");
+        waited(&mut e);
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["body"], "error 1");
+        assert!(e.held.is_empty());
+        assert_eq!(e.throttles.values().next().unwrap().pending, 1);
+        e.throttles.clear();
+
+        // The app is replaced, and a poll sees it missing in between.
+        e.hit(hit("proxy", start + 1, "error: refused"));
+        e.hit(hit("app", start + 1, "error: new version"));
+        e.hit(hit("proxy", start + UPGRADE_AFTER_SECS + 1, "error: still"));
+        observe(&mut e, "pi", true, vec![up("proxy")]).await;
+        let new = ContainerInfo {
+            id: "app-id-2".into(),
+            created: start,
+            ..info("app", "running", "Up 1 second")
+        };
+        observe(&mut e, "pi", true, vec![up("proxy"), new]).await;
+        waited(&mut e);
+        let mut got: Vec<_> = inbox
+            .wait(2)
+            .await
+            .into_iter()
+            .map(|(_, m)| m["body"].as_str().unwrap().to_string())
+            .collect();
+        got.sort();
+        assert_eq!(got, ["error: new version", "error: still"]);
+        assert!(inbox.quiet().await);
+
+        // Without a poll since, it waits longer, but not forever.
+        e.throttles.clear();
+        e.hit(hit("proxy", start + 1000, "error: offline"));
+        e.machines.get_mut("pi").unwrap().seen = 0;
+        waited(&mut e);
+        assert!(inbox.quiet().await);
+        for h in e.held.values_mut().flatten() {
+            h.at -= HOLD_MAX_SECS;
+        }
+        e.flush();
+        assert_eq!(inbox.wait(1).await[0].1["body"], "error: offline");
     }
 
     #[tokio::test]
@@ -1084,6 +1345,7 @@ mod tests {
                 },
                 cooldown_secs: 60,
                 include_line: true,
+                quiet_during_upgrades: false,
             },
             Some(&["pi"]),
             Some(&["web"]),

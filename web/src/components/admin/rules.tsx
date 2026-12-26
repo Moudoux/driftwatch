@@ -50,6 +50,7 @@ const log = (filter: Partial<LogKind["filter"]>, cooldownSecs: number): LogKind 
   filter: { pattern: "", regex: false, caseSensitive: false, exclude: [], streams: "any", ...filter },
   cooldownSecs,
   includeLine: true,
+  quietDuringUpgrades: true,
 });
 
 /** What a rule can be about, as the first step of a new one offers it. */

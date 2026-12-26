@@ -68,6 +68,11 @@ pub enum Kind {
         cooldown_secs: u32,
         /// Put the line itself in the notification. Off: only that one matched.
         include_line: bool,
+        /// Wait a little with each match, and leave it out if another
+        /// container on the machine was replaced around then. Rules stored
+        /// before this existed have it on.
+        #[serde(default = "on")]
+        quiet_during_upgrades: bool,
     },
     // The rest are about what the machine's collector says (`super::host`).
     /// An SSH login that isn't approved, or any login on the console.
@@ -94,6 +99,10 @@ pub enum Kind {
         /// The package lists are more than 3 days old.
         lists: bool,
     },
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Kind {
@@ -325,6 +334,7 @@ mod tests {
                 },
                 cooldown_secs: 300,
                 include_line: true,
+                quiet_during_upgrades: true,
             },
         }
     }
@@ -353,6 +363,7 @@ mod tests {
             filter: FilterSpec::default(),
             cooldown_secs: 300,
             include_line: true,
+            quiet_during_upgrades: true,
         };
         assert!(bad.validate(&known).is_err(), "no pattern");
         let mut bad = log_rule();
@@ -363,6 +374,7 @@ mod tests {
             },
             cooldown_secs: 0,
             include_line: true,
+            quiet_during_upgrades: true,
         };
         assert!(bad.validate(&known).is_err(), "no quiet time");
 
@@ -421,8 +433,15 @@ mod tests {
         assert_eq!(v["kind"]["cooldownSecs"], 300);
         assert_eq!(v["kind"]["filter"]["caseSensitive"], false);
         assert_eq!(v["kind"]["filter"]["streams"], "any");
-        let back: RuleSpec = serde_json::from_value(v).unwrap();
+        assert_eq!(v["kind"]["quietDuringUpgrades"], true);
+        let back: RuleSpec = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(back, log_rule());
+        // As releases before the option stored it.
+        let mut old = v;
+        let kind = old["kind"].as_object_mut().unwrap();
+        kind.remove("quietDuringUpgrades");
+        let old: RuleSpec = serde_json::from_value(old).unwrap();
+        assert_eq!(old, log_rule());
         let offline: RuleSpec = serde_json::from_str(
             r#"{"name":"x","enabled":true,"priority":5,"machines":null,"containers":null,
                 "kind":{"type":"machineOffline","afterSecs":60,"recovery":true}}"#,

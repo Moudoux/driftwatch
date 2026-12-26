@@ -281,6 +281,14 @@ export function RuleDialog({
           )}
           {k.type === "log" && (
             <Checkbox
+              checked={k.quietDuringUpgrades}
+              onChange={(quietDuringUpgrades) => setKind({ ...k, quietDuringUpgrades })}
+              label="Quiet during upgrades"
+              hint="Leaves out matches logged while another container on the machine is being replaced, such as a proxy that can't reach it. Notifications come about 90 seconds later."
+            />
+          )}
+          {k.type === "log" && (
+            <Checkbox
               checked={k.includeLine}
               onChange={(includeLine) => setKind({ ...k, includeLine })}
               label="Include the log line"
