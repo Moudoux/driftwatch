@@ -20,6 +20,16 @@ pub struct ContainerInfo {
     pub project: Option<String>,
     /// `com.docker.compose.service`.
     pub service: Option<String>,
+    /// The id of the image it runs. This and the rest are missing from agents
+    /// before update notifications.
+    #[serde(default)]
+    pub image_id: Option<String>,
+    /// The image's `org.opencontainers.image.version`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The commit it was built from, `org.opencontainers.image.revision`.
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

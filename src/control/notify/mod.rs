@@ -17,6 +17,7 @@
 
 pub mod engine;
 pub mod host;
+pub mod images;
 pub mod outbox;
 pub mod routes;
 pub mod rules;

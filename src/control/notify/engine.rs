@@ -6,8 +6,11 @@
 //!   says so again (if asked) when it is back.
 //! - **Containers** are compared with the previous poll, by name, so a
 //!   compose-recreated container is the same one. A new id means it was
-//!   recreated, which is not news. Each rule tells about a container once,
-//!   until it has run (healthily) for [`STABLE_SECS`] again.
+//!   recreated, which a container rule doesn't mention. Each rule tells
+//!   about a container once, until it has run (healthily) for
+//!   [`STABLE_SECS`] again.
+//! - **Updates**: a container recreated with another image, compared with
+//!   what [`Images`] stored, so also one made while this server was down.
 //! - **Log lines** are followed only for running containers that an enabled
 //!   log rule covers, and only while notifications are on: one stream per
 //!   machine, restarted from the last line seen when that set or the rules
@@ -29,6 +32,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use super::images::Images;
 use super::rules::{self, Kind, Rule};
 use super::{Current, Message, shorten};
 use crate::control::App;
@@ -249,6 +253,7 @@ pub struct Engine {
     throttles: HashMap<AlertKey, Throttle>,
     held: HashMap<AlertKey, Vec<Held>>,
     watchers: HashMap<String, Watcher>,
+    images: Images,
     /// When the last host state that was handled had been read.
     host_read: HashMap<String, std::time::Instant>,
 }
@@ -264,6 +269,7 @@ impl Engine {
     fn new(app: App) -> (Engine, mpsc::UnboundedReceiver<Hit>) {
         let (hits, hits_rx) = mpsc::unbounded_channel();
         let engine = Engine {
+            images: Images::load(&app.db, now()),
             app,
             hits,
             machines: HashMap::new(),
@@ -396,6 +402,33 @@ impl Engine {
 
         if o.online {
             st.note_upgrades(&o.containers, now);
+            let (updates, changes) = self.images.observe(&id, &o.containers, now);
+            for u in updates {
+                for rule in cur.rules.iter().filter(|r| {
+                    r.spec.enabled
+                        && matches!(r.spec.kind, Kind::ContainerUpdated {})
+                        && r.covers_machine(&id)
+                        && r.covers_container(&u.container)
+                }) {
+                    let m = Message {
+                        rule_id: Some(rule.id),
+                        title: format!("{} was updated on {name}", u.container),
+                        body: u.body.clone(),
+                        priority: rule.spec.priority,
+                        tags: vec!["driftwatch".into(), "container-updated".into()],
+                        url: link(origin, &cur, &id, Some(&u.container)),
+                        data: json!({
+                            "kind": "container_updated",
+                            "machine": id,
+                            "container": u.container,
+                            "rule": rule.spec.name,
+                        }),
+                    };
+                    app.notify.queue(&app.db, m);
+                }
+            }
+            // After queueing: a crash in between tells twice, not never.
+            changes.store(&app.db, &id);
             let mut next = HashMap::new();
             for c in &o.containers {
                 let snap = Snap::of(c);
@@ -748,6 +781,7 @@ impl Engine {
         self.machines.retain(|id, _| ids.contains(id));
         self.watchers.retain(|id, _| ids.contains(id));
         self.host_read.retain(|id, _| ids.contains(id));
+        self.images.retain(|id| ids.contains(id));
         self.container_alerts.retain(|(_, m, _)| ids.contains(m));
         self.throttles.retain(|(_, m, _), _| ids.contains(m));
         self.held.retain(|(_, m, _), _| ids.contains(m));
@@ -903,6 +937,9 @@ mod tests {
             created: 0,
             project: None,
             service: None,
+            image_id: None,
+            version: None,
+            revision: None,
         }
     }
 
@@ -1156,6 +1193,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn containers_that_are_updated() {
+        let (t, inbox) = connected(&[rule(
+            Kind::ContainerUpdated {},
+            Some(&["pi"]),
+            Some(&["web"]),
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let run = |name: &str, id: &str, digest: &str| ContainerInfo {
+            id: id.into(),
+            image: format!("ghcr.io/x/app:latest@sha256:{digest}"),
+            ..info(name, "running", "Up 1 second")
+        };
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![run("web", "a", "111"), run("db", "a", "111")],
+        )
+        .await;
+        // Recreated from the same image, then gone for a poll.
+        observe(&mut e, "pi", true, vec![run("web", "b", "111")]).await;
+        observe(&mut e, "pi", true, vec![]).await;
+        assert!(inbox.quiet().await);
+
+        // Another image; db is out of scope.
+        let new = vec![run("web", "c", "222"), run("db", "c", "222")];
+        observe(&mut e, "pi", true, new.clone()).await;
+        observe(&mut e, "pi", true, new).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        let m = &got[0].1;
+        assert_eq!(m["title"], "web was updated on Raspberry Pi");
+        assert_eq!(m["body"], "Image: ghcr.io/x/app:latest\nDigest: 111 → 222");
+        assert_eq!(m["data"]["kind"], "container_updated");
+        assert_eq!(m["url"], "http://localhost:8080/#/m/pi/c/web");
+        assert!(inbox.quiet().await, "once");
+
+        // Updated while the control server was down, as its own is.
+        let (url, inbox) = testing::switchboard().await;
+        let t2 = testing::restarted(&t, Some(&url)).await;
+        Notifier::spawn_sender(t2.app.clone());
+        let (mut e, _hits) = Engine::new(t2.app.clone());
+        observe(&mut e, "pi", true, vec![run("web", "d", "333")]).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            got[0].1["body"],
+            "Image: ghcr.io/x/app:latest\nDigest: 222 → 333"
+        );
+
+        // Forgotten with its agent.
+        t2.app.db.delete_agent("pi").unwrap();
+        assert!(t2.app.db.container_images().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn log_lines_and_quiet_time() {
         let (t, inbox) = connected(&[rule(
             Kind::Log {
@@ -1397,6 +1491,9 @@ mod tests {
             created: 0,
             project: None,
             service: None,
+            image_id: None,
+            version: None,
+            revision: None,
         })
     }
 

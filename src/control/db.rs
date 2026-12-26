@@ -159,6 +159,13 @@ CREATE TABLE IF NOT EXISTS notify_queue (
     log_id  INTEGER PRIMARY KEY,
     message TEXT NOT NULL
 );
+-- The image each container was last seen with (notify::images), as JSON.
+CREATE TABLE IF NOT EXISTS container_images (
+    machine TEXT NOT NULL,
+    name    TEXT NOT NULL,
+    seen    TEXT NOT NULL,
+    PRIMARY KEY (machine, name)
+) WITHOUT ROWID;
 -- MCP keys for AI agents: only the SHA-256 of the key is stored, and each
 -- expires. permissions: mcp::keys::Permissions as JSON.
 CREATE TABLE IF NOT EXISTS mcp_keys (
@@ -423,6 +430,7 @@ impl Db {
             "host_logins",
             "host_known_logins",
             "host_alerts",
+            "container_images",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
         }
@@ -940,6 +948,41 @@ impl Db {
             params![id, status, code],
         )?;
         tx.execute("DELETE FROM notify_queue WHERE log_id = ?1", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// (machine, container name, `notify::images`' JSON)
+    pub fn container_images(&self) -> Result<Vec<(String, String, String)>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT machine, name, seen FROM container_images")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_container_images(
+        &self,
+        machine: &str,
+        set: &[(String, String)],
+        gone: &[String],
+    ) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        for (name, seen) in set {
+            tx.execute(
+                "INSERT INTO container_images (machine, name, seen) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (machine, name) DO UPDATE SET seen = excluded.seen",
+                params![machine, name, seen],
+            )?;
+        }
+        for name in gone {
+            tx.execute(
+                "DELETE FROM container_images WHERE machine = ?1 AND name = ?2",
+                [machine, name],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

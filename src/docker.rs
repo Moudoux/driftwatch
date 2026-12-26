@@ -51,6 +51,8 @@ struct RawContainer {
     names: Vec<String>,
     #[serde(default)]
     image: String,
+    #[serde(default, rename = "ImageID")]
+    image_id: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
@@ -265,6 +267,9 @@ impl Docker {
                     created: c.created,
                     project: labels.get("com.docker.compose.project").cloned(),
                     service: labels.get("com.docker.compose.service").cloned(),
+                    image_id: Some(c.image_id).filter(|i| !i.is_empty()),
+                    version: labels.get("org.opencontainers.image.version").cloned(),
+                    revision: labels.get("org.opencontainers.image.revision").cloned(),
                 }
             })
             .collect();

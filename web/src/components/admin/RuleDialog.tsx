@@ -183,6 +183,12 @@ export function RuleDialog({
           </div>
         )}
         {k.type === "container" && <ContainerConditions k={k} onChange={setKind} />}
+        {k.type === "containerUpdated" && (
+          <p className="text-[13px] leading-relaxed text-fg-muted">
+            Sends a notification when a container is recreated with a different image, such as after a deploy. Restarts,
+            and recreating it from the same image, don't count.
+          </p>
+        )}
         {/* Picking another template mounts this anew, with that template's way to match. */}
         {k.type === "log" && <LogConditions k={k} onChange={setKind} />}
         {k.type === "hostLogin" && (

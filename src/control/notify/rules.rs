@@ -60,6 +60,9 @@ pub enum Kind {
         /// Also say when it runs (healthily) again.
         recovery: bool,
     },
+    /// A container was replaced by one that runs another image
+    /// (`super::images`).
+    ContainerUpdated {},
     /// A log line matched.
     Log {
         filter: FilterSpec,
@@ -241,6 +244,7 @@ impl RuleSpec {
                 filter.validate()?;
                 check_cooldown(*cooldown_secs)?;
             }
+            Kind::ContainerUpdated {} => {}
             Kind::HostLogin { cooldown_secs, .. }
             | Kind::HostFailedLogins { cooldown_secs, .. } => {
                 self.containers = None;

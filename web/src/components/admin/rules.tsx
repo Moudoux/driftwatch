@@ -1,4 +1,4 @@
-import { Container, FileSearch, LogIn, Server, ShieldAlert, TextSearch, UserX, Wrench } from "lucide-react";
+import { Container, FileSearch, LogIn, PackageCheck, Server, ShieldAlert, TextSearch, UserX, Wrench } from "lucide-react";
 import type { ReactNode } from "react";
 import type { RuleKind, RuleSpec } from "../../lib/types";
 import { scopeProblem } from "./Scope";
@@ -33,7 +33,8 @@ type LogKind = Extract<RuleKind, { type: "log" }>;
 export const isErrorFilter = (f: LogKind["filter"]) => f.pattern === ERROR_PATTERN && f.regex && f.caseSensitive;
 
 /** Only these rules look at containers. */
-export const usesContainers = (type: KindType) => type === "container" || type === "log";
+export const usesContainers = (type: KindType) =>
+  type === "container" || type === "containerUpdated" || type === "log";
 
 export interface Template {
   id: string;
@@ -82,6 +83,15 @@ export const TEMPLATE_GROUPS: { title: string; templates: Template[] }[] = [
           restarting: true,
           recovery: true,
         },
+      },
+      {
+        id: "containerUpdated",
+        title: "Container is updated",
+        hint: "A new version of its image is deployed",
+        icon: PackageCheck,
+        name: "Container updated",
+        priority: 3,
+        kind: { type: "containerUpdated" },
       },
     ],
   },
@@ -199,6 +209,8 @@ export function kindSummary(k: RuleKind): ReactNode {
         k.restarting && "restarts",
         k.unhealthy && "turns unhealthy",
       ])}${k.recovery ? ", and when it recovers" : ""}`;
+    case "containerUpdated":
+      return "When a container is recreated with a new image";
     case "log": {
       const f = k.filter;
       const n = f.exclude.length;

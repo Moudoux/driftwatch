@@ -216,6 +216,7 @@ export type RuleKind =
       restarting: boolean;
       recovery: boolean;
     }
+  | { type: "containerUpdated" }
   | { type: "log"; filter: FilterSpec; cooldownSecs: number; includeLine: boolean; quietDuringUpgrades: boolean }
   | { type: "hostLogin"; cooldownSecs: number; includeDetails: boolean }
   | { type: "hostWatch" }
