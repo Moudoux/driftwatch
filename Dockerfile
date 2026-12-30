@@ -7,7 +7,7 @@
 # ---- web UI ----
 FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
-RUN npm install -g pnpm@12.29.0
+RUN npm install -g pnpm@12.30.1
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
@@ -16,7 +16,7 @@ RUN pnpm build
 # ---- Rust binary ----
 # The same Rust as rust-toolchain.toml. AWS-LC (rustls's crypto) and the
 # bundled SQLite are C, so the target's gcc and libc headers are needed too.
-FROM --platform=$BUILDPLATFORM rust:1.100.1-trixie AS build
+FROM --platform=$BUILDPLATFORM rust:1.101.0-trixie AS build
 ARG TARGETARCH
 ARG BUILDARCH
 RUN set -eux; \

@@ -213,7 +213,7 @@ Times are RFC 3339, Unix seconds or relative (`15m`, `2h`, `1d`). Reading a rang
 
 ## Development
 
-Requirements: Rust 1.100 (`rust-toolchain.toml` pins 1.100.1; rustup installs it), a C compiler (AWS-LC and SQLite are built from source), Node 26 and pnpm.
+Requirements: Rust 1.101 (`rust-toolchain.toml` pins 1.101.0; rustup installs it), a C compiler (AWS-LC and SQLite are built from source), Node 26 and pnpm.
 
 ```sh
 # UI

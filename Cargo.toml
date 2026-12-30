@@ -3,7 +3,7 @@ name = "driftwatch"
 version = "0.1.0"
 edition = "2024"
 description = "Live Docker log streaming across machines over Tailscale and mutual TLS"
-rust-version = "1.100"
+rust-version = "1.101"
 license = "MIT"
 
 [dependencies]
@@ -20,7 +20,7 @@ hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"
 # OpenID Connect ID token verification only (public keys), on aws-lc-rs.
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 # prctl(PR_SET_DUMPABLE) at startup. Already in the tree through tokio.
-libc = { version = "0.2.191", default-features = false }
+libc = { version = "0.2.192", default-features = false }
 mime_guess = { version = "2.0.5", default-features = false }
 rand = { version = "0.10.5", default-features = false, features = ["std", "thread_rng"] }
 # Log line patterns (notification rules, MCP log search). Linear time; its
@@ -38,7 +38,7 @@ serde_cbor_2 = { version = "0.13.0", default-features = false, features = ["std"
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
 time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "formatting"] }
-tokio = { version = "1.54.2", default-features = false, features = ["full"] }
+tokio = { version = "1.55.0", default-features = false, features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tokio-stream = { version = "0.1.19", default-features = false, features = ["time"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
