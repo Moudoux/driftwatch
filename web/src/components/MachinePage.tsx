@@ -4,6 +4,7 @@ import { bytes, health, percent, relativeTime, stateColor, uptime } from "../lib
 import { href, navigate } from "../lib/router";
 import type { ContainerInfo, ContainerSize, ContainerStats, Machine } from "../lib/types";
 import { HostState } from "./HostState";
+import { expectedAway, PowerActions, powerText } from "./Power";
 import { Card, cx, EmptyState, ErrorNote, Note, PageHeader, StatusDot } from "./ui";
 import { hardware, HostUsage, NetRates, NetTotals, software } from "./Usage";
 import { UsageHistory } from "./UsageHistory";
@@ -82,7 +83,7 @@ export function MachinePage({ m }: { m: Machine }) {
       <PageHeader
         title={
           <span className="flex items-center gap-2.5">
-            <StatusDot online={m.online} />
+            <StatusDot online={m.online} off={expectedAway(m)} />
             <span className="truncate">{m.name}</span>
           </span>
         }
@@ -96,9 +97,11 @@ export function MachinePage({ m }: { m: Machine }) {
             m.address
           )
         }
+        actions={<PowerActions m={m} />}
       />
       <div className="space-y-5 px-5 pb-16 pt-6 sm:px-8">
-        {!m.online && (
+        {expectedAway(m) && <Note>{powerText(m.power)}</Note>}
+        {!m.online && !expectedAway(m) && (
           <Note tone="bad">
             <div className="font-medium">
               {m.lastSeen ? `Offline, last seen ${relativeTime(m.lastSeen)}` : "Not connected yet"}

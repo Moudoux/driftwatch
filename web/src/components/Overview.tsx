@@ -2,6 +2,7 @@ import { ChevronRight, Plus, Server } from "lucide-react";
 import { health, relativeTime, stateColor } from "../lib/format";
 import { href, navigate } from "../lib/router";
 import type { Machine } from "../lib/types";
+import { expectedAway, powerText } from "./Power";
 import { groupContainers } from "./Sidebar";
 import { HostUsage, hardware, software } from "./Usage";
 import { Button, Card, cx, EmptyState, List, Loading, StatusDot } from "./ui";
@@ -31,6 +32,7 @@ interface Issue {
 function issues(machines: Machine[]): Issue[] {
   const out: Issue[] = [];
   for (const m of machines) {
+    if (expectedAway(m)) continue;
     if (!m.online) {
       out.push({
         key: m.id,
@@ -155,7 +157,7 @@ function MachineCard({ m }: { m: Machine }) {
       >
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
-            <StatusDot online={m.online} />
+            <StatusDot online={m.online} off={expectedAway(m)} />
             <h3 className="truncate text-sm font-semibold text-fg">{m.name}</h3>
             {m.kind === "local" && <span className="text-xs text-fg-faint">local</span>}
           </div>
@@ -179,11 +181,11 @@ function MachineCard({ m }: { m: Machine }) {
               {m.latencyMs !== null && <div title="Time to reach the agent">{m.latencyMs} ms</div>}
             </>
           ) : (
-            <div>{m.lastSeen ? `Last seen ${relativeTime(m.lastSeen)}` : "Not connected yet"}</div>
+            <div>{powerText(m.power) ?? (m.lastSeen ? `Last seen ${relativeTime(m.lastSeen)}` : "Not connected yet")}</div>
           )}
         </div>
       </a>
-      {!m.online && m.error && <div className="border-t border-line break-words px-5 py-3 text-xs text-bad">{m.error}</div>}
+      {!m.online && !expectedAway(m) && m.error && <div className="border-t border-line break-words px-5 py-3 text-xs text-bad">{m.error}</div>}
       {m.online && (
         <div className="border-t border-line px-5 py-4">
           <HostUsage m={m} />

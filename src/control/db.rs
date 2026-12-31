@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
+use super::power::{Control, Phase, PowerView};
 use super::usage::HistoryPoint;
 
 pub mod host;
@@ -258,11 +259,28 @@ CREATE TABLE IF NOT EXISTS notify_outbox (
     next_at    INTEGER NOT NULL,
     skipped    INTEGER NOT NULL
 );
+-- How to turn a machine on and off. control: power::Control as JSON, with its
+-- credentials, which never go back to the browser. phase: power::Phase.
+CREATE TABLE IF NOT EXISTS machine_power (
+    machine  TEXT PRIMARY KEY,
+    control  TEXT NOT NULL,
+    phase    TEXT,
+    phase_at INTEGER
+);
 -- Which notify_log rows are host alerts: the MCP tools leave those out.
 CREATE TABLE IF NOT EXISTS notify_log_host (
     log_id INTEGER PRIMARY KEY
 );
 "#;
+
+/// Without the reason: it could quote the credentials.
+fn parse_control(machine: &str, json: &str) -> Option<Control> {
+    let c = serde_json::from_str(json).ok();
+    if c.is_none() {
+        tracing::warn!("the power control settings of {machine} can't be read; set it up again");
+    }
+    c
+}
 
 /// How long MCP activity is kept.
 const AUDIT_KEEP: i64 = 30 * 86_400;
@@ -431,12 +449,82 @@ impl Db {
             "host_known_logins",
             "host_alerts",
             "container_images",
+            "machine_power",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
         }
         let n = tx.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    // ---- power control ----
+
+    pub fn power_control(&self, machine: &str) -> Result<Option<Control>> {
+        let json: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT control FROM machine_power WHERE machine = ?1",
+                [machine],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.and_then(|j| parse_control(machine, &j)))
+    }
+
+    /// Every machine with power control, with the phase stored last.
+    pub fn power_controls(&self) -> Result<Vec<(String, PowerView)>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT machine, control, phase, phase_at FROM machine_power")?;
+        let rows = q.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (machine, control, phase, since) = row?;
+            let Some(control) = parse_control(&machine, &control) else {
+                continue;
+            };
+            let phase = phase.as_deref().and_then(Phase::parse);
+            let view = PowerView {
+                kind: control.kind(),
+                phase,
+                since: phase.and(since),
+            };
+            out.push((machine, view));
+        }
+        Ok(out)
+    }
+
+    pub fn set_power_control(&self, machine: &str, control: &Control) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO machine_power (machine, control) VALUES (?1, ?2)
+             ON CONFLICT(machine) DO UPDATE SET control = excluded.control",
+            params![machine, serde_json::to_string(control)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_power_control(&self, machine: &str) -> Result<bool> {
+        Ok(self
+            .conn()
+            .execute("DELETE FROM machine_power WHERE machine = ?1", [machine])?
+            > 0)
+    }
+
+    /// Writes only a change.
+    pub fn save_power_phase(&self, machine: &str, phase: Option<(Phase, i64)>) -> Result<()> {
+        self.conn().execute(
+            "UPDATE machine_power SET phase = ?2, phase_at = ?3
+             WHERE machine = ?1 AND (phase IS NOT ?2 OR phase_at IS NOT ?3)",
+            params![machine, phase.map(|p| p.0.name()), phase.map(|p| p.1)],
+        )?;
+        Ok(())
     }
 
     // ---- passkeys ----

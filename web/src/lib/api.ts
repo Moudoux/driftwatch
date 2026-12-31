@@ -12,6 +12,9 @@ import type {
   McpPermissions,
   NotificationSettings,
   Passkey,
+  PowerAction,
+  PowerSettings,
+  PowerState,
   RuleSpec,
   SentNotification,
   SsoInfo,
@@ -92,7 +95,7 @@ export const api = {
     post<{ ok: true }>("/host-logins/known", { loginId, source }),
   removeKnownLogin: (id: number) => del<{ ok: true }>(`/host-logins/known/${id}`),
 
-  agents: () => get<{ agent: AgentRow; status: MachineStatus }[]>("/agents"),
+  agents: () => get<{ agent: AgentRow; status: MachineStatus; power: PowerState | null }[]>("/agents"),
   createAgent: (a: { name: string; address?: string; port?: number }) =>
     post<{ agent: AgentRow; snippet: AgentSnippet }>("/agents", a),
   updateAgent: (id: string, a: { name?: string; address?: string; port?: number }) =>
@@ -100,6 +103,14 @@ export const api = {
   reissueAgent: (id: string) =>
     post<{ agent: AgentRow; snippet: AgentSnippet }>(`/agents/${encodeURIComponent(id)}/reissue`),
   deleteAgent: (id: string) => del<{ ok: true }>(`/agents/${encodeURIComponent(id)}`),
+
+  powerSettings: (id: string) => get<PowerSettings | null>(`/machines/${encodeURIComponent(id)}/power`),
+  /** Checked with the device first. Without a password the stored one is kept. */
+  savePower: (id: string, s: PowerSettings & { password?: string }) =>
+    put<PowerSettings>(`/machines/${encodeURIComponent(id)}/power`, s),
+  removePower: (id: string) => del<{ ok: true }>(`/machines/${encodeURIComponent(id)}/power`),
+  power: (id: string, action: PowerAction) =>
+    post<{ ok: true }>(`/machines/${encodeURIComponent(id)}/power/action`, { action }),
 
   passkeys: () => get<Passkey[]>("/passkeys"),
   renamePasskey: (id: string, name: string) => patch<{ ok: true }>(`/passkeys/${id}`, { name }),

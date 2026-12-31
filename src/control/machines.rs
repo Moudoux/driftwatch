@@ -20,6 +20,7 @@ use tokio::sync::{Notify, RwLock};
 use tokio_rustls::TlsConnector;
 
 use super::db::{AgentRow, now};
+use super::power::{Phase, PowerView};
 use super::usage::{self, MachineStats};
 use crate::agent::{HEARTBEAT, RANGE_BUDGET};
 use crate::docker::{Docker, SIZES_TIMEOUT};
@@ -43,6 +44,7 @@ const SIZES_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// A full host state is at most 512 KiB as a file.
 const MAX_HOST_BODY: usize = 2 << 20;
 const HOST_TIMEOUT: Duration = Duration::from_secs(10);
+const PRESENCE_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub struct AgentClient {
     pub id: String,
@@ -63,6 +65,22 @@ impl AgentClient {
             }
             _ => self.address.clone(),
         }
+    }
+
+    /// Whether the host answers at all: it takes the connection, or refuses
+    /// it because no agent listens.
+    async fn host_answers(&self) -> bool {
+        let connect = async {
+            let addr = dns::resolve(&self.dial_host(), self.port, self.dns).await?;
+            match TcpStream::connect(addr).await {
+                Err(e) if e.kind() != std::io::ErrorKind::ConnectionRefused => Err(e.into()),
+                _ => Ok::<_, anyhow::Error>(()),
+            }
+        };
+        matches!(
+            tokio::time::timeout(PRESENCE_TIMEOUT, connect).await,
+            Ok(Ok(()))
+        )
     }
 
     async fn get(&self, path: &str) -> Result<Response<Incoming>> {
@@ -134,6 +152,16 @@ impl AgentClient {
     }
 }
 
+/// Whether a machine is on, as far as can be told from here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Online,
+    /// The host answers, but its agent or Docker doesn't.
+    AgentAway,
+    /// Off, or the network to it is down.
+    Away,
+}
+
 pub enum Target {
     Local(Docker),
     Remote(AgentClient),
@@ -171,6 +199,8 @@ pub struct MachineView {
     pub name: String,
     pub kind: &'static str,
     pub address: Option<String>,
+    /// `None` without power control.
+    pub power: Option<PowerView>,
     #[serde(flatten)]
     pub status: Status,
 }
@@ -218,6 +248,17 @@ impl Machine {
         match &self.target {
             Target::Local(d) => d.containers().await,
             Target::Remote(c) => c.get_json("/v1/containers").await,
+        }
+    }
+
+    /// Asks now, rather than trusting the last poll.
+    pub async fn presence(&self) -> Presence {
+        if let Ok(Ok(_)) = tokio::time::timeout(PRESENCE_TIMEOUT, self.info()).await {
+            return Presence::Online;
+        }
+        match &self.target {
+            Target::Remote(c) if !c.host_answers().await => Presence::Away,
+            _ => Presence::AgentAway,
         }
     }
 
@@ -391,6 +432,8 @@ pub struct Observation {
     pub containers: Vec<ContainerInfo>,
     /// What its collector says; `None` while offline.
     pub host: Option<HostObservation>,
+    /// Turned on or off from here, so it is expected to be away.
+    pub expected_away: bool,
 }
 
 /// An attempt to read a machine's host state.
@@ -440,6 +483,8 @@ pub struct Registry {
     hosts: Mutex<HashMap<String, HostSnapshot>>,
     /// The log id and sequence number handled so far, per machine.
     host_positions: Mutex<HashMap<String, (String, u64)>>,
+    /// The machines with power control.
+    power: Mutex<HashMap<String, PowerView>>,
     pub wake: Notify,
     /// Counts finished polls, for the UI's live machine list.
     updates: tokio::sync::watch::Sender<u64>,
@@ -476,6 +521,59 @@ impl Registry {
             Some(p) => all.insert(id.to_string(), p),
             None => all.remove(id),
         };
+    }
+
+    /// Sets which machines have power control. A phase known here is newer
+    /// than the stored one that comes with it.
+    pub fn set_power(&self, list: Vec<(String, PowerView)>) {
+        let mut all = self.power.lock().unwrap();
+        *all = list
+            .into_iter()
+            .map(|(id, mut view)| {
+                if let Some(old) = all.get(&id) {
+                    (view.phase, view.since) = (old.phase, old.since);
+                }
+                (id, view)
+            })
+            .collect();
+    }
+
+    pub fn power(&self, id: &str) -> Option<PowerView> {
+        self.power.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn phase(&self, id: &str) -> Option<(Phase, i64)> {
+        self.power(id).and_then(|v| v.phase.zip(v.since))
+    }
+
+    pub fn phases(&self) -> Vec<(String, Option<(Phase, i64)>)> {
+        let all = self.power.lock().unwrap();
+        all.iter()
+            .map(|(id, v)| (id.clone(), v.phase.zip(v.since)))
+            .collect()
+    }
+
+    /// After an action: shows it at once and polls soon.
+    pub fn set_phase(&self, id: &str, phase: Phase, since: i64) {
+        if let Some(v) = self.power.lock().unwrap().get_mut(id) {
+            (v.phase, v.since) = (Some(phase), Some(since));
+        }
+        self.updates.send_modify(|n| *n += 1);
+        self.wake.notify_one();
+    }
+
+    /// Moves the phase on after a poll; true while one is left.
+    fn phase_polled(&self, id: &str, online: bool) -> bool {
+        let mut all = self.power.lock().unwrap();
+        let Some(v) = all.get_mut(id) else {
+            return false;
+        };
+        let next = v
+            .phase
+            .zip(v.since)
+            .and_then(|(p, since)| p.after_poll(since, online, now()));
+        (v.phase, v.since) = next.unzip();
+        next.is_some()
     }
 
     pub fn host(&self, id: &str) -> Option<HostSnapshot> {
@@ -565,6 +663,7 @@ impl Registry {
                     Target::Local(_) => None,
                     Target::Remote(c) => Some(format!("{}:{}", c.address, c.port)),
                 },
+                power: self.power(&m.id),
                 status: status.get(&m.id).cloned().unwrap_or_default(),
             })
             .collect();
@@ -667,7 +766,11 @@ impl Registry {
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if entry.online || entry.error.as_deref() != Some(&msg) {
+                if self.phase(&m.id).is_some() {
+                    if entry.online {
+                        tracing::info!("{} ({}) went offline, as asked", m.name, m.id);
+                    }
+                } else if entry.online || entry.error.as_deref() != Some(&msg) {
                     tracing::warn!("{} ({}) is unreachable: {msg}", m.name, m.id);
                 }
                 entry.online = false;
@@ -675,6 +778,7 @@ impl Registry {
                 entry.latency_ms = None;
             }
         }
+        let expected_away = self.phase_polled(&m.id, entry.online);
         if let Some(tx) = self.observer.get() {
             let _ = tx.send(Observation {
                 machine: m.clone(),
@@ -686,6 +790,7 @@ impl Registry {
                     Vec::new()
                 },
                 host: entry.online.then_some(host),
+                expected_away,
             });
         }
     }

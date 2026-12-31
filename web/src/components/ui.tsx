@@ -206,11 +206,16 @@ export function Spinner({ className }: { className?: string }) {
   return <Loader2 className={cx("size-4 animate-spin text-fg-faint", className)} />;
 }
 
-export function StatusDot({ online, className }: { online: boolean; className?: string }) {
+/** `off`: away on purpose, turned off or starting. */
+export function StatusDot({ online, off, className }: { online: boolean; off?: boolean; className?: string }) {
   return (
     <span
-      aria-label={online ? "online" : "offline"}
-      className={cx("inline-block size-2 shrink-0 rounded-full", online ? "bg-ok" : "bg-bad", className)}
+      aria-label={online ? "online" : off ? "turned off" : "offline"}
+      className={cx(
+        "inline-block size-2 shrink-0 rounded-full",
+        online ? "bg-ok" : off ? "bg-fg-faint" : "bg-bad",
+        className,
+      )}
       role="img"
     />
   );

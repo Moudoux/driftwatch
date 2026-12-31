@@ -85,6 +85,7 @@ async fn app_in(dir: std::path::PathBuf, switchboard: Option<&str>) -> TestApp {
     .unwrap();
     let app = Arc::new(AppState {
         notify,
+        power: super::power::Power::new(crate::pki::web_client_config(None).unwrap()),
         host_state: None,
         rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
         secure_cookies: false,

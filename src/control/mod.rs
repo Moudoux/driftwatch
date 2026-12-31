@@ -12,6 +12,7 @@ mod mcp;
 mod notify;
 mod oidc;
 mod outbound;
+mod power;
 mod snippets;
 #[cfg(test)]
 mod testing;
@@ -49,6 +50,7 @@ pub struct AppState {
     pub local: Option<Docker>,
     pub oidc: Option<oidc::Oidc>,
     pub notify: notify::Notifier,
+    pub power: power::Power,
     /// Where the local machine's collector writes (`DRIFTWATCH_HOST_STATE`).
     pub host_state: Option<std::path::PathBuf>,
 }
@@ -123,6 +125,8 @@ impl AppState {
                 self.search_domain.clone(),
             ));
         }
+        let power = self.db.power_controls()?;
+        self.registry.set_power(power);
         self.registry.set_machines(list).await;
         Ok(())
     }
@@ -223,6 +227,7 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
 
     let state = Arc::new(AppState {
         notify,
+        power: power::Power::new(pki::web_client_config(None)?),
         host_state,
         rp,
         secure_cookies: public.https,
@@ -242,6 +247,7 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
     notify::outbox::spawn(state.clone());
     notify::engine::spawn(state.clone());
     history::spawn(state.clone());
+    power::spawn(state.clone());
     tokio::spawn(
         state
             .registry

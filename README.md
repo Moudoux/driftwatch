@@ -10,6 +10,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Usage at a glance.** CPU, memory, disk, network and uptime of every machine and every container, live, with graphs of each machine's CPU, memory and network over the last hour, day or week.
 - **Notifications through [Switchboard](https://github.com/Moudoux/switchboard).** Rules for a machine going offline, a container crashing, restarting or turning unhealthy, or a log line matching some text, each with its own machines, containers and priority.
 - **Host alerts (optional).** With a small collector on a server: unknown SSH logins, waiting updates, a needed restart and failed services.
+- **Power control (optional).** Turn a machine on and off from its page, through a network power button.
 - **MCP for AI agents.** Let an agent such as Claude read and search containers' logs to help you debug, with a scoped, expiring key. Read only.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
@@ -35,8 +36,9 @@ The control server opens connections to the agents; agents never connect out. An
 | Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
 | Notifications | Only `POST /api/v1/notify` with the source's token goes to Switchboard, at the address in `DRIFTWATCH_SWITCHBOARD_URL` (https, or http only to loopback or a container name on the same Docker network). Redirects aren't followed. The token is kept in the database and never sent back to the browser, which sees its last four characters. A log rule can leave the line itself out of the notification. |
 | Host alerts | The agent gets no access to the host for these: it reads two small files from a read-only mount, written by a collector you run there. Their content is treated as untrusted, bounded and cleaned on both sides. Which logins are approved is decided and stored on the control server, so a compromised server can't approve its own. Someone with root on a server can still stop or fake its collector. Host data isn't available through MCP. |
+| Power control | Off until it is set up for a machine. The credentials of the power button are kept in the database and never sent back to the browser. A button on the LAN has no https, so the login is HTTP digest: the password itself doesn't cross the network, but someone who can change its traffic could still press it. MCP keys can't use it. |
 | MCP | `POST /mcp` takes only a bearer key (`dwmcp_…`), never a cookie, and refuses a browser `Origin` other than the UI's own. Keys are stored as SHA-256, expire within a year, are scoped to machines and container name patterns, and have separate switches for logs (optionally only the last hours), usage and notifications. Every tool is read only. Each call is logged for 30 days, under *Settings → MCP access*. |
-| Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key. Agent private keys are shown once and never stored by the control server. |
+| Secrets at rest | The control server's SQLite database (`/data/driftwatch.db`, mode 600) holds the CA key, the Switchboard token and the power buttons' passwords. Agent private keys are shown once and never stored by the control server. |
 
 ## Setup
 
@@ -182,6 +184,19 @@ Driftwatch can tell you about the servers themselves: a login it doesn't know, u
 - **Nothing is lost**: these alerts are stored with the read position and sent until Switchboard takes them, over an outage of Switchboard and a restart of the control server. After a crash one may come twice, with the same `data.alertId`. With notifications (or the rule) off, logins are still listed, but not sent later.
 - What needs attention is said once: an update once per version, a service until it has been well for 10 minutes.
 - Notifications carry the tag `security` (logins, unwatched) or `maintenance` (attention), for routing in Switchboard.
+
+## Power control
+
+A machine that something else can switch on, such as a home server with a network power button, can be turned on and off from its page. Set it up under *Settings → Agents → ⋯ → Power control*; Driftwatch logs in to the device once, without pressing anything, before it saves.
+
+| Controlled by | Needs | How it works |
+| --- | --- | --- |
+| **Network power button** | an ESP8266 or similar wired to the motherboard's power pins: `GET /`, `POST /press` (a short press) and `POST /force-off` (a long one), over http with an HTTP digest login (MD5) | *Turn on* and *Shut down* press shortly, *Force off* holds the button |
+
+- **Only the control server** talks to the device, so it must be able to reach it. From a container, use an IP address: names in `.local` usually don't resolve there.
+- **Whether the machine is on** is asked of its agent right before each press, since a press does the opposite on a machine that is in the other state. *Turn on* is refused while the machine answers at all, and *Shut down* while it doesn't.
+- **A machine you turned off isn't offline**: it shows as off, and *Machine offline* rules say nothing until it has been turned on and stays away for 10 minutes. This survives a restart of the control server.
+- *Shut down* only asks. What a press does is up to the operating system (on Linux, `HandlePowerKey` in `logind.conf`, `poweroff` by default).
 
 ## MCP for AI agents
 

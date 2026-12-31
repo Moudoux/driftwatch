@@ -1,8 +1,8 @@
-import { Pencil, Plus, RotateCcw, Server, Trash2 } from "lucide-react";
+import { Pencil, Plus, Power, RotateCcw, Server, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
-import type { AgentRow, AgentSnippet, MachineStatus } from "../../lib/types";
+import type { AgentRow, AgentSnippet, MachineStatus, PowerState } from "../../lib/types";
 import {
   Badge,
   Button,
@@ -22,9 +22,11 @@ import {
   Section,
   toast,
 } from "../ui";
+import { expectedAway, powerText } from "../Power";
+import { PowerDialog } from "./PowerDialog";
 import { SnippetDialog } from "./SnippetDialog";
 
-type Entry = { agent: AgentRow; status: MachineStatus };
+type Entry = { agent: AgentRow; status: MachineStatus; power: PowerState | null };
 
 function slug(s: string) {
   return (
@@ -42,6 +44,7 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<AgentRow | null>(null);
   const [deleting, setDeleting] = useState<AgentRow | null>(null);
+  const [powering, setPowering] = useState<AgentRow | null>(null);
   const [reissuing, setReissuing] = useState<AgentRow | null>(null);
   const [snippet, setSnippet] = useState<{ agent: AgentRow; snippet: AgentSnippet; reissued?: boolean } | null>(null);
 
@@ -84,21 +87,24 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
             </EmptyState>
           ) : (
             <List>
-              {entries.map(({ agent: a, status: s }) => (
+              {entries.map(({ agent: a, status: s, power }) => {
+                const off = expectedAway({ online: s.online, power });
+                return (
                 <ListItem
                   key={a.id}
                   icon={<Server className="size-4" />}
                   title={a.name}
                   badges={
-                    <Badge tone={s.online ? "ok" : "bad"}>
+                    <Badge tone={s.online ? "ok" : off ? "neutral" : "bad"}>
                       <span className="size-1.5 rounded-full bg-current" />
-                      {s.online ? "Online" : "Offline"}
+                      {s.online ? "Online" : off ? "Off" : "Offline"}
                     </Badge>
                   }
                   actions={
                     <Menu
                       items={[
                         { label: "Edit", icon: <Pencil className="size-3.5" />, onSelect: () => setEditing(a) },
+                        { label: "Power control", icon: <Power className="size-3.5" />, onSelect: () => setPowering(a) },
                         {
                           label: "Reissue certificate",
                           icon: <RotateCcw className="size-3.5" />,
@@ -120,6 +126,8 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
                       {s.latencyMs !== null && ` · ${s.latencyMs} ms away`}
                       {s.info && ` · version ${s.info.version}`}
                     </span>
+                  ) : off ? (
+                    <span className="block">{powerText(power)}</span>
                   ) : (
                     <>
                       {s.error && <span className="block break-words text-bad">{s.error}</span>}
@@ -132,7 +140,8 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
                     {a.address}:{a.port} · certificate from {formatDate(a.certIssuedAt)}
                   </span>
                 </ListItem>
-              ))}
+                );
+              })}
             </List>
           )}
         </Card>
@@ -162,6 +171,17 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
           snippet={snippet.snippet}
           reissued={snippet.reissued}
           online={entries.some((e) => e.agent.id === snippet.agent.id && e.status.online)}
+        />
+      )}
+      {powering && (
+        <PowerDialog
+          agent={powering}
+          onClose={() => setPowering(null)}
+          onSaved={() => {
+            setPowering(null);
+            load();
+            onChanged();
+          }}
         />
       )}
       {reissuing && (

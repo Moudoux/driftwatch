@@ -19,7 +19,7 @@ use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, history, hosts, mcp, notify, oidc, snippets};
+use super::{App, history, hosts, mcp, notify, oidc, power, snippets};
 use crate::model::valid_container_ref;
 
 #[derive(Debug)]
@@ -85,6 +85,11 @@ pub fn router(app: App) -> Router {
             "/machines/{id}/host",
             get(hosts::show).delete(hosts::forget),
         )
+        .route(
+            "/machines/{id}/power",
+            get(power::show).put(power::save).delete(power::remove),
+        )
+        .route("/machines/{id}/power/action", post(power::act))
         .route("/host-logins", get(hosts::list))
         .route("/host-logins/known", post(hosts::approve))
         .route(
@@ -266,7 +271,8 @@ async fn list_agents(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     let mut out = Vec::new();
     for row in app.db.agents()? {
         let status = app.registry.status(&row.id).await;
-        out.push(json!({ "agent": row, "status": status }));
+        let power = app.registry.power(&row.id);
+        out.push(json!({ "agent": row, "status": status, "power": power }));
     }
     Ok(Json(out))
 }

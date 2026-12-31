@@ -367,12 +367,21 @@ impl Engine {
             }
             st.error = None;
         } else {
-            let since = *st.offline_since.get_or_insert(now);
+            // Turned off (or on) from here: nothing to tell, and the wait only
+            // starts once it should be back. What was told before stays, for
+            // "back online".
+            if o.expected_away && st.alerted.is_empty() {
+                st.offline_since = None;
+            }
+            let since = match st.offline_since {
+                None if o.expected_away => now,
+                _ => *st.offline_since.get_or_insert(now),
+            };
             st.error.clone_from(&o.error);
             for rule in cur
                 .rules
                 .iter()
-                .filter(|r| r.spec.enabled && r.covers_machine(&id))
+                .filter(|r| r.spec.enabled && r.covers_machine(&id) && !o.expected_away)
             {
                 let Kind::MachineOffline { after_secs, .. } = rule.spec.kind else {
                     continue;
@@ -978,6 +987,16 @@ mod tests {
     }
 
     async fn observe(e: &mut Engine, id: &str, online: bool, containers: Vec<ContainerInfo>) {
+        observe_as(e, id, online, containers, false).await;
+    }
+
+    async fn observe_as(
+        e: &mut Engine,
+        id: &str,
+        online: bool,
+        containers: Vec<ContainerInfo>,
+        expected_away: bool,
+    ) {
         let machine = e.app.registry.get(id).await.unwrap();
         e.observed(Observation {
             machine,
@@ -985,6 +1004,7 @@ mod tests {
             error: (!online).then(|| "connection refused".to_string()),
             containers,
             host: None,
+            expected_away,
         });
     }
 
@@ -1024,6 +1044,42 @@ mod tests {
         let log = t.app.db.notify_log(10, true).unwrap();
         assert_eq!(log.len(), 2);
         assert!(log.iter().all(|l| l.status == "sent"), "{log:?}");
+    }
+
+    /// Turned off from Driftwatch, a machine isn't reported as offline, until
+    /// it fails to come back.
+    #[tokio::test]
+    async fn turned_off_is_not_offline() {
+        let (t, inbox) = connected(&[rule(
+            Kind::MachineOffline {
+                after_secs: 0,
+                recovery: true,
+            },
+            None,
+            None,
+        )])
+        .await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        observe(&mut e, "pi", true, vec![]).await;
+        observe_as(&mut e, "pi", false, vec![], true).await;
+        observe_as(&mut e, "pi", false, vec![], true).await;
+        observe(&mut e, "pi", true, vec![]).await;
+        assert!(inbox.quiet().await);
+
+        // Starting, but it didn't come up in time.
+        observe_as(&mut e, "pi", false, vec![], true).await;
+        observe(&mut e, "pi", false, vec![]).await;
+        assert_eq!(inbox.wait(1).await[0].1["title"], "Raspberry Pi is offline");
+        // Started from here after that: it still says when it is back, and
+        // the next time it goes away counts again.
+        observe_as(&mut e, "pi", false, vec![], true).await;
+        observe(&mut e, "pi", true, vec![]).await;
+        assert_eq!(
+            inbox.wait(1).await[0].1["title"],
+            "Raspberry Pi is back online"
+        );
+        observe(&mut e, "pi", false, vec![]).await;
+        assert_eq!(inbox.wait(1).await.len(), 1);
     }
 
     /// The server stops with notifications queued; the next run sends them,

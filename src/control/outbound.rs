@@ -1,5 +1,5 @@
 //! HTTP(S) client for the services the control server calls on its own: the
-//! OpenID Connect issuer and Switchboard. hyper over rustls (aws-lc-rs).
+//! OpenID Connect issuer, Switchboard and power control. hyper over rustls (aws-lc-rs).
 //! Redirects are never followed, so a secret sent to one address can't be
 //! sent on to another.
 
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use axum::http::{HeaderValue, Method, Request, StatusCode, header};
+use axum::http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use serde::de::DeserializeOwned;
@@ -53,13 +53,19 @@ impl HttpClient {
     /// Sends a request and reads the answer, up to `MAX_BODY` bytes, within
     /// the client's timeout.
     pub async fn send(&self, req: Request<Vec<u8>>) -> Result<(StatusCode, Bytes)> {
+        let res = self.fetch(req).await?;
+        Ok((res.status(), res.into_body()))
+    }
+
+    /// `send`, with the answer's headers.
+    pub async fn fetch(&self, req: Request<Vec<u8>>) -> Result<Response<Bytes>> {
         match tokio::time::timeout(self.timeout, self.send_inner(req)).await {
             Ok(r) => r,
             Err(_) => bail!("request timed out"),
         }
     }
 
-    async fn send_inner(&self, req: Request<Vec<u8>>) -> Result<(StatusCode, Bytes)> {
+    async fn send_inner(&self, req: Request<Vec<u8>>) -> Result<Response<Bytes>> {
         let (mut parts, body) = req.into_parts();
         let uri = parts.uri.clone();
         let https = match uri.scheme_str() {
@@ -107,12 +113,12 @@ impl HttpClient {
         } else {
             crate::http::send(tcp, req).await?
         };
-        let status = res.status();
-        let body = Limited::new(res.into_body(), MAX_BODY)
+        let (head, body) = res.into_parts();
+        let body = Limited::new(body, MAX_BODY)
             .collect()
             .await
             .map_err(|e| anyhow!("read response from {host}: {e}"))?
             .to_bytes();
-        Ok((status, body))
+        Ok(Response::from_parts(head, body))
     }
 }

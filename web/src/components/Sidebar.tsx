@@ -4,6 +4,7 @@ import { health, stateColor } from "../lib/format";
 import { href, type Route } from "../lib/router";
 import type { ContainerInfo, Machine } from "../lib/types";
 import { Logo } from "./Logo";
+import { expectedAway, powerText } from "./Power";
 import { cx, IconButton, Input, Kbd, StatusDot } from "./ui";
 
 export interface Group {
@@ -190,15 +191,15 @@ const MachineNode = memo(function MachineNode({ m, route, query }: { m: Machine;
                 {running}
               </span>
             )}
-            <StatusDot online={m.online} />
+            <StatusDot online={m.online} off={expectedAway(m)} />
           </span>
         </a>
       </div>
       {expanded && (
         <div>
           {!m.online && (
-            <div className="mb-1 ml-[25px] mr-1 line-clamp-2 break-words py-1 text-xs leading-snug text-fg-faint" title={m.error ?? undefined}>
-              {m.error ? `Offline: ${m.error}` : "Not connected yet"}
+            <div className="mb-1 ml-[25px] mr-1 line-clamp-2 break-words py-1 text-xs leading-snug text-fg-faint" title={expectedAway(m) ? undefined : (m.error ?? undefined)}>
+              {expectedAway(m) ? powerText(m.power) : m.error ? `Offline: ${m.error}` : "Not connected yet"}
             </div>
           )}
           {groups.map((g) =>

@@ -108,6 +108,25 @@ export interface Machine extends MachineStatus {
   name: string;
   kind: "local" | "agent";
   address: string | null;
+  /** Null without power control. */
+  power: PowerState | null;
+}
+
+export type PowerAction = "on" | "off" | "forceOff";
+
+export interface PowerState {
+  kind: PowerSettings["kind"];
+  /** Set while Driftwatch turned it on or off and it is away, or about to be. */
+  phase: "starting" | "stopping" | "off" | null;
+  /** Unix seconds: when the phase began. */
+  since: number | null;
+}
+
+/** As the server gives them: without the password. */
+export interface PowerSettings {
+  kind: "powerButton";
+  address: string;
+  username: string;
 }
 
 export interface AgentRow {
