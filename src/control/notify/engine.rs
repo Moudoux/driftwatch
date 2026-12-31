@@ -8,7 +8,8 @@
 //!   compose-recreated container is the same one. A new id means it was
 //!   recreated, which a container rule doesn't mention. Each rule tells
 //!   about a container once, until it has run (healthily) for
-//!   [`STABLE_SECS`] again.
+//!   [`STABLE_SECS`] again. Stopping and starting with a machine that is
+//!   turned off and on from here is no news.
 //! - **Updates**: a container recreated with another image, compared with
 //!   what [`Images`] stored, so also one made while this server was down.
 //! - **Log lines** are followed only for running containers that an enabled
@@ -140,6 +141,8 @@ struct MachineState {
     online: bool,
     offline_since: Option<i64>,
     error: Option<String>,
+    /// It went away, or came up, because of a power action from here.
+    power_cycled: bool,
     /// Machine rules that said it is offline.
     alerted: HashSet<i64>,
     /// By name; empty until the first poll that reached it.
@@ -329,6 +332,7 @@ impl Engine {
                 online: o.online,
                 offline_since: None,
                 error: None,
+                power_cycled: false,
                 alerted: HashSet::new(),
                 containers: HashMap::new(),
                 listed: Vec::new(),
@@ -366,7 +370,15 @@ impl Engine {
                 }
             }
             st.error = None;
+            if std::mem::take(&mut st.power_cycled) {
+                // Its containers went down with it. One that fails now still
+                // counts.
+                for c in st.containers.values_mut() {
+                    c.state = "off".into();
+                }
+            }
         } else {
+            st.power_cycled |= o.expected_away;
             // Turned off (or on) from here: nothing to tell, and the wait only
             // starts once it should be back. What was told before stays, for
             // "back online".
@@ -438,6 +450,10 @@ impl Engine {
             }
             // After queueing: a crash in between tells twice, not never.
             changes.store(&app.db, &id);
+        }
+        // While it shuts down its containers stop too. They are compared with
+        // how they were before that, should it stay on after all.
+        if o.online && !o.expected_away {
             let mut next = HashMap::new();
             for c in &o.containers {
                 let snap = Snap::of(c);
@@ -519,6 +535,8 @@ impl Engine {
             self.container_alerts
                 .retain(|(_, m, c)| *m != id || next.contains_key(c));
             st.containers = next;
+        }
+        if o.online {
             st.listed = o.containers;
         }
 
@@ -1080,6 +1098,86 @@ mod tests {
         );
         observe(&mut e, "pi", false, vec![]).await;
         assert_eq!(inbox.wait(1).await.len(), 1);
+    }
+
+    /// Containers stop and start with a machine that is turned off and on
+    /// from Driftwatch, which is no news. One that fails after that is.
+    #[tokio::test]
+    async fn containers_of_a_machine_turned_off_and_on() {
+        let (t, inbox) = connected(&[rule(container(true), None, None)]).await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let up = |n: &str, status: &str| info(n, "running", status);
+        let before = || vec![up("web", "Up 2 hours"), up("db", "Up 2 hours")];
+        let stopping = || {
+            vec![
+                info("web", "exited", "Exited (137) 1 second ago"),
+                up("db", "Up 2 hours"),
+            ]
+        };
+        observe(&mut e, "pi", true, before()).await;
+        observe_as(&mut e, "pi", true, stopping(), true).await;
+        observe_as(&mut e, "pi", false, vec![], true).await;
+        // The db hasn't been started again.
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![
+                up("web", "Up 5 seconds"),
+                info("db", "exited", "Exited (255) 5 minutes ago"),
+            ],
+        )
+        .await;
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![up("web", "Up 2 minutes"), up("db", "Up 2 minutes")],
+        )
+        .await;
+        assert!(inbox.quiet().await);
+
+        // A restart after that counts.
+        let restarted = vec![up("web", "Up 3 seconds"), up("db", "Up 3 minutes")];
+        observe(&mut e, "pi", true, restarted).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "web is restarting on Raspberry Pi");
+
+        // One that can't start after the machine is turned on does too.
+        observe(&mut e, "nas", true, before()).await;
+        observe_as(&mut e, "nas", false, vec![], true).await;
+        let looping = vec![
+            info("web", "restarting", "Restarting (1) 1 second ago"),
+            up("db", "Up 5 seconds"),
+        ];
+        observe(&mut e, "nas", true, looping).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["data"]["kind"], "container_restarting");
+        assert_eq!(got[0].1["data"]["container"], "web");
+    }
+
+    /// Asked to shut down, but it stayed on: what failed meanwhile is told.
+    #[tokio::test]
+    async fn containers_of_a_machine_that_stays_on() {
+        let (t, inbox) = connected(&[rule(container(true), None, None)]).await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let failed = || vec![info("web", "exited", "Exited (1) 1 minute ago")];
+        observe(
+            &mut e,
+            "pi",
+            true,
+            vec![info("web", "running", "Up 2 hours")],
+        )
+        .await;
+        observe_as(&mut e, "pi", true, failed(), true).await;
+        assert!(inbox.quiet().await);
+        observe(&mut e, "pi", true, failed()).await;
+        assert_eq!(
+            inbox.wait(1).await[0].1["title"],
+            "web stopped on Raspberry Pi"
+        );
     }
 
     /// The server stops with notifications queued; the next run sends them,

@@ -195,7 +195,7 @@ A machine that something else can switch on, such as a home server with a networ
 
 - **Only the control server** talks to the device, so it must be able to reach it. From a container, use an IP address: names in `.local` usually don't resolve there.
 - **Whether the machine is on** is asked of its agent right before each press, since a press does the opposite on a machine that is in the other state. *Turn on* is refused while the machine answers at all, and *Shut down* while it doesn't.
-- **A machine you turned off isn't offline**: it shows as off, and *Machine offline* rules say nothing until it has been turned on and stays away for 10 minutes. This survives a restart of the control server.
+- **A machine you turned off isn't offline**: it shows as off, and *Machine offline* rules say nothing until it has been turned on and stays away for 10 minutes. This survives a restart of the control server. *Container* rules don't mention its containers stopping and starting with it either; one that keeps crashing or turns unhealthy once the machine is back still counts.
 - *Shut down* only asks. What a press does is up to the operating system (on Linux, `HandlePowerKey` in `logind.conf`, `poweroff` by default).
 
 ## MCP for AI agents
