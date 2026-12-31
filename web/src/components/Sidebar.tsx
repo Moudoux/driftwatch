@@ -35,7 +35,8 @@ function matches(c: ContainerInfo, q: string) {
   return [c.name, c.image, c.project, c.service].some((v) => v?.toLowerCase().includes(q));
 }
 
-function useExpanded(key: string, initial: boolean): [boolean, () => void] {
+/** Open or closed, remembered in this browser. */
+export function useExpanded(key: string, initial: boolean): [boolean, () => void] {
   const storageKey = `dw:open:${key}`;
   const [open, setOpen] = useState(() => {
     try {

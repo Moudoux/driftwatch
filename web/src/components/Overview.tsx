@@ -1,21 +1,19 @@
 import { ChevronRight, Plus, Server } from "lucide-react";
+import { useId } from "react";
 import { health, relativeTime, stateColor } from "../lib/format";
 import { href, navigate } from "../lib/router";
 import type { Machine } from "../lib/types";
 import { expectedAway, powerText } from "./Power";
-import { groupContainers } from "./Sidebar";
+import { groupContainers, useExpanded } from "./Sidebar";
 import { HostUsage, hardware, software } from "./Usage";
 import { Button, Card, cx, EmptyState, List, Loading, StatusDot } from "./ui";
 
 function Stat({ label, value, of }: { label: string; value: number; of?: number }) {
   return (
-    <div>
-      <div className="text-xs text-fg-muted">{label}</div>
-      <div className="mt-1 text-2xl font-semibold tabular-nums tracking-tight text-fg">
-        {value}
-        {of !== undefined && <span className="text-base font-medium text-fg-faint"> of {of}</span>}
-      </div>
-    </div>
+    <span className="whitespace-nowrap">
+      <span className="font-semibold text-fg">{value}</span>
+      {of !== undefined && ` of ${of}`} {label}
+    </span>
   );
 }
 
@@ -96,14 +94,14 @@ export function Overview({ machines, loaded }: { machines: Machine[]; loaded: bo
           </Card>
         ) : (
           <>
-            <div className="mt-5 flex flex-wrap gap-x-12 gap-y-4">
-              <Stat label="Machines online" value={machines.filter((m) => m.online).length} of={machines.length} />
+            <div className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-[13px] tabular-nums text-fg-muted">
+              <Stat label="machines online" value={machines.filter((m) => m.online).length} of={machines.length} />
               <Stat
-                label="Containers running"
+                label="containers running"
                 value={containers.filter((c) => c.state === "running").length}
                 of={containers.length}
               />
-              <Stat label="Compose projects" value={projects.size} />
+              <Stat label={projects.size === 1 ? "compose project" : "compose projects"} value={projects.size} />
             </div>
 
             {wrong.length > 0 && (
@@ -133,7 +131,11 @@ export function Overview({ machines, loaded }: { machines: Machine[]; loaded: bo
 
             <section className="mt-7">
               <h2 className="mb-2.5 text-[13px] font-semibold text-fg">Machines</h2>
-              <div className="grid items-start gap-4 xl:grid-cols-2">
+              {/* As many columns as fit; the cap keeps one or two machines from stretching across a wide screen. */}
+              <div
+                className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,28rem),1fr))] items-start gap-4"
+                style={{ maxWidth: `${machines.length * 48}rem` }}
+              >
                 {machines.map((m) => (
                   <MachineCard key={m.id} m={m} />
                 ))}
@@ -147,8 +149,6 @@ export function Overview({ machines, loaded }: { machines: Machine[]; loaded: bo
 }
 
 function MachineCard({ m }: { m: Machine }) {
-  const groups = groupContainers(m.containers);
-  const running = m.containers.filter((c) => c.state === "running").length;
   return (
     <Card className="overflow-hidden">
       <a
@@ -164,8 +164,12 @@ function MachineCard({ m }: { m: Machine }) {
           <div className="mt-1 space-y-0.5 pl-4 text-xs text-fg-faint">
             {m.info ? (
               <>
-                <div className="text-fg-muted">{hardware(m.info)}</div>
-                <div>{software(m.info)}</div>
+                <div className="text-fg-muted sm:truncate" title={hardware(m.info)}>
+                  {hardware(m.info)}
+                </div>
+                <div className="sm:truncate" title={software(m.info)}>
+                  {software(m.info)}
+                </div>
               </>
             ) : (
               (m.address ?? "")
@@ -174,12 +178,7 @@ function MachineCard({ m }: { m: Machine }) {
         </div>
         <div className="shrink-0 text-right text-xs tabular-nums text-fg-faint">
           {m.online ? (
-            <>
-              <div className="text-fg-muted">
-                {running}/{m.containers.length} running
-              </div>
-              {m.latencyMs !== null && <div title="Time to reach the agent">{m.latencyMs} ms</div>}
-            </>
+            m.latencyMs !== null && <div title="Time to reach the agent">{m.latencyMs} ms</div>
           ) : (
             <div>{powerText(m.power) ?? (m.lastSeen ? `Last seen ${relativeTime(m.lastSeen)}` : "Not connected yet")}</div>
           )}
@@ -191,46 +190,85 @@ function MachineCard({ m }: { m: Machine }) {
           <HostUsage m={m} />
         </div>
       )}
-      {m.online && groups.length > 0 && (
-        <div className="border-t border-line">
-          {groups.map((g) =>
-            g.project ? (
-              <a
-                key={g.project}
-                href={href({ name: "project", machine: m.id, project: g.project })}
-                className="flex h-10 items-center gap-3 border-b border-line px-5 text-[13px] -outline-offset-2 transition-colors duration-75 last:border-b-0 hover:bg-hover"
-              >
-                <span className="truncate font-medium text-fg">{g.project}</span>
-                <span className="flex min-w-0 flex-1 items-center gap-1">
-                  {g.containers.map((c) => (
-                    <span
-                      key={c.id}
-                      title={`${c.service ?? c.name}: ${c.state}`}
-                      className={cx("size-1.5 shrink-0 rounded-full", stateColor(c.state))}
-                    />
-                  ))}
-                </span>
-                <span className="text-xs tabular-nums text-fg-faint">
-                  {g.containers.filter((c) => c.state === "running").length}/{g.containers.length}
-                </span>
-              </a>
-            ) : (
-              <div key="loose" className="flex flex-wrap gap-1.5 px-5 py-3">
-                {g.containers.map((c) => (
-                  <a
-                    key={c.id}
-                    href={href({ name: "container", machine: m.id, container: c.name })}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-line-strong px-2.5 text-xs text-fg-muted transition-colors duration-75 hover:bg-hover hover:text-fg"
-                  >
-                    <span className={cx("size-1.5 rounded-full", stateColor(c.state))} />
-                    {c.name}
-                  </a>
-                ))}
-              </div>
-            ),
-          )}
-        </div>
-      )}
+      {m.online && <Containers m={m} />}
     </Card>
+  );
+}
+
+const itemClass =
+  "flex h-8 min-w-0 items-center gap-2.5 rounded-lg px-2.5 text-[13px] transition-colors duration-75 hover:bg-hover";
+
+/** A machine's projects and containers, closed until asked for. */
+function Containers({ m }: { m: Machine }) {
+  const [open, toggle] = useExpanded(`overview:${m.id}`, false);
+  const id = useId();
+  const total = m.containers.length;
+  if (total === 0) return <div className="border-t border-line px-5 py-2.5 text-[13px] text-fg-faint">No containers</div>;
+  const running = m.containers.filter((c) => c.state === "running").length;
+  const projects = new Set(m.containers.flatMap((c) => c.project ?? [])).size;
+  return (
+    <div className="border-t border-line">
+      <button
+        type="button"
+        onClick={toggle}
+        aria-expanded={open}
+        aria-controls={id}
+        className="flex h-10 w-full items-center gap-2 px-5 text-left text-[13px] tabular-nums text-fg-muted -outline-offset-2 transition-colors duration-75 hover:bg-hover hover:text-fg"
+      >
+        <ChevronRight
+          className={cx("-ml-0.5 size-3.5 shrink-0 text-fg-faint transition-transform duration-100", open && "rotate-90")}
+        />
+        <span className="flex-1 truncate">
+          {running} of {total} {total === 1 ? "container" : "containers"} running
+        </span>
+        {projects > 0 && (
+          <span className="shrink-0 text-xs text-fg-faint">
+            {projects} {projects === 1 ? "project" : "projects"}
+          </span>
+        )}
+      </button>
+      <div
+        id={id}
+        hidden={!open}
+        className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,12rem),1fr))] gap-x-2 px-2.5 pb-2.5"
+      >
+        {open &&
+          groupContainers(m.containers).flatMap((g) =>
+            g.project
+              ? [
+                  <a
+                    key={`p/${g.project}`}
+                    href={href({ name: "project", machine: m.id, project: g.project })}
+                    className={itemClass}
+                  >
+                    <span className="truncate font-medium text-fg">{g.project}</span>
+                    <span className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+                      {g.containers.map((c) => (
+                        <span
+                          key={c.id}
+                          title={`${c.service ?? c.name}: ${c.state}`}
+                          className={cx("size-1.5 shrink-0 rounded-full", stateColor(c.state))}
+                        />
+                      ))}
+                    </span>
+                    <span className="text-xs tabular-nums text-fg-faint">
+                      {g.containers.filter((c) => c.state === "running").length}/{g.containers.length}
+                    </span>
+                  </a>,
+                ]
+              : g.containers.map((c) => (
+                  <a
+                    key={`c/${c.id}`}
+                    href={href({ name: "container", machine: m.id, container: c.name })}
+                    title={`${c.name}: ${c.state}`}
+                    className={cx(itemClass, "text-fg-muted hover:text-fg")}
+                  >
+                    <span className="truncate">{c.name}</span>
+                    <span className={cx("size-1.5 shrink-0 rounded-full", stateColor(c.state))} />
+                  </a>
+                )),
+          )}
+      </div>
+    </div>
   );
 }
