@@ -1,9 +1,10 @@
 # Jobs: run a container on another machine, with the submitter's own files
 
-Status (2026-12-31): design, reviewed once, nothing is built. The first step is the prototype under "Build order".
+Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". Next is phase 1.
+Four connections per mount still have to pass the test with cut streams.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
-measured, **[verify]** is an assumption that the prototype has to prove.
+measured, **[verify]** is an assumption that still has to be proved.
 
 ## Goal
 
@@ -61,9 +62,10 @@ Not goals: a cluster scheduler, services that keep running, building images, liv
 - If a connection breaks, the kernel connects again and repeats its calls. The library has to make that safe ("Repeated
   calls").
 - There are Rust servers. `nfs3_server` 0.12 (BSD-3) has COMMIT, zero-copy writes and a check of the caller's uid;
-  `nfsserve` 0.11 has none of those and always answers `FILE_SYNC` **[source]**. Use `nfs3_server`, as a fork or with
-  changes upstream: it only serves TCP listeners (`process_socket` is private), and it drops repeated calls instead of
-  answering them.
+  `nfsserve` 0.11 has none of those and always answers `FILE_SYNC` **[source]**. Use a fork of `nfs3_server`,
+  or changes upstream. It has to serve any byte stream (`process_socket` is private), answer repeated calls instead of dropping
+  them, check permissions in `ACCESS` (it grants everything), report the real free space, tell `RMDIR` from `REMOVE`, and
+  refuse hard links and FIFOs with `EPERM` **[source]**.
 - 9p can't recover from a lost connection. SMB's Linux semantics are weaker. FUSE needs privileges on the worker.
 
 ## A job, step by step
@@ -115,7 +117,8 @@ defaults" has the details.
   server name, CA and a token for this job alone come over the mutual TLS link when the job starts.
 - **Data over Tailscale**: Driftwatch opens the same stream towards the agent, `GET /v1/jobs/{id}/data/{conn}`.
 
-One TCP connection from the worker's kernel is one data stream end to end. Nothing is multiplexed on top, so each has
+One TCP connection from the worker's kernel is one data stream end to end. Each mount has four (`nconnect=4`), so that a reverse
+proxy can use more than one core for them. Nothing is multiplexed on top, so each has
 TCP's own flow control and a slow one doesn't block another. Driftwatch copies between the two with fixed buffers.
 
 ### Who may open what
@@ -143,13 +146,15 @@ The agent creates one Docker volume per mount, named after the job:
 ```text
 driver local, type=nfs, device=:/<random>/<n>
 o=addr=<agent>,port=<p>,mountport=<p>,nfsvers=3,proto=tcp,mountproto=tcp,hard,nolock,nosuid,nodev,noresvport,
-  rsize=1048576,wsize=1048576,acregmin=1,acregmax=5,acdirmin=1,acdirmax=5
+  rsize=1048576,wsize=1048576,acregmin=1,acregmax=5,acdirmin=1,acdirmax=5,nconnect=4
 ```
 
 - **`NoCopy` must be set** on the mount. Docker otherwise copies what the image has at that path into an empty volume,
   which would write the image's files into the submitter's folder.
 - `<agent>` is a **fixed** address on the agent's own Docker network, since it is part of the mount: if it changed, a running
-  job would hang. The worker's kernel reaches it without a published port **[verify]**.
+  job would hang. The worker's kernel reaches it without a published port **[measured]**.
+- **The agent doesn't share another container's network**, such as that of a Tailscale container. When that one restarts, the
+  agent keeps the old network: it looks healthy, but nothing reaches it, and the fixed address is gone.
 - The `ac…` options keep attributes for at most 5 seconds. The kernel's defaults go up to a minute.
 - `nolock`: locks work between the job's processes, not between the job and the submitter.
 - Read-only mounts are read-only in Docker **and** refused in the library.
@@ -184,10 +189,16 @@ volumes, starts before the job's container and ends after it.
 
 Docker may shift the ids in containers (`userns-remap`): uid 1000 in the job is, say, 201000 for the worker's kernel, and
 that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_map`, since it runs under the same Docker
-**[verify]**, and tells the library.
+**[measured]**, and tells the library.
 
 - The library shows files that the submitter owns as owned by the job's user, and all others as `nobody`.
+- The library accepts calls from the job's user, from container root (the keeper), and from the worker's root or without a user
+  (Docker's mount). It refuses all others.
 - Every access is made by the submitter's process, so the operating system decides, with the submitter's groups.
+- **One exception: the mode of the submitter's own files.** A program may write through a descriptor to a file that it made
+  read-only, but NFS has no open files, and the library may have to open it again. If only the mode is in the way, it adds the
+  owner's read and write permission, opens the file and puts the mode back. What a program may open is still decided by
+  `ACCESS`, which goes by the mode.
 - New files belong to the submitter. A `chown` to anyone else fails, as it would for the submitter.
 - `user = image` keeps the image's own user, for images that need root. Files still belong to the submitter.
 
@@ -210,8 +221,9 @@ inode it had:
 After a broken connection the kernel repeats calls that may have run already. A second `rename` or `mkdir` would then
 fail, and the job would see an error that never happened.
 
-- The library keeps the answers of calls that change names (`CREATE`, `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR`, `RENAME`) and of
-  `SETATTR`, for the whole job and across its connections. The key is the call's id, its procedure and a hash of its arguments.
+- The library keeps the last 131,072 answers of calls that change names (`CREATE`, `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR`,
+  `RENAME`) and of `SETATTR`, across the job's connections. The kernel only repeats calls that had no answer yet. The key is the
+  call's id, its procedure and a hash of its arguments.
 - A repeat gets the stored answer. A repeat of a call that still runs waits for it.
 - Reads and writes simply run again.
 
@@ -220,7 +232,7 @@ fail, and the job would see an error that never happened.
 - **Small files are slow**: each open is a round trip. Builds and temporary files belong in **scratch space**, a folder on
   the worker's own disk that is deleted with the job (`--scratch /build`).
 - **Changes show up with a delay of up to 5 seconds** on the job's side. The job's own writes arrive on close or `fsync`.
-- No hard links, FIFOs or device files; the server library refuses them **[source]**. No extended attributes, no inotify.
+- No hard links, FIFOs or device files; the library refuses them with `EPERM`. No extended attributes, no inotify.
 - A file deleted while open becomes `.nfs…` until it is closed. A killed job can leave one behind. The library removes those
   that this job's own `RENAME` calls made, no others.
 - No live SQLite databases: locks don't reach the submitter.
@@ -252,7 +264,7 @@ A job that is `cancelled` or `lost` starts with step 4. Otherwise a killed proce
 
 | What | Then |
 |---|---|
-| A data stream breaks | The agent closes the kernel's connection once. The kernel connects again after about 3 seconds, the agent holds that connection until there is a new stream, and the kernel repeats its calls. |
+| A data stream breaks | The agent closes the kernel's connection once. The kernel connects again at once, or 3 seconds after its last attempt if that is later. The agent holds that connection until there is a new stream, and the kernel repeats its calls. |
 | Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. |
 | The submitter is away | The job waits on its files. After 2 minutes it is `lost`. The clock starts again when Driftwatch itself restarts. |
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
@@ -297,7 +309,7 @@ refuses to start jobs if that network doesn't exist. It can't check the firewall
 Once per machine, together with the agent's update:
 
 1. `docker-jobs`, and its socket for the agent.
-2. A fixed address for the agent on its Docker network.
+2. A Docker network of its own for the agent, with a fixed address.
 3. The network `driftwatch-jobs` and its firewall rules.
 
 ## Keys
@@ -414,14 +426,16 @@ These are downloads in one direction through one TLS connection on a fast machin
 board, so they only say what limits nginx.
 
 File data from an app on the control machine is encrypted twice and decrypted once there. On a small ARM board without AES
-instructions this may be the limit **[verify]**. The ways out need some configuration, against requirement 4:
+instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's default buffers, 50 and 39 with 128 KiB ones
+**[measured]** ("Prototype results"). The ways out need some configuration, against requirement 4:
 
-- `proxy_buffer_size` in nginx: one line on the control machine. **Accepted** if the default is too slow.
+- **Larger buffers in nginx**: two lines on the control machine, `proxy_buffer_size 128k` and `proxy_buffers 4 128k`. **Decided.** The
+  first alone keeps nginx from starting.
 - A Unix socket for apps on the same machine: a mount for each app, and no encryption on that part.
 
 ## Build order
 
-0. **Prototype**, thrown away: proves each **[verify]** before anything is built on it. Each point passes or fails.
+0. **Prototype**, thrown away. **Done** on 2027-01-01, with the results below. What it had to prove:
 
    In a virtual machine (the worker's distribution, rootful Docker, `userns-remap`), with streams that can be cut:
    1. An NFS server in user space, mounted by Docker through a stream: ids, `NoCopy`, scratch space as uid 1000.
@@ -434,13 +448,110 @@ instructions this may be the limit **[verify]**. The ways out need some configur
    1. The worker's agent network reaches the control machine's public port over the LAN.
    2. A stream through nginx twice, with its default `proxy_buffer_size` and with 128 KiB: MB/s for reads and for writes,
       10,000 small files, and the control machine's CPU use. There is no pass mark. The numbers decide whether the larger
-      buffer is worth its line of configuration.
+      buffer is worth its configuration.
+
+   Left for the start of phase 1: point 3 again, with four connections per mount, and the contents of a file that was being
+   written while the agent restarted.
 1. **A job end to end**, on a machine that is on, one at a time, LAN only: protocol with resuming, library with `Files::dir`,
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
    `user = image`.
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
+
+## Prototype results
+
+### In a virtual machine (2027-01-01)
+
+Debian 13 with kernel 6.12.123, rootful Docker 29.10.2, `userns-remap` to 200000, `nfs3_server` 0.12.1 with changes. All
+**[measured]** unless marked.
+
+| Claim | Result |
+|---|---|
+| Docker mounts the folder through a stream, on the agent's fixed address, without a published port | Holds |
+| The agent reads the id shift from `/proc/self/uid_map` | Holds: `0 200000 65536` |
+| Ids, access and new files as under "Users" | Holds. The mount itself comes from uid 0 and once without a uid, the keeper from 200000, the job from 201000: the library has to accept all of them |
+| `NoCopy` | Holds. Without it, Docker refused to start the container, since the library refuses its `chown` |
+| Scratch space as uid 1000, made writable by a keeper without capabilities | Holds |
+| `mmap` writes, over 6 idle minutes, then exit | Holds. 128 of 256 MiB had arrived when the job ended, all of it when the keeper confirmed. Also with 1 GiB and 33 cuts |
+| The keeper reports a refused write | Holds, for `mmap` and for a write whose program ended with 0 |
+| No false errors while streams are cut | Holds with stored answers: 258 repeated calls in 74 cuts, no error. Controls: about 200 false errors when repeats run again. Unchanged, `nfs3_server` gives false errors too, since it forgets calls after 2,048 newer ones |
+| The submitter killed during a large write | Holds. The job is gone 0.4 s after the port went dead. Before that, `docker kill` fails and the process stays |
+| The agent restarted during a job | Holds: the job went on and all 3 GiB arrived. The size was checked, not the contents |
+| The agent down while a job is killed and removed | Holds: gone 1.7 s after the agent knew which jobs exist, no process, mount or NFS client left |
+| Driftwatch away for 75 s | Holds: 4 GiB arrived, every block right, no errors |
+| The kernel closes a connection after 5 idle minutes | Holds: gone 5 min 15 s after the mount. 40 s or more later the job wrote the rest, and all 256 MiB arrived |
+
+What was wrong or missing in the design, which is changed since:
+
+1. **Writes to read-only files can be lost.** A program may create a file with mode 444 and write to it through the descriptor
+   it has, as `git` does for its objects **[source: git 2.52, `object-file.c`]**. NFS has no open files, so once the
+   library's descriptor cache has dropped the file, it opens it again by its path, and the operating system refuses. With
+   400 such files open at once and a cache of 128, 272 were empty at the submitter. `bash` reported no error, only the keeper
+   did. With mode 644, none were. The kernel's own NFS server lets a file's owner read and write it whatever its mode is, for
+   this reason **[source: Linux 6.12, `fs/nfsd/vfs.c`, `nfsd_permission`]**.
+   **Decided (2027-01-01):** the library does the same for files that the submitter owns. If only the mode is in the way, it adds
+   the owner's read and write permission, opens the file and puts the mode back. With that, none of 400 files were lost
+   with modes 444 and 000, also without any descriptor cache, and their modes were unchanged.
+2. **`proxy_buffer_size 128k` alone stops nginx from starting**: `proxy_buffers` has to grow with it, for example to `4 128k`.
+   So it is two lines.
+3. **The kernel connects again at once**, not after 3 seconds, unless the broken connection was younger than that
+   **[source: Linux 6.12, `xprt_reconnect_delay`]**. The longest stall with frequent cuts was 3.1 s.
+4. **`nfs3_server` needs more changes than two**: it grants every `ACCESS` request, reports 1 TiB of free space whatever there is,
+   and sends `RMDIR` and `REMOVE` to the same function **[source]**.
+5. **Hard links and FIFOs fail with "Unknown error 524"**, which programs don't know. The library should answer with `EPERM`.
+6. **Stored answers need a limit.** "For the whole job" would grow without end. The prototype keeps the last 131,072.
+
+### On the real machines (2027-01-01)
+
+Control machine: 4 Cortex-A72 cores without AES instructions, 4 GB, its usual services running. Worker: an i7-4790K. Gigabit
+between them, 0.24 ms round trip. A second nginx with the real one's TLS settings, the submitter in a container on the control
+machine, so its data passes nginx twice there. All **[measured]**.
+
+The worker's agent network reaches the control machine's port 443 over the LAN, not over the tailnet: **holds**.
+
+| | Default buffers | 128 KiB buffers | 128 KiB, `nconnect=4` |
+|---|---|---|---|
+| Write 1 GiB | 25 MB/s | 50 MB/s | 59 MB/s |
+| Read 1 GiB | 21 MB/s | 39 MB/s | 38 MB/s, two files at once 57 MB/s in all |
+| Control machine's CPU, write / read | 44% / 48% | 58% / 67% | 86% / 57%, two files 78% |
+| nginx alone, of one core, write / read | 79% / 78% | 91% / 75% | 155% / 65%, two files 144% |
+| Write 10,000 files of 4 KiB, one at a time | 259/s | 274/s | |
+| Read them | 419/s | 397/s | |
+| Delete them | 31 s | 32 s | |
+
+- The control machine's own disk writes 229 MB/s, so it isn't the limit. The CPU is, mostly for encryption: gigabit's 110 MB/s
+  isn't reached.
+- The larger buffers double the speed of large files and do nothing for small ones. They are worth their two lines.
+- Small files wait for round trips. Eight at a time, 4,000 files were written at 440/s and read at 1,756/s.
+- `nconnect=4` lets nginx use more than one core. One file's reads don't gain, probably because the kernel reads too little ahead
+  (not checked).
+- The 1 GiB file written with four connections was right in every block. The other runs' files weren't compared.
+
+One more finding, from the worker: **an agent that shares another container's network loses it when that container restarts**. It
+keeps running and looks healthy, but nothing reaches it until it is restarted as well. For jobs this would also take away the
+fixed address that running mounts depend on.
+
+### Recommendation
+
+**Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
+claim about correctness held, also under failures, and no result needs a different architecture.
+
+1. The library reads and writes the submitter's own files whatever their mode is (decided).
+2. A fork of `nfs3_server`: any byte stream, stored answers with a limit, real `ACCESS` and free space, `RMDIR` apart from
+   `REMOVE`, `EPERM` for hard links.
+3. 128 KiB buffers in nginx, as two lines.
+4. Four connections per mount instead of one. Stored answers were tested with one connection only, so the test with cut streams
+   has to run again with four.
+5. The agent gets a network of its own instead of another container's.
+
+**What to expect:** 40 to 60 MB/s through a small ARM board, with most of its CPU in use while data flows. That suits jobs that
+compute a lot per byte, such as video. It doesn't suit jobs that mainly copy data or open many small files, which should use
+scratch space. If that is too slow, a Unix socket for apps on the control machine is the next step, since it saves one of the
+passes through nginx.
+
+**Nomad with an NFS share** would probably move data faster, since nothing is encrypted twice (not measured). It would need a central
+file server and list of paths, which requirement 1 rules out.
 
 ## Messages and defaults
 
