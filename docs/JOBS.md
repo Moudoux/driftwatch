@@ -1,0 +1,487 @@
+# Jobs: run a container on another machine, with the submitter's own files
+
+Status (2026-12-31): design, reviewed once, nothing is built. The first step is the prototype under "Build order".
+
+Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
+measured, **[verify]** is an assumption that the prototype has to prove.
+
+## Goal
+
+A small always-on machine runs the control server and the apps. A stronger one is usually off. A program on the
+small machine, or a person at their computer, hands a container to the stronger machine:
+
+```sh
+dw run --on desktop -v ./videos:/data ghcr.io/example/worker process /data
+```
+
+Driftwatch turns the machine on if needed, runs the container there with that machine's CPU and memory, and turns it
+off again. The container works on the submitter's files **live, over the network**, as if they were local.
+
+## Requirements
+
+1. **The submitter owns the files.** Whoever submits a job (a container, a person, the control server's host) serves
+   the job's files itself, with its own permissions. There is no central list of paths and no file daemon, and
+   Driftwatch gets no access to anyone's files.
+2. **Files behave as if the submitter changed them.** The job runs with the submitter's uid and gid by default.
+3. **Live.** Reads and writes go to the submitter's files as they happen. There is no mode that copies a folder over
+   and back.
+4. **An API key is all the setup.** Made in the web UI, given to the CLI or library, and it works. The one exception is
+   a one-time change on each machine that runs jobs ("Setting up a worker").
+5. **File data uses the LAN** when both machines are on it, never silently the tailnet.
+6. **A Rust library is the core**, so apps can integrate it. The CLI is a thin wrapper around it.
+7. **Settings are in the web UI**: which machines accept jobs, LAN or Tailscale, limits, keys.
+
+Not goals: a cluster scheduler, services that keep running, building images, live databases on a mount.
+
+## Overview
+
+```text
+ submitter (library)            control machine                       worker machine
+┌───────────────────┐   ┌───────────────────────────┐   ┌──────────────────────────────────┐
+│ app or `dw run`   │   │  nginx ──► Driftwatch     │   │  agent ──► docker-jobs ► Docker  │
+│ NFS server for    ├──►│    ▲        (splices      │   │    │ NFS port        │           │
+│ the job's folders │   │    │         bytes)       │   │    ▼                 ▼           │
+└───────────────────┘   │    └──────────────────────┼───┤  kernel NFS mount ► job container│
+                        └───────────────────────────┘   └──────────────────────────────────┘
+            files: job → worker's kernel → agent → nginx → Driftwatch → nginx → library → disk
+            control: Driftwatch → agent, over the existing mutual TLS link
+```
+
+- The **library** contains a user space NFSv3 server for the folders of one job. It opens files as its own process.
+- **Driftwatch** authenticates both sides, keeps the queue and connects ("splices") byte streams. It doesn't parse
+  NFS and stores no file data.
+- The **agent** offers the NFS server on a port of its own, and has Docker mount it with the `local` volume driver.
+- The **kernel** of the worker is the NFS client, so there is no FUSE and no privileged container.
+
+### Why NFSv3
+
+- Docker's `local` volume driver mounts `type=nfs` with the `mount` system call **[source: moby 29.10.2,
+  `local_unix.go`]**, so the agent never mounts anything itself. The kernel takes `port` and `mountport`, so no
+  portmapper is needed **[source: Linux 6.12, `fs/nfs/fs_context.c`]**.
+- If a connection breaks, the kernel connects again and repeats its calls. The library has to make that safe ("Repeated
+  calls").
+- There are Rust servers. `nfs3_server` 0.12 (BSD-3) has COMMIT, zero-copy writes and a check of the caller's uid;
+  `nfsserve` 0.11 has none of those and always answers `FILE_SYNC` **[source]**. Use `nfs3_server`, as a fork or with
+  changes upstream: it only serves TCP listeners (`process_socket` is private), and it drops repeated calls instead of
+  answering them.
+- 9p can't recover from a lost connection. SMB's Linux semantics are weaker. FUSE needs privileges on the worker.
+
+## A job, step by step
+
+| State | What happens |
+|---|---|
+| `queued` | The submitter is attached and the job waits for its turn on the machine. |
+| `startingMachine` | The machine is off and power control turns it on, by the rules under "Power". |
+| `preparing` | The agent pulls the image, checks its architecture, and mounts the submitter's files. |
+| `running` | The container runs. Logs go to the submitter and the web UI. |
+| `finishing` | The container has ended; its last writes are on their way ("Finished means finished"). |
+| `done` | Exit code and times. All writes have reached the submitter's files. |
+| `failed`, `cancelled`, `lost` | With a reason a program can match on. `lost`: the submitter was away too long. |
+
+A job may set how long it waits (`start_within`) and runs (`timeout`), so an app can fall back. The agent enforces
+`timeout`, since the control server may be away.
+
+## Connections
+
+Everything a submitter or an agent opens towards Driftwatch is an ordinary HTTPS request to its public port that is
+then **upgraded** to a raw byte stream (`Connection: Upgrade`, `Upgrade: driftwatch-job/1`), like a WebSocket but
+without its framing and masking.
+
+- A reverse proxy set up for WebSockets passes it on. After the `101`, nginx copies bytes both ways through one buffer
+  per direction of `proxy_buffer_size`, one memory page by default **[source: nginx 1.31.11, `ngx_http_upstream.c`]**.
+- When one side closes, nginx closes both. The protocol must not rely on half-closed connections **[source]**.
+- `proxy_read_timeout` ends silent streams, so the control stream sends a ping every 15 s.
+- It has to be HTTP/1.1: nginx has no upgrade over h2 or h3 (RFC 8441, RFC 9220) **[source]**. The client offers only
+  `http/1.1` in ALPN. Two-way h2 through nginx would need `grpc_pass`, so a change to nginx's config.
+
+### From the submitter
+
+| Request | Purpose |
+|---|---|
+| `GET /api/v1/ca` | The CA certificate, without sign-in (see "Keys"). |
+| `GET /api/v1/jobs/attach` (upgrade) | The job's control stream: one JSON message per line, both ways. |
+| `GET /api/v1/jobs/{id}/data/{conn}` (upgrade) | One data stream: NFS bytes. |
+
+The first message on the control stream is `submit` (the job) or `resume` (its id and resume token). After that the
+submitter gets `state`, `log`, `open` (please open data stream `conn`) and `exit`, and may send `cancel`. "Messages and
+defaults" has the details.
+
+### From the agent
+
+- Control stays as it is: Driftwatch connects to the agent over mutual TLS. New routes: `GET /v1/jobs` (whether it can
+  run jobs, and its running ones), `POST /v1/jobs/{id}`, `GET /v1/jobs/{id}/events`, `DELETE /v1/jobs/{id}`. An agent
+  that answers 404 to `GET /v1/jobs` can't run jobs.
+- **Data over the LAN**: the agent connects to `https://<LAN address>/api/v1/agent/jobs/{id}/data/{conn}`. Address,
+  server name, CA and a token for this job alone come over the mutual TLS link when the job starts.
+- **Data over Tailscale**: Driftwatch opens the same stream towards the agent, `GET /v1/jobs/{id}/data/{conn}`.
+
+One TCP connection from the worker's kernel is one data stream end to end. Nothing is multiplexed on top, so each has
+TCP's own flow control and a slow one doesn't block another. Driftwatch copies between the two with fixed buffers.
+
+### Who may open what
+
+- Every request carries `Authorization: Bearer`, never a token in the URL. The submitter sends its key, and for `resume` and
+  data streams also the job's resume token. The agent sends the job's agent token.
+- Both tokens are random, belong to one job, are stored as hashes and end with it. A `conn` id works once.
+- Cookies are ignored on `/api/v1/*`, and a foreign `Origin` is refused, as for `/mcp`. These are GETs, which the web
+  API's `Origin` check lets through.
+- When a control stream stops answering pings, Driftwatch also closes that job's data streams.
+
+### LAN or Tailscale
+
+A setting per machine, LAN by default. A LAN failure ends the job with an error that says so. It never falls back to
+the tailnet, where a relayed connection could be a hundred times slower without anyone noticing.
+
+Driftwatch finds its own LAN address: the published port of the container that serves its public URL, from the local
+Docker's container list. Before it uses it, it connects there and checks the certificate and that it reaches itself. If
+that finds nothing (the port is published on every address, or there is no local Docker), the UI asks for it.
+
+## Mounts
+
+The agent creates one Docker volume per mount, named after the job:
+
+```text
+driver local, type=nfs, device=:/<random>/<n>
+o=addr=<agent>,port=<p>,mountport=<p>,nfsvers=3,proto=tcp,mountproto=tcp,hard,nolock,nosuid,nodev,noresvport,
+  rsize=1048576,wsize=1048576,acregmin=1,acregmax=5,acdirmin=1,acdirmax=5
+```
+
+- **`NoCopy` must be set** on the mount. Docker otherwise copies what the image has at that path into an empty volume,
+  which would write the image's files into the submitter's folder.
+- `<agent>` is a **fixed** address on the agent's own Docker network, since it is part of the mount: if it changed, a running
+  job would hang. The worker's kernel reaches it without a published port **[verify]**.
+- The `ac…` options keep attributes for at most 5 seconds. The kernel's defaults go up to a minute.
+- `nolock`: locks work between the job's processes, not between the job and the submitter.
+- Read-only mounts are read-only in Docker **and** refused in the library.
+
+### Ports that always answer
+
+With `hard`, the kernel repeats a call forever, also after an unmount if there are writes left. A dead mount could hang
+processes on the worker until it restarts. So the agent owns a fixed range of ports and **listens on all of them from its
+start**, on its fixed address only:
+
+- **A port with a live job** passes its bytes on. While there is no stream to the submitter, the agent accepts the
+  kernel's connection and holds it, without reading.
+- **Any other port is dead**: it answers each call with `SYSTEM_ERR`, which becomes an I/O error in the kernel **[source: Linux
+  6.12, `net/sunrpc/clnt.c`]**. That only takes the call's id.
+- After a start, the agent holds every connection until the control server has said which jobs exist. It needs no state
+  of its own.
+- Each job gets the port that was unused the longest: the kernel shares its client between mounts with the same address
+  and port.
+
+### The keeper
+
+Each job has a second, small container, the **keeper**: the agent's own image with another subcommand. It mounts the same
+volumes, starts before the job's container and ends after it.
+
+- It makes the scratch folders writable (mode 1777). Docker creates them as container root's, so a job with another uid
+  couldn't use them.
+- It opens each mount before the job starts, and calls `syncfs` on it after the job has ended.
+- It keeps the volumes mounted in between. Docker unmounts a container's volumes when it exits **[source: moby 29.10.2,
+  `daemon/start.go`, `Cleanup`]**, and a mount made afterwards wouldn't know about earlier write errors.
+
+### Users
+
+Docker may shift the ids in containers (`userns-remap`): uid 1000 in the job is, say, 201000 for the worker's kernel, and
+that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_map`, since it runs under the same Docker
+**[verify]**, and tells the library.
+
+- The library shows files that the submitter owns as owned by the job's user, and all others as `nobody`.
+- Every access is made by the submitter's process, so the operating system decides, with the submitter's groups.
+- New files belong to the submitter. A `chown` to anyone else fails, as it would for the submitter.
+- `user = image` keeps the image's own user, for images that need root. Files still belong to the submitter.
+
+### Staying inside the folder
+
+The library resolves every path with `openat2` and `RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, from a directory handle that
+was opened when the job was submitted. Symlinks are sent as they are and resolved in the job's own file system, so one
+that points outside leads nowhere.
+
+File handles are random numbers from a table in the library. An entry holds its parent's handle, its name, and the device and
+inode it had:
+
+- To use one, the library follows the parents up, opens the path and compares device and inode. A difference is `ESTALE`.
+  So a folder can be renamed without touching what is below it.
+- Open descriptors are a small cache on top, never one per handle: 1,024 is a common limit.
+- At most 1,000,000 entries. Then the least used ones that aren't open go, and the kernel looks them up again.
+
+### Repeated calls
+
+After a broken connection the kernel repeats calls that may have run already. A second `rename` or `mkdir` would then
+fail, and the job would see an error that never happened.
+
+- The library keeps the answers of calls that change names (`CREATE`, `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR`, `RENAME`) and of
+  `SETATTR`, for the whole job and across its connections. The key is the call's id, its procedure and a hash of its arguments.
+- A repeat gets the stored answer. A repeat of a call that still runs waits for it.
+- Reads and writes simply run again.
+
+### What works differently from a local disk
+
+- **Small files are slow**: each open is a round trip. Builds and temporary files belong in **scratch space**, a folder on
+  the worker's own disk that is deleted with the job (`--scratch /build`).
+- **Changes show up with a delay of up to 5 seconds** on the job's side. The job's own writes arrive on close or `fsync`.
+- No hard links, FIFOs or device files; the server library refuses them **[source]**. No extended attributes, no inotify.
+- A file deleted while open becomes `.nfs…` until it is closed. A killed job can leave one behind. The library removes those
+  that this job's own `RENAME` calls made, no others.
+- No live SQLite databases: locks don't reach the submitter.
+
+### Finished means finished
+
+An app reads the results as soon as the job is `done`, so all writes must have arrived. When a file is closed, the kernel
+sends its writes first **[source: Linux 6.12, `nfs_file_flush`]**, but writes through `mmap` can come later. Neither
+an unmount nor a closed connection proves anything: Docker detaches a mount without waiting **[source: moby/sys
+`mount_unix.go`]**, and the kernel also closes a connection that was idle for 5 minutes **[source: `xprtsock.c`]**.
+
+The end of a job, in this order:
+
+1. The job's container exits.
+2. The keeper calls `syncfs` on each mount. It waits for the writes and returns errors since the mount was opened **[source:
+   `fs/sync.c`, `fs/nfs/write.c`]**. An error, a keeper that died, or 60 seconds without a byte of progress is `failed` with
+   `writesUnconfirmed`.
+3. The library syncs the files that were written to disk. It doesn't do so for each NFS COMMIT, since a local `close` doesn't
+   either.
+4. The job's port goes dead.
+5. The containers and volumes are removed, and the job is `done`.
+
+The port goes dead before the volumes are removed: Docker deletes a volume's folder with everything in it, which must never
+reach the submitter's files through a mount that is still there.
+
+A job that is `cancelled` or `lost` starts with step 4. Otherwise a killed process can hang while it writes.
+
+## When something breaks
+
+| What | Then |
+|---|---|
+| A data stream breaks | The agent closes the kernel's connection once. The kernel connects again after about 3 seconds, the agent holds that connection until there is a new stream, and the kernel repeats its calls. |
+| Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. |
+| The submitter is away | The job waits on its files. After 2 minutes it is `lost`. The clock starts again when Driftwatch itself restarts. |
+| The submitter's process ends | The job is `lost`: its file handles are gone. |
+| The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, export path and deadline. |
+| The worker loses power | `failed`, `machineLost`. Never run again by itself: a job may not be repeatable. |
+
+The container isn't paused while it waits. The cgroup freezer can't freeze processes that wait on a dead mount, and they
+have stopped anyway.
+
+## Starting containers on the worker
+
+Creating a container means root on that machine: Docker can mount any path, and so can a volume with
+`type=none,o=bind`. The agent faces the network, so it doesn't get that power.
+
+**`docker-jobs`** is a second process with Docker's socket: the same image with `DRIFTWATCH_MODE=docker-jobs`, no network, and
+only a Unix socket towards the agent. It never passes on a body that it was sent. It takes a job description and **writes
+Docker's requests itself**:
+
+- It only touches containers and volumes named `driftwatch-job-<id>…` that have the label `driftwatch.job`. It refuses a name
+  that exists: Docker would hand out the old volume.
+- NFS volumes have exactly the options above, with the one address and port range from its own settings.
+- Always: `no-new-privileges`, all capabilities dropped, memory, CPU and pids limits, no host namespaces, devices or bind paths,
+  no restart policy, rotating logs.
+- It removes containers together with their anonymous volumes, which an image's `VOLUME` makes.
+- It pulls images, and refuses one for another architecture with a clear reason.
+
+`DRIFTWATCH_JOBS_DOCKER` points the agent at its socket. Without it, an agent can't run jobs, and the switch in the web UI says
+why. Workers need rootful Docker: a rootless one can't mount NFS.
+
+### The job's network
+
+A job reaches **the internet but no private address**, or nothing with `network = none`. Without that rule, a small
+machine that keeps its containers off the LAN would lose that protection: a broken-into app could start a job on the
+worker and reach the LAN from there.
+
+Job containers use a Docker network of their own, `driftwatch-jobs`, where containers can't reach each other. The worker's
+firewall refuses what it sends to private, link-local and tailnet addresses, and to the worker itself. `docker-jobs`
+refuses to start jobs if that network doesn't exist. It can't check the firewall.
+
+### Setting up a worker
+
+Once per machine, together with the agent's update:
+
+1. `docker-jobs`, and its socket for the agent.
+2. A fixed address for the agent on its Docker network.
+3. The network `driftwatch-jobs` and its firewall rules.
+
+## Keys
+
+Settings → Job keys, like MCP keys: a name, the machines, an expiry, and later limits. Shown once, stored as SHA-256.
+
+`dwjob_` and then base64url of: a version, 32 random bytes, the public URL, the LAN address, and the SHA-256 of the CA
+certificate if it isn't a public one. So **a key is all a client needs**: containers often can't look up a LAN name, and
+don't trust a private CA.
+
+- The library connects to the LAN address with the public URL's name for TLS, and uses the name if that fails.
+- With a CA hash in the key, it gets `/api/v1/ca` over a connection it doesn't trust yet, compares the hash, and only
+  then sends the secret, over a new connection that is verified with that CA. A new CA needs new keys.
+- A key may submit jobs, and see and cancel its own. Nothing else, and no other kind of key or cookie can submit jobs.
+- Revoking a key ends its jobs.
+- A wrong key is answered after a second. There is no lockout: containers behind one proxy can share an address, and one
+  broken app shouldn't stop the others. The secret has 256 bits.
+- Given as `DRIFTWATCH_JOB_KEY`, `DRIFTWATCH_JOB_KEY_FILE`, or by an app from its own settings. `dw login` asks for it
+  without showing it and stores it with mode 600. Never as an argument.
+
+## Power
+
+A power button does the same for on and off, and "away" only means that the machine doesn't answer over the network. A
+person can judge that before pressing. The queue can't, so it is stricter than the UI:
+
+- It presses only if Driftwatch turned the machine off itself (phase `Off`), or the machine has been away for 10 minutes
+  without a break while Driftwatch was running. Until then the job waits and says why.
+- One press per job at most. If the machine isn't there within the 10 minutes that `power` allows, the job fails with
+  `machineDidNotStart`.
+- `power` gives its refusals as types, not only text: wait for "still shutting down" and "already starting"; never press for
+  "its agent doesn't answer".
+- A machine that is on but unreachable for over 10 minutes would still be shut down by the press. Only a control that can
+  read the power state rules that out. None can yet, so this risk is accepted for now. Once one can, its answer replaces
+  the 10 minutes.
+- It turns the machine off only if **a job turned it on**, no job is running or waiting, 10 minutes have passed, and nobody
+  has logged in since (host data, if there is any). Whoever presses a power button in the UI takes over: the queue then
+  leaves the machine alone. Who turned it on is stored, so a deploy doesn't forget it.
+- Without power control, a job for a machine that is off waits for it until `start_within`.
+
+## The library
+
+```rust
+let client = driftwatch_client::Client::from_env()?; // or Client::new(key)
+let mut job = client
+    .job("ghcr.io/example/worker@sha256:…")
+    .on("desktop")
+    .args(["process", "/in", "/out"])
+    .env("QUALITY", "high")
+    .mount("/in", Files::dir("/data/in").read_only())
+    .mount("/out", Files::dir("/data/out"))
+    .scratch("/tmp")
+    .timeout(Duration::from_secs(3600))
+    .submit()
+    .await?;
+while let Some(event) = job.next().await { /* state, log line */ }
+let exit = job.wait().await?;
+```
+
+- `Files` hides NFS. `Files::dir` comes first. Files in memory, or an app that keeps its data encrypted and decrypts blocks as
+  the job reads them, follow without a change to the protocol. The trait behind them stays private until then.
+- Dropping `Job` cancels it.
+- Crates: `driftwatch-proto` (messages), `driftwatch-client`, `driftwatch-cli` (binary `dw`), in a workspace with the
+  server. Apps use the client as a Git dependency on a tag. Few dependencies, rustls on aws-lc-rs, no server code.
+- Protocol messages have a version, and unknown fields are ignored: apps, control server and agents are upgraded
+  separately.
+
+## Data
+
+New tables (the schema only grows):
+
+- `job_keys`: like `mcp_keys`.
+- `job_machines`: machine, accepts jobs, `lan` or `tailscale`, limits, power off afterwards, and whether a job turned it on.
+- `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
+  container only), agent port, export path, deadline, and the hashes of the resume and agent tokens. Kept 30 days with the
+  last 1 MiB of logs.
+
+Environment variables can hold secrets: they stay in the submitter, which sends them when the job starts. Driftwatch
+stores their names only.
+
+## Web UI
+
+- **Settings → Agents → a machine → Jobs**: accept jobs, LAN or Tailscale, limits, turn off afterwards, and **Test**, which
+  runs a small mount and shows the speed and whether the connection is direct.
+- **Settings → Job keys**.
+- **Jobs**: what waits and runs, logs, cancel, and the last 30 days.
+
+## Changes to existing rules
+
+`CLAUDE.md` has invariants that this changes, on purpose:
+
+- *Agents never dial out* → only when the control server says so for a job, to the address and with the token it gave.
+- *The agent is read only* → with `DRIFTWATCH_JOBS_DOCKER` it can start job containers, through `docker-jobs`.
+- *Agents are stateless* stays. A running job is in Docker (names and labels) and in the control server's database.
+- *MCP is read only* stays. There are no job tools.
+- **Job containers are left out of other features.** Agents mark them with a `job` field on `ContainerInfo` (with
+  `#[serde(default)]`). They don't count for container rules, log rules, image updates and matches held for an upgrade, and MCP
+  doesn't show them or their logs. The web UI does.
+
+## Security
+
+| Who is compromised | What they get |
+|---|---|
+| A job key | Containers on that key's machines, with internet access, from any image, also private ones that are already there. It also answers the worker's **kernel** as an NFS server, which is a way to attack it. Nobody's files. |
+| A job's container | The job's folders, with the submitter's rights. The internet, no private addresses. |
+| The worker | The folders of jobs running on it, while they run. |
+| Driftwatch or nginx | Can read **and change** the folders of running jobs, since the data passes through them unencrypted. Job containers, through the agents. |
+| The agent | Job containers, within what `docker-jobs` allows, and the folders of running jobs. Not root on the worker. |
+
+## Speed
+
+Measured on a desktop with nginx 1.31.11 (one worker, TLS with ChaCha20, HTTP/1.1 downloads): 340 MB/s with nginx's default
+buffers, 920 MB/s with 128 KiB ones **[measured]**. h2 did 323 and 1,020, h3 322 and 380. Gigabit carries about 110 MB/s.
+These are downloads in one direction through one TLS connection on a fast machine, not upgraded streams on a small
+board, so they only say what limits nginx.
+
+File data from an app on the control machine is encrypted twice and decrypted once there. On a small ARM board without AES
+instructions this may be the limit **[verify]**. The ways out need some configuration, against requirement 4:
+
+- `proxy_buffer_size` in nginx: one line on the control machine. **Accepted** if the default is too slow.
+- A Unix socket for apps on the same machine: a mount for each app, and no encryption on that part.
+
+## Build order
+
+0. **Prototype**, thrown away: proves each **[verify]** before anything is built on it. Each point passes or fails.
+
+   In a virtual machine (the worker's distribution, rootful Docker, `userns-remap`), with streams that can be cut:
+   1. An NFS server in user space, mounted by Docker through a stream: ids, `NoCopy`, scratch space as uid 1000.
+   2. `mmap` writes, 6 idle minutes, exit: the keeper reports success only when all of it has arrived, and an error when
+      the submitter refuses a write.
+   3. `mkdir`, `rename` and `remove` in a loop while streams are cut: no false errors.
+   4. The submitter killed during a large write, the agent restarted during a job and after one: no stuck process or mount.
+
+   On the real machines, with their usual services running:
+   1. The worker's agent network reaches the control machine's public port over the LAN.
+   2. A stream through nginx twice, with its default `proxy_buffer_size` and with 128 KiB: MB/s for reads and for writes,
+      10,000 small files, and the control machine's CPU use. There is no pass mark. The numbers decide whether the larger
+      buffer is worth its line of configuration.
+1. **A job end to end**, on a machine that is on, one at a time, LAN only: protocol with resuming, library with `Files::dir`,
+   `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
+   features.
+2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
+   `user = image`.
+3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
+
+## Messages and defaults
+
+Control stream, one JSON object per line with a `type`. Unknown fields and types are ignored.
+
+| From | `type` | Fields |
+|---|---|---|
+| Submitter | `submit` | `version`, `machine`, `image`, `args`, `envNames`, `workdir`, `user`, `mounts` (`target`, `readOnly`), `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout` |
+| | `resume` | `version`, `job` |
+| | `env` | The variables with their values, when asked |
+| | `synced` | The library has synced its files (step 3 of the end) |
+| | `cancel`, `ping` | |
+| Driftwatch | `accepted` | `job`, `token` (for `resume` and data streams) |
+| | `state` | `state`, `detail` |
+| | `open` | `conn`, `idShift` |
+| | `log` | `stream`, `at`, `text` |
+| | `sendEnv` | The job is about to start: please send `env` |
+| | `sync` | Please sync, then send `synced` |
+| | `exit` | `state`, `code`, `reason`, `message` |
+| | `ping` | |
+
+Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`, `startTimeout`, `imageNotFound`,
+`imageArchitecture`, `lanUnreachable`, `mountFailed`, `containerFailed`, `timeout`, `writesUnconfirmed`, `submitterAway`,
+`machineLost`, `keyRevoked`, `internal`.
+
+`docker-jobs`, on its Unix socket: `POST /images/pull`, `PUT /jobs/{id}` (volumes, keeper, container), `POST
+/jobs/{id}/start`, `GET /jobs/{id}/wait`, `POST /jobs/{id}/sync` (the keeper's result), `POST /jobs/{id}/kill`,
+`DELETE /jobs/{id}`, `GET /jobs`.
+
+| Default | Value |
+|---|---|
+| `timeout`, `startWithin` | 24 hours, 1 hour |
+| CPU, memory | The machine's limit; without one, all cores and 80% of its memory |
+| Pids | 4,096 |
+| Jobs at once on a machine | 1 |
+| Ports of an agent | 16, from 20490 |
+| Network | Internet |
+| Submitter runs as root | The job is container root, without capabilities |
+
+## Open questions
+
+- **Private images.** Docker's API wants the registry login with each pull, and the agent has none. Phase 1 takes public
+  images and those already on the worker. Later: logins in the web UI.
+- **Old images** pile up on the worker.
