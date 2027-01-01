@@ -8,14 +8,16 @@
 //!   each other.
 //! - `logs.rs`: the end of each job's log, stored before its container is removed.
 //! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
+//! - `limits.rs`: how much a job may use, for each machine and each key.
 //! - `lan.rs`: where agents and submitters reach Driftwatch on the LAN.
-//! - `settings.rs`: which machines accept jobs, for the web UI.
+//! - `settings.rs`: which machines accept jobs, and their limits, for the web UI.
 //!
 //! A job's state is in the database before anybody is told about it. Tokens are stored as hashes, and values of variables
 //! never.
 
 pub mod keys;
 pub mod lan;
+pub mod limits;
 pub mod logs;
 mod run;
 pub mod settings;
@@ -97,6 +99,9 @@ impl Default for Times {
 #[serde(rename_all = "camelCase")]
 pub struct MachineSettings {
     pub accepts: bool,
+    /// For each job.
+    #[serde(default, skip_serializing_if = "limits::Limits::is_empty")]
+    pub limits: limits::Limits,
 }
 
 /// How a job ends.
@@ -270,6 +275,8 @@ impl Live {
 
 pub struct Jobs {
     live: Mutex<HashMap<JobId, Arc<Live>>>,
+    /// Held while a job is counted and added, so that two at once can't both be the last one.
+    submitting: Mutex<()>,
     /// The machines with a task, and what wakes it.
     workers: Mutex<HashMap<String, Arc<Notify>>>,
     /// Requests that Driftwatch makes to itself, see `lan.rs`.
@@ -283,6 +290,7 @@ impl Jobs {
     pub fn new(web_ca: Option<String>) -> Self {
         Self {
             live: Mutex::default(),
+            submitting: Mutex::default(),
             workers: Mutex::default(),
             expected: Mutex::default(),
             web_ca,

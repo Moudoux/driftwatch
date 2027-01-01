@@ -105,6 +105,10 @@ fn show(app: &App, job: &ListedJob, open: &[ListedJob]) -> Value {
     let (spec, outcome) = (&job.spec, job.outcome.as_ref());
     let live = app.jobs.get(&job.id);
     let waits = job.state == JobState::Queued && outcome.is_none();
+    // What it got. Before its start, and for jobs from before limits, only what it asked for is known.
+    let got = job.got.as_ref();
+    // The latter had this, if they asked for nothing.
+    let usual = job.started_at.map(|_| DEFAULT_TIMEOUT);
     json!({
         "id": job.id,
         "keyName": job.key_name,
@@ -126,10 +130,10 @@ fn show(app: &App, job: &ListedJob, open: &[ListedJob]) -> Value {
         "mounts": spec.mounts,
         "scratch": spec.scratch,
         "network": spec.network,
-        "cpus": spec.cpus,
-        "memoryMb": spec.memory_mb,
+        "cpus": got.map(|g| g.cpus).or(spec.cpus),
+        "memoryMb": got.map(|g| g.memory_mb).or(spec.memory_mb),
         "startWithin": spec.start_within.unwrap_or(DEFAULT_START_WITHIN),
-        "timeout": spec.timeout.unwrap_or(DEFAULT_TIMEOUT),
+        "timeout": got.map(|g| g.timeout).or(spec.timeout).or(usual),
         "log": job.log.as_ref().map(|l| json!({
             "bytes": l.bytes, "startCut": l.start_cut, "endMissing": l.end_missing, "dropped": l.dropped,
         })),

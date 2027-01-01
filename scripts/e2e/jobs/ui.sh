@@ -39,7 +39,8 @@ jobs)
 			WHERE id = printf('old%029d', 3);
 		INSERT INTO job_logs VALUES (printf('old%029d', 1), 50, 0, 1, strftime('%s'), CAST('o1798761600000000 the only line' || char(10) AS BLOB)),
 			(printf('old%029d', 2), 50, 0, 0, strftime('%s'), NULL);" >/dev/null
-	# One that runs, and three that wait for it.
+	# One that runs, with the machine's limits for CPUs and memory, and three that wait for it.
+	web PUT /machines/worker/jobs '{"limits": {"cpus": 2, "memoryMb": 1024}}' >/dev/null
 	# shellcheck disable=SC2016
 	start sh -c 'i=0; while :; do i=$((i + 1)); echo "tick $i"; sleep 0.3; done'
 	running

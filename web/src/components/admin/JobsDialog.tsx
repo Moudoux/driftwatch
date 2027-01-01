@@ -3,30 +3,37 @@ import { api } from "../../lib/api";
 import { bytes } from "../../lib/format";
 import type { AgentRow, MachineJobs } from "../../lib/types";
 import { Button, Card, ErrorNote, Footnote, Loading, Modal, ModalActions, Note, SettingRow, toast } from "../ui";
+import { LimitFields, useLimits } from "./Limits";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
 
-/** Whether a machine accepts jobs, and what its agent says about that. The switch works at once. */
+/** Whether a machine accepts jobs, how much one may use, and what its agent says about that. The switch works at once. */
 export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClose: () => void; onSaved: () => void }) {
   const [jobs, setJobs] = useState<MachineJobs | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const limits = useLimits({});
   const load = () => {
     setError(null);
     api
       .machineJobs(agent.id)
-      .then(setJobs)
+      .then((j) => {
+        setJobs(j);
+        limits.reset(j.limits);
+      })
       .catch((e) => setError(e.message));
   };
   useEffect(load, [agent.id]);
 
-  const accept = async (accepts: boolean) => {
+  const save = async (change: Parameters<typeof api.setMachineJobs>[1], says: string) => {
     setBusy(true);
     setError(null);
     try {
-      await api.acceptJobs(agent.id, accepts);
-      setJobs((j) => j && { ...j, accepts });
-      toast(accepts ? `${agent.name} accepts jobs` : `${agent.name} no longer accepts jobs`);
+      const saved = await api.setMachineJobs(agent.id, change);
+      setJobs((j) => j && { ...j, ...saved });
+      // The switch leaves alone what is being typed.
+      if ("limits" in change) limits.reset(saved.limits);
+      toast(says);
       onSaved();
     } catch (e) {
       setError((e as Error).message);
@@ -38,6 +45,7 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
   return (
     <Modal
       open
+      persistent={limits.changed}
       onClose={onClose}
       title={`Jobs on ${agent.name}`}
       description="Programs with a job key can run containers on this machine, with their own files."
@@ -45,7 +53,15 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
       {!jobs ? (
         <Loading error={error} onRetry={load} />
       ) : (
-        <div className="space-y-4">
+        <form
+          className="space-y-5"
+          onChange={() => setError(null)}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (limits.problem) setError(limits.problem);
+            else if (limits.changed) void save({ limits: limits.limits }, "Limits saved");
+          }}
+        >
           {jobs.problem && (
             <Note tone="warn">
               <span className="block font-medium">Not ready for jobs</span>
@@ -60,25 +76,48 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
               }
               checked={jobs.accepts}
               disabled={busy}
-              onChange={accept}
+              onChange={(accepts) =>
+                void save({ accepts }, accepts ? `${agent.name} accepts jobs` : `${agent.name} no longer accepts jobs`)
+              }
             />
           </Card>
+          <LimitFields
+            of={limits}
+            hint="A job that asks for more is refused. One that doesn't ask gets all CPUs, 80% of the memory and 24 hours, or the limit if that is lower."
+          />
           <ErrorNote error={error} />
           <Footnote>
             {jobs.worker && (
               <>
-                It has {jobs.worker.cpus} CPUs ({jobs.worker.arch}) and {bytes(jobs.worker.memoryMb * 1024 * 1024)} of memory. A job
-                can use all CPUs and 80% of the memory, unless it asks for less.{" "}
+                It has {jobs.worker.cpus} CPUs ({jobs.worker.arch}) and {bytes(jobs.worker.memoryMb * 1024 * 1024)} of memory.{" "}
               </>
             )}
             Jobs come from any image and reach the internet, so only give keys to programs you trust.
           </Footnote>
           <ModalActions>
-            <Button variant="primary" onClick={onClose}>
-              Done
-            </Button>
+            {limits.changed ? (
+              <>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  onClick={() => {
+                    limits.reset(jobs.limits);
+                    setError(null);
+                  }}
+                >
+                  Discard
+                </Button>
+                <Button key="save" type="submit" variant="primary" loading={busy}>
+                  Save limits
+                </Button>
+              </>
+            ) : (
+              <Button key="done" type="button" variant="primary" onClick={onClose}>
+                Done
+              </Button>
+            )}
           </ModalActions>
-        </div>
+        </form>
       )}
     </Modal>
   );

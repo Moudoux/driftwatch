@@ -1,7 +1,7 @@
 import { Ban, ChevronDown, Container } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { api, ApiError, jobLogUrl } from "../lib/api";
-import { bytes, duration, formatDate, relativeTime, uptime } from "../lib/format";
+import { bytes, duration, formatDate, relativeTime, span, uptime } from "../lib/format";
 import { usePoll } from "../lib/poll";
 import { href } from "../lib/router";
 import type { JobInfo, Machine } from "../lib/types";
@@ -77,9 +77,6 @@ function explain(j: JobInfo, machine: string): string | null {
   if (j.ahead) return `Waits for ${jobs(j.ahead)} before it on ${machine}`;
   return j.detail ? sentence(j.detail) : "Starts in a moment";
 }
-
-/** A limit: "1d" instead of "1d 0h". */
-const limit = (seconds: number) => duration(seconds).replace(/ 0[hm]$/, "");
 
 function when(j: JobInfo): string {
   if (j.endedAt !== null) {
@@ -417,6 +414,8 @@ export function JobPage({ id, machines }: { id: string; machines: Machine[] }) {
 function Details({ job: j, machine }: { job: JobInfo; machine: string }) {
   const paths = (all: string[]) =>
     all.length === 0 ? "None" : all.map((p) => <span key={p} className="block break-all font-mono text-[11px] leading-5">{p}</span>);
+  // Without a wish, the limits at its start decide. Jobs from before limits had what the machine gives by itself.
+  const unasked = (before: string) => (j.startedAt ? before : j.endedAt === null ? "Decided when it starts" : "It didn't ask for any");
   const rows: [string, React.ReactNode][] = [
     ["Image", <span key="i" className="break-all">{j.image}</span>],
     ["Image ID", j.imageId ? <span key="d" className="break-all font-mono text-[11px]">{j.imageId.replace(/^sha256:/, "").slice(0, 12)}</span> : "Not known yet"],
@@ -430,10 +429,10 @@ function Details({ job: j, machine }: { job: JobInfo; machine: string }) {
     ["Folders", paths(j.mounts.map((m) => (m.readOnly ? `${m.target} (read-only)` : m.target)))],
     ["Scratch folders", paths(j.scratch)],
     ["Network", j.network === "none" ? "None" : "Internet, no private addresses"],
-    ["CPUs", j.cpus ?? "All"],
-    ["Memory", j.memoryMb ? bytes(j.memoryMb * 1024 * 1024) : "80% of the machine's"],
-    ["May run for", limit(j.timeout)],
-    ["May wait for", limit(j.startWithin)],
+    ["CPUs", j.cpus ?? unasked("All")],
+    ["Memory", j.memoryMb ? bytes(j.memoryMb * 1024 * 1024) : unasked("80% of the machine's")],
+    ["May run for", j.timeout ? span(j.timeout) : unasked("1d")],
+    ["May wait for", span(j.startWithin)],
     ["Log", logInfo(j)],
   ];
   if (j.endedAt !== null && !j.removed) rows.push(["Left on the machine", "Something may be. It is removed when the machine is back"]);

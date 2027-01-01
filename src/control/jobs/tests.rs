@@ -3,6 +3,7 @@
 //! as the end of its process would. The test itself is the worker's kernel.
 
 mod history;
+mod limits;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -298,7 +299,10 @@ impl Rig {
 
     async fn accept(&self, accepts: bool) {
         self.there(async move |app| {
-            let body = Json(settings::SaveBody { accepts });
+            let body = Json(settings::SaveBody {
+                accepts: Some(accepts),
+                limits: None,
+            });
             let saved = settings::save(Extract(app), Path(MACHINE.into()), body).await;
             assert!(saved.is_ok());
         })
@@ -333,10 +337,16 @@ impl Rig {
     }
 
     async fn new_key(&self, machines: Option<Vec<String>>) -> (i64, String) {
+        let permissions = json!({ "machines": machines });
+        self.key_with(serde_json::from_value(permissions).unwrap())
+            .await
+    }
+
+    async fn key_with(&self, permissions: keys::Permissions) -> (i64, String) {
         let body_ = Json(keys::CreateBody {
             name: "tests".into(),
             expires_at: now() + 86_400,
-            permissions: keys::Permissions { machines },
+            permissions,
         });
         let made = keys::create(Extract(self.app().clone()), body_).await;
         let made = body(made.expect("no key")).await;

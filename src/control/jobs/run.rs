@@ -21,10 +21,11 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
-use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, logs, mounts, until};
+use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, until};
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
 use crate::control::db::jobs::{Given, JobRow};
+use crate::control::jobs::keys::Permissions;
 use crate::control::machines::{AgentClient, Machine, Target};
 use crate::http;
 use crate::jobs::JobId;
@@ -218,7 +219,9 @@ impl Link {
                 let way = self.way().await?;
                 for (row, port) in &known {
                     let data = self.new_token(&row.id, &way)?;
-                    let timeout = row.spec.timeout.unwrap_or(DEFAULT_TIMEOUT);
+                    // Not its limit of today. What an older version started has only what was asked for.
+                    let got = row.got.map(|g| g.timeout).or(row.spec.timeout);
+                    let timeout = got.unwrap_or(DEFAULT_TIMEOUT);
                     let known = KnownJob {
                         port: *port,
                         timeout,
@@ -294,6 +297,17 @@ impl Link {
             Err(outcome) => return self.over_before_it_began(live, outcome),
         };
 
+        // Only revoking a key deletes it while it has jobs.
+        let key = self.app.db.job_key(live.key_id)?;
+        let Some(key) = key.and_then(|k| Permissions::read(&k.permissions)) else {
+            let gone = "the key was revoked, or can't be read";
+            let gone = Outcome::failed(State::Failed, Reason::KeyRevoked, gone);
+            return self.over_before_it_began(live, gone);
+        };
+        let machine = self.app.db.job_machine(&self.machine)?;
+        let limits = machine.limits.and(key.limits);
+        let (cpus, memory_mb, got) = limits::at_start(&live.spec, limits, worker);
+
         let Some(port) = self.port(worker)? else {
             live.change(|v| v.ask = None);
             self.give_back(live);
@@ -308,6 +322,7 @@ impl Link {
                 port,
                 export_path: &export_path,
                 agent_hash: &agent_hash,
+                got,
             },
         )?;
         {
@@ -334,9 +349,9 @@ impl Link {
             mounts: mounts(spec),
             scratch: spec.scratch.clone(),
             network: spec.network,
-            cpus: spec.cpus,
-            memory_mb: spec.memory_mb,
-            timeout: spec.timeout.unwrap_or(DEFAULT_TIMEOUT),
+            cpus,
+            memory_mb,
+            timeout: got.timeout,
             port,
             export_path: Secret(export_path),
             data: data(&way, token),
@@ -527,7 +542,7 @@ impl Link {
                 }
                 // It has the job, with the values of its variables.
                 job = None;
-                self.app.db.forget_job_args(&id, &live.spec)?;
+                self.app.db.forget_job_args(&id)?;
                 self.events(live)
                     .await
                     .map(|ended| ended.map(Followed::Decided))

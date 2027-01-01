@@ -12,7 +12,8 @@ use driftwatch_proto::{Reason, State as JobState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{Live, Outcome, decide, lan};
+use super::limits::Limits;
+use super::{Live, MAX_OPEN, Outcome, decide, lan};
 use crate::control::App;
 use crate::control::api::ApiError;
 use crate::control::auth::{hash, origin_allowed};
@@ -22,22 +23,46 @@ use crate::control::mcp::keys::{MAX_DAYS, clean_key_name};
 
 pub const MAX_KEYS: i64 = 50;
 const MAX_MACHINES: usize = 100;
+/// Jobs of one key that wait or run, unless it says otherwise.
+const DEFAULT_OPEN: usize = 20;
 
 type ApiResult<T> = Result<T, ApiError>;
 
-/// What a key may do: submit jobs to these machines. Later limits go here too.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a key may do: submit jobs to these machines, within limits. New fields need a default, or older keys can't be read,
+/// and are left out while they have it, so that an older Driftwatch can still read keys that don't use them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Permissions {
     /// Ids; `None` for every machine, including ones added later.
     pub machines: Option<Vec<String>>,
+    /// For each job.
+    #[serde(default, skip_serializing_if = "Limits::is_empty")]
+    pub limits: Limits,
+    /// How many of its jobs may wait or run.
+    #[serde(default = "default_open", skip_serializing_if = "is_default_open")]
+    pub max_open: usize,
+}
+
+fn default_open() -> usize {
+    DEFAULT_OPEN
+}
+
+fn is_default_open(n: &usize) -> bool {
+    *n == DEFAULT_OPEN
 }
 
 impl Permissions {
+    /// `None` if it can't be read, such as after going back to an older version.
+    pub(super) fn read(stored: &str) -> Option<Self> {
+        serde_json::from_str(stored).ok()
+    }
+
     /// Unreadable means nothing, never everything.
     fn parse(stored: &str) -> Self {
-        serde_json::from_str(stored).unwrap_or(Self {
+        Self::read(stored).unwrap_or(Self {
             machines: Some(vec![]),
+            limits: Limits::default(),
+            max_open: 0,
         })
     }
 
@@ -48,6 +73,12 @@ impl Permissions {
     }
 
     async fn validate(mut self, app: &App) -> ApiResult<Self> {
+        self.limits.validate().map_err(ApiError::bad_request)?;
+        if !(1..=MAX_OPEN).contains(&self.max_open) {
+            return Err(ApiError::bad_request(format!(
+                "a key can have between 1 and {MAX_OPEN} open jobs"
+            )));
+        }
         let Some(list) = &mut self.machines else {
             return Ok(self);
         };
@@ -111,9 +142,9 @@ pub async fn list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
         })
         .collect();
     drop(live);
-    Ok(Json(
-        json!({ "keys": keys, "maxKeys": MAX_KEYS, "maxDays": MAX_DAYS }),
-    ))
+    Ok(Json(json!({
+        "keys": keys, "maxKeys": MAX_KEYS, "maxDays": MAX_DAYS, "defaultOpen": DEFAULT_OPEN, "maxOpen": MAX_OPEN,
+    })))
 }
 
 #[derive(Deserialize)]

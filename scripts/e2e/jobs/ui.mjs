@@ -1,18 +1,18 @@
 // Clicks through the web UI of jobs with real mouse and keyboard events, and checks what each click did.
-// Usage: node ui.mjs <outDir> <sessionFile> <state>
+// Usage: node ui.mjs <outDir> <sessionFile> <state> [port]
 //   state `ready`: after `ui.sh` in the VM.
 //   state `old`: after `ui.sh old`, with an agent from before jobs. Only the dialog of the machine is looked at.
 //   states `empty` and `jobs`: the Jobs page, after `ui.sh empty` and then `ui.sh jobs`.
 //   state `containers`: the log viewer with containers, right after `ui.sh containers`.
-// Chrome has to run already, with CHROME_PORT as its debugging port (see README.md). It never prints a key.
+// Chrome has to run already, with this debugging port, 9377 or CHROME_PORT without it (see README.md). A sandboxed node may not get the variable. It never prints a key.
 import fs from "node:fs";
 
-const [outDir, sessionFile, state = "ready"] = process.argv.slice(2);
+const [outDir, sessionFile, state = "ready", port = process.env.CHROME_PORT ?? 9377] = process.argv.slice(2);
 const URL_ = "https://logs.lab:9443";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // A tab of its own: others may use the same Chrome.
-const chrome = `http://127.0.0.1:${process.env.CHROME_PORT ?? 9377}/json`;
+const chrome = `http://127.0.0.1:${port}/json`;
 const tab = await (await fetch(`${chrome}/new?about:blank`, { method: "PUT" })).json();
 const ws = new WebSocket(tab.webSocketDebuggerUrl);
 await new Promise((r) => ws.addEventListener("open", r));
@@ -104,6 +104,21 @@ async function done() {
   await fetch(`${chrome}/close/${tab.id}`);
   process.exit(failed ? 1 : 0);
 }
+/** Types into a field of a dialog, in place of what is in it. */
+const fill = async (label, text) => {
+  await js(`(() => { const all = [...top_().querySelectorAll('input')];
+    all.find((i) => i.getAttribute('aria-label') === ${JSON.stringify(label)} || i.labels[0]?.innerText === ${JSON.stringify(label)}).focus(); })()`);
+  await clear();
+  if (text) await type(text);
+};
+/** What is in the fields for limits, in their order. */
+const limitFields = () =>
+  js("[...top_().querySelectorAll('[inputmode=decimal], select[aria-label^=Unit]')].map((i) => i.value).join(' ')");
+/** Chooses with the keyboard, as in a list that is closed. */
+const unit = async (label, steps) => {
+  await js(`top_().querySelector('select[aria-label="${label}"]').focus()`);
+  for (let i = 0; i < Math.abs(steps); i++) await (steps > 0 ? key("ArrowDown", 40) : key("ArrowUp", 38));
+};
 const isOpen = () => js("!!document.querySelector('[role=dialog]')");
 const shows = (t) => js(`text().includes(${JSON.stringify(t)})`);
 const api = (path) => js(`fetch('/api${path}').then((r) => r.json())`);
@@ -227,6 +242,7 @@ async function jobsPage() {
   check("the settings are closed", !(await shows("Scratch folders")));
   await click("Details", "button");
   check("and can be opened", await js("['Scratch folders', '/scratch', '/data', 'None', '1d', 'localhost/lab:1'].every((t) => text().includes(t))"));
+  check("what it got by the machine's limits", await js("/CPUs\\n2\\n/.test(text()) && text().includes('1.0 GB')"));
   await looks("job-runs");
   await click("Details", "button");
   await click("Pause", "button");
@@ -242,6 +258,8 @@ async function jobsPage() {
   await sleep(500);
   const stored = await storedLog(cut);
   check(`all ${stored.length} events of a log that was cut`, stored[0].state === "startCut" && (await total()) === stored.length);
+  const [job, { worker: has }] = [await api(`/jobs/${cut}`), await api("/machines/worker/jobs")];
+  check(`what it got without a limit: ${job.cpus} CPUs, ${job.memoryMb} MB`, job.cpus === has.cpus && job.memoryMb === Math.floor((has.memoryMb * 8) / 10) && job.timeout === 86400);
   check("it is at its end", (await rows()).at(-1).endsWith(" last"));
   check("nothing says that it is live or can be paused", !(await shows("Live")) && !(await js("!!find('Pause', 'button')")) && !(await shows("Load last")));
   await shot("job-cut-end");
@@ -259,7 +277,10 @@ async function jobsPage() {
   await open(`/jobs/${timedOut}`);
   await until("the log of one that failed", logShows("something is wrong"));
   check("with both streams, and why it failed", (await js(logShows("working"))) && (await shows("Failed")));
+  await click("Details", "button");
+  check("what it asked for", await js("/CPUs\\n1\\.5\\n/.test(text()) && text().includes('512 MB') && /May run for\\n2s/.test(text())"));
   await shot("job-failed");
+  await click("Details", "button");
   await open(`/jobs/${old(1)}`);
   await until("one whose end is missing", logShows("The end of the log is missing"));
   check("after its last line", (await rows()).length === 2 && (await rows())[0].endsWith("the only line"));
@@ -283,7 +304,10 @@ async function jobsPage() {
   await open(`/jobs/${waits.id}`);
   await until("one that waits has no log yet", "text().includes('There is no log until the job starts.')");
   check("and isn't live", (await shows("Waits for 1 job before it on Worker")) && !(await shows("Live")));
+  await click("Details", "button");
+  check("nobody knows yet what it gets", await js("text().split('Decided when it starts').length === 4"));
   await shot("job-waits");
+  await click("Details", "button");
   await click("Cancel", "button");
   check("it asks first", (await shows("Cancel this job?")) && (await shows("It hasn't started yet.")));
   await click("Cancel this job?");
@@ -395,6 +419,55 @@ if (state === "old") {
   await click("Accept jobs", "span");
   await sleep(400);
   check("a click on its text turns it on", (await on()) && (await accepts()) && (await isOpen()));
+
+  // ---- its limits ----
+
+  const limits = async () => JSON.stringify((await api("/machines/worker/jobs")).limits);
+  const has = (text) => js(`!!find(${JSON.stringify(text)}, 'button')`);
+  check("no limits at first", (await limitFields()) === "  GB  hours" && (await has("Done")) && !(await has("Save limits")));
+  await fill("CPUs", "1.5");
+  check("now there is something to save", (await has("Save limits")) && !(await has("Done")));
+  await fill("Memory", "512");
+  await unit("Unit of memory", -1);
+  await fill("Run time", "2");
+  check("the fields", (await limitFields()) === "1.5 512 MB 2 hours");
+  await clickAt("document.querySelector('[role=dialog] [role=switch]')");
+  await sleep(400);
+  check("the switch leaves them alone", !(await accepts()) && (await limitFields()) === "1.5 512 MB 2 hours" && (await limits()) === "{}");
+  await mouse(20, 450);
+  check("a click beside it doesn't lose them", await isOpen());
+  await looks("machine-limits");
+  await click("Save limits", "button");
+  await until("they are saved", "!!find('Done', 'button')");
+  const all = '{"cpus":1.5,"memoryMb":512,"timeout":7200}';
+  check("also on the server", (await limits()) === all && !(await accepts()));
+  await clickAt("document.querySelector('[role=dialog] [role=switch]')");
+  await sleep(400);
+  check("the switch keeps them", (await accepts()) && (await limits()) === all);
+  for (const [field, bad, says] of [
+    ["CPUs", "two", "CPUs have to be a number"],
+    ["CPUs", "0", "CPUs have to be a number"],
+    ["Memory", "5", "at least 6 MB"],
+    ["Run time", "-1", "The run time has to be a number"],
+  ]) {
+    await fill(field, bad);
+    await key("Enter", 13);
+    check(`${field}: ${bad} is refused`, (await shows(says)) && (await limits()) === all);
+    if (bad === "two") await shot("machine-limits-wrong");
+    await click("Discard", "button");
+    check("Discard brings back what was saved", (await limitFields()) === "1.5 512 MB 2 hours" && !(await shows(says)) && (await has("Done")));
+  }
+  await fill("Memory", "1.5");
+  await unit("Unit of memory", 1);
+  await fill("CPUs", "");
+  await key("Enter", 13);
+  await until("Enter saves too", "!!find('Done', 'button')");
+  check("an empty field is no limit", (await limits()) === '{"memoryMb":1536,"timeout":7200}' && (await limitFields()) === " 1.5 GB 2 hours");
+  await click("Done", "button");
+  check("Done closes it", !(await isOpen()));
+  await menu("Worker", "Jobs");
+  await until("they are there when it opens again", "top_().querySelectorAll('[inputmode=decimal]').length === 3");
+  check("as they were", (await limitFields()) === " 1.5 GB 2 hours");
   await key("Escape", 27);
   check("Escape closes it", !(await isOpen()));
 
@@ -422,7 +495,21 @@ if (state === "old") {
   check("at least one machine", (await shows("Select at least one machine")) && (await isOpen()));
   await click("Worker");
   check("a click on its name ticks it", JSON.stringify(await boxes()) === '["Workertrue"]');
-  await shot("new-key");
+  check("no limits, and 20 jobs at once", (await limitFields()) === "  GB  hours" && (await js("find('Jobs at once', 'label').control.value")) === "20");
+  await fill("CPUs", "x");
+  await click("Create key", "button");
+  check("a limit has to be a number", (await shows("CPUs have to be a number")) && (await isOpen()));
+  await fill("CPUs", "2");
+  await fill("Run time", "3");
+  await unit("Unit of run time", 1);
+  for (const bad of ["0", "201", "2.5", "x"]) {
+    await fill("Jobs at once", bad);
+    await click("Create key", "button");
+    check(`${bad} jobs at once are refused`, (await shows("between 1 and 200 jobs at once")) && (await isOpen()));
+  }
+  await fill("Jobs at once", "3");
+  check("the error goes once something is typed", !(await shows("between 1 and 200 jobs at once")));
+  await looks("new-key");
   await click("Create key", "button");
   await until("the key is shown", "text().includes('Your new key')");
   const token = await js("[...document.querySelectorAll('[role=dialog] pre')][0].innerText.trim()");
@@ -439,19 +526,26 @@ if (state === "old") {
   let keys = (await api("/jobs/keys")).keys;
   const made = keys.find((k) => k.name === "A test");
   check("one more key, for this machine", keys.length === before + 1 && made.permissions.machines.join() === "worker");
+  const allowed = (k) => JSON.stringify([k.permissions.limits, k.permissions.maxOpen]);
+  check("with its limits", allowed(made) === '[{"cpus":2,"timeout":259200},3]');
+  check("which are in the list", await js(`${row("A test")}.innerText.includes('Worker · at most 2 CPUs, 3d · 3 jobs at once')`));
   check("the key is nowhere on the page", !(await js(`document.documentElement.innerHTML.includes(${JSON.stringify(token)})`)));
 
   await clickAt(`${row("A test")}.querySelector('button')`);
   check("a click on the row edits it", await shows("Edit “A test”"));
   check("its machine is ticked, the expiry fixed", JSON.stringify(await boxes()) === '["Workertrue"]' && !(await shows("Expires in")));
+  check("so are its limits", (await limitFields()) === "2  GB 3 days");
   await clickAt("document.querySelector('[role=dialog] input')");
   await clear();
   await type("Renamed");
   await click("All machines", "button");
+  await fill("Memory", "4");
+  await fill("CPUs", "");
   await click("Save changes", "button");
   await until("the new name is listed", `!!${row("Renamed")}`);
   keys = (await api("/jobs/keys")).keys;
   check("name and machines are changed", keys.find((k) => k.id === made.id)?.permissions.machines === null);
+  check("and limits, each by itself", allowed(keys.find((k) => k.id === made.id)) === '[{"memoryMb":4096,"timeout":259200},3]');
   const hints = keys.map((k) => k.hint);
   check("the list tells the keys apart", new Set(hints).size === hints.length && token.startsWith(keys.find((k) => k.id === made.id).hint));
   await shot("keys");

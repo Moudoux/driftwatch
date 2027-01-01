@@ -29,6 +29,7 @@ import {
   toast,
 } from "../ui";
 import { Expiry, expiresIn } from "./Expiry";
+import { LimitFields, limitsText, useLimits } from "./Limits";
 import { MachineScope, scopeProblem, scopeSummary, useMachines } from "./Scope";
 
 const count = (n: number) => (n === 1 ? "1 job" : `${n} jobs`);
@@ -120,7 +121,11 @@ export function JobKeys() {
                     />
                   }
                 >
-                  <span className="block break-words">{scopeSummary(k.permissions.machines, null, machines).machines}</span>
+                  <span className="block break-words">
+                    {scopeSummary(k.permissions.machines, null, machines).machines}
+                    {k.permissions.limits && ` · at most ${limitsText(k.permissions.limits)}`}
+                    {k.permissions.maxOpen !== undefined && ` · ${count(k.permissions.maxOpen)} at once`}
+                  </span>
                   <span className="block text-fg-faint">
                     Starts with {k.hint} · {k.expired ? "expired" : "expires"} {formatDate(k.expiresAt)} ·{" "}
                     {k.lastUsedAt ? `last used ${relativeTime(k.lastUsedAt)}` : "never used"}
@@ -130,7 +135,8 @@ export function JobKeys() {
             </List>
           )}
         </Card>
-        <Footnote>Whoever has a key can run any image on its machines, with access to the internet.</Footnote>
+        <Footnote>Whoever has a key can run any image on its machines, with access to the internet, within the limits of the key and of the
+          machine.</Footnote>
       </Section>
 
       <Lan />
@@ -139,6 +145,7 @@ export function JobKeys() {
         <KeyDialog
           existing={editing === "new" ? null : editing}
           maxDays={data.maxDays}
+          open={{ usual: data.defaultOpen, most: data.maxOpen }}
           machines={machines}
           onClose={() => setEditing(null)}
           onSaved={(c) => {
@@ -181,12 +188,15 @@ export function JobKeys() {
 function KeyDialog({
   existing,
   maxDays,
+  open,
   machines,
   onClose,
   onSaved,
 }: {
   existing: JobKey | null;
   maxDays: number;
+  /** Jobs that may wait or run. */
+  open: { usual: number; most: number };
   machines: Machine[] | null;
   onClose: () => void;
   onSaved: (created: { name: string; key: NewJobKey } | null) => void;
@@ -195,29 +205,37 @@ function KeyDialog({
   const [name, setName] = useState(existing?.name ?? "");
   const [days, setDays] = useState(90);
   const [chosen, setChosen] = useState<string[] | null>(before);
+  const limits = useLimits(existing?.permissions.limits ?? {});
+  const openBefore = String(existing?.permissions.maxOpen ?? open.usual);
+  const [maxOpen, setMaxOpen] = useState(openBefore);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   return (
     <Modal
       open
-      persistent={name !== (existing?.name ?? "") || JSON.stringify(chosen) !== JSON.stringify(before)}
+      persistent={
+        name !== (existing?.name ?? "") || JSON.stringify(chosen) !== JSON.stringify(before) || limits.changed || maxOpen !== openBefore
+      }
       onClose={onClose}
       title={existing ? `Edit “${existing.name}”` : "New key"}
-      description={existing ? "Jobs that were submitted before go on." : undefined}
+      description={existing ? "Jobs that were submitted before go on, with what they asked for." : undefined}
     >
       <form
         className="space-y-5"
+        onChange={() => setError(null)}
         onSubmit={async (e) => {
           e.preventDefault();
-          const problem = scopeProblem(chosen, null);
+          const n = Number(maxOpen);
+          const count = Number.isInteger(n) && n >= 1 && n <= open.most ? null : `A key can have between 1 and ${open.most} jobs at once.`;
+          const problem = scopeProblem(chosen, null) ?? limits.problem ?? count;
           if (problem) {
             setError(problem);
             return;
           }
           setSaving(true);
           setError(null);
-          const permissions = { machines: chosen };
+          const permissions = { machines: chosen, limits: limits.limits, maxOpen: n };
           try {
             if (existing) {
               await api.updateJobKey(existing.id, { name, permissions });
@@ -251,6 +269,10 @@ function KeyDialog({
           }}
           machines={machines && machines.filter((m) => m.kind === "agent")}
         />
+        <LimitFields of={limits} hint="A machine can have limits too, and the lower one counts. A job that asks for more is refused." />
+        <Field label="Jobs at once" hint="How many of its jobs may wait or run, on all machines together.">
+          <Input value={maxOpen} inputMode="numeric" autoComplete="off" required onChange={(e) => setMaxOpen(e.target.value)} />
+        </Field>
         <ErrorNote error={error} />
         <ModalActions>
           <Button type="button" variant="ghost" onClick={onClose}>

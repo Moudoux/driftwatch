@@ -7,6 +7,7 @@ import type {
   JobInfo,
   JobKeys,
   JobLan,
+  JobLimits,
   JobPage,
   JobPermissions,
   Machine,
@@ -154,8 +155,9 @@ export const api = {
   revokeJobKey: (id: number) => del<{ ok: true }>(`/jobs/keys/${id}`),
   /** Asks the agent now. */
   machineJobs: (id: string) => get<MachineJobs>(`/machines/${encodeURIComponent(id)}/jobs`),
-  acceptJobs: (id: string, accepts: boolean) =>
-    put<{ accepts: boolean }>(`/machines/${encodeURIComponent(id)}/jobs`, { accepts }),
+  /** Changes only what is given. */
+  setMachineJobs: (id: string, change: { accepts: boolean } | { limits: JobLimits }) =>
+    put<{ accepts: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
   /** Checked now, which can take seconds. */
   jobLan: () => get<JobLan>("/jobs/lan"),
   jobs: (before?: string) => get<JobPage>(`/jobs${before ? `?before=${encodeURIComponent(before)}` : ""}`),

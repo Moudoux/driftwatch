@@ -374,9 +374,21 @@ export interface McpActivity {
 
 // ---- jobs ----
 
+/** For each job. What isn't there has no limit. */
+export interface JobLimits {
+  cpus?: number;
+  memoryMb?: number;
+  /** Seconds. */
+  timeout?: number;
+}
+
 export interface JobPermissions {
   /** Ids; null for every machine. */
   machines: string[] | null;
+  /** Not there if there are none. */
+  limits?: JobLimits;
+  /** How many of its jobs may wait or run. Not there if it is the default. */
+  maxOpen?: number;
 }
 
 export interface JobKey {
@@ -397,6 +409,9 @@ export interface JobKeys {
   keys: JobKey[];
   maxKeys: number;
   maxDays: number;
+  /** Jobs of a key that may wait or run: unless it says otherwise, and at most. */
+  defaultOpen: number;
+  maxOpen: number;
 }
 
 export interface NewJobKey {
@@ -445,11 +460,12 @@ export interface JobInfo {
   mounts: { target: string; readOnly: boolean }[];
   scratch: string[];
   network: "internet" | "none";
+  /** What it got. Before its start: what it asked for, or null. */
   cpus: number | null;
   memoryMb: number | null;
   /** Seconds. */
+  timeout: number | null;
   startWithin: number;
-  timeout: number;
   /** Null: none is stored. */
   log: { bytes: number; startCut: boolean; endMissing: boolean; dropped: boolean } | null;
 }
@@ -464,6 +480,7 @@ export interface JobPage {
 
 export interface MachineJobs {
   accepts: boolean;
+  limits: JobLimits;
   worker: { arch: string; cpus: number; memoryMb: number } | null;
   /** Why it can't run jobs. */
   problem: string | null;

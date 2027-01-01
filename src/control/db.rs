@@ -294,6 +294,7 @@ CREATE TABLE IF NOT EXISTS job_machines (
 -- Jobs, kept 30 days. spec: what the submitter asked for, with the names of
 -- its variables but never their values, and without the arguments once the
 -- agent has them. outcome: how it ends, stored before anything is removed.
+-- spec.got: the CPUs, memory and run time that it got when it started.
 -- removed: nothing of it is left on the worker.
 CREATE TABLE IF NOT EXISTS jobs (
     id          TEXT PRIMARY KEY,

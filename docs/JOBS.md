@@ -407,7 +407,7 @@ Once per machine, together with the agent's update:
 
 ## Keys
 
-Settings → Job keys, like MCP keys: a name, the machines, an expiry, and later limits. Shown once, stored as SHA-256.
+Settings → Job keys, like MCP keys: a name, the machines, an expiry, and limits ("Limits"). Shown once, stored as SHA-256.
 
 `dwjob_` and then base64url of: a version, 32 random bytes, the public URL, the LAN address, and the SHA-256 of the CA
 certificate if it isn't a public one. So **a key is all a client needs**: containers often can't look up a LAN name, and
@@ -423,6 +423,23 @@ don't trust a private CA.
   broken app shouldn't stop the others. The secret has 256 bits.
 - Given as `DRIFTWATCH_JOB_KEY`, `DRIFTWATCH_JOB_KEY_FILE`, or by an app from its own settings. `dw login` asks for it
   without showing it and stores it with mode 600. Never as an argument ("The command line").
+
+### Limits
+
+CPUs, memory and run time, for each job: of the machine, and of the key. The lower one counts. A key also has a number of jobs that may wait
+or run at the same time, 20 unless it is changed. A limit that isn't set is none.
+
+- **Asking for more is refused** (`notAllowed`), never reduced: a job that was made for 8 CPUs shouldn't quietly run with 2. The message says what the
+  limit is, and whether it is the machine's or the key's.
+- **A job that doesn't ask** gets the usual default or the limit, whichever is lower. So a limit above 24 hours only matters to jobs that ask.
+- **A limit above what the machine has** is never passed on as if somebody had asked for it: the job gets what it would without one.
+- **If a limit changes while a job waits**, what the job asked for stands, as with all other changes to a key or machine. What it didn't ask for
+  follows the limits at its start. A job that runs keeps what it has.
+- What a job got is stored when its agent gets it. The agent keeps nothing, and is told the run time again after a restart: without that, a restart would
+  lift the limit.
+- Driftwatch applies the limits and fills in the values, so agents need no update.
+- Keys and machines from before limits have none, and their keys 20 open jobs. A key whose limits can't be read, such as after going back to an older
+  version, may do nothing. A machine's limits would be ignored by that version.
 
 ## Power
 
@@ -513,9 +530,9 @@ before it says that, also with `-q`.
 New tables (the schema only grows):
 
 - `job_keys`: like `mcp_keys`.
-- `job_machines`: machine, accepts jobs, `lan` or `tailscale`, limits, power off afterwards, and whether a job turned it on.
+- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, power off afterwards, and whether a job turned it on.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
-  container only), agent port, export path, `timeout`, and the hashes of the resume and agent tokens. Kept 30 days.
+  container only), agent port, export path, what it asked for and what it got of CPUs, memory and run time, and the hashes of the resume and agent tokens. Kept 30 days.
 - `job_logs`: the end of each job's log, at most 1 MiB, kept 30 days and at most 100 MiB in total. Over that the oldest logs go first, and
   their jobs stay in the list. Whatever a job prints is in there, and can be read by everybody who is signed in to the web UI. MCP and job
   keys don't get it, except for a job's own submitter as above.
@@ -531,14 +548,14 @@ removed.
 
 ## Web UI
 
-- **Settings → Agents → a machine → Jobs**: accept jobs, and why the machine can't run any. Later: LAN or Tailscale, limits, turn off
+- **Settings → Agents → a machine → Jobs**: accept jobs, limits, and why the machine can't run any. Later: LAN or Tailscale, turn off
   afterwards, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
-- **Settings → Job keys**: the keys, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
+- **Settings → Job keys**: the keys with their limits, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
   command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
 - **Jobs**: what waits and runs, and what ended in the last 30 days, in pages. The page asks again every 3 seconds while it is open and its tab
   is visible. A job that waits says why: its machine can't be reached or isn't ready, how many jobs are before it, or its submitter is away. Each
-  job has a page of its own with how it ended, its settings and its log, which is live while it runs and the stored one afterwards. The log says
+  job has a page of its own with how it ended, its settings, the CPUs, memory and run time that it got, and its log, which is live while it runs and the stored one afterwards. The log says
   if its start is cut off or its end is missing, and if there is none, why. Cancelling asks first. The arguments are nowhere: they aren't
   stored.
 
@@ -607,7 +624,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **Stored logs and the Jobs page are done.**
+   `user = image`. **Stored logs, the Jobs page and limits are done.**
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -858,6 +875,18 @@ The same kind of virtual machine and nginx. `ui.mjs` clicks through the page in 
 - **A job could wait without a reason**: one that was submitted to a machine that was known to be unreachable wasn't told, and neither was `dw`.
   And the reason stayed once the machine was back and another job ran first. Found while reading the code for this page, and fixed.
 
+### Limits (phase 2, 2027-01-01)
+
+The same kind of virtual machine, with 6 CPUs and 5.8 GB (`t12.sh`, `ui.mjs`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| No limits, and limits of 99 CPUs and 1 TB | Docker gets the same both times: 6 CPUs, 80% of the memory |
+| 1.5 CPUs, 512 MB and 12 seconds, and a job that asks for nothing | Docker and the container's cgroup have exactly these, and the Jobs page shows them |
+| The limit for the run time is removed during the job, and Driftwatch and the agent restart | It still ends after 12 seconds |
+| `dw run` with 1.6 CPUs, 513 MB or 13 seconds | Refused, with the limit in the message. At the limit it runs |
+| The fields in both dialogs, in Chrome | Saved and shown again. The switch keeps them, also what is only typed. What isn't a number is refused |
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -931,11 +960,11 @@ Signed in, as for all of the web UI's API:
 
 | Request | Body, answer |
 |---|---|
-| `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
-| `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
+| `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`, `defaultOpen`, `maxOpen`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
+| `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
-| `GET /api/machines/{id}/jobs` | `accepts`, `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
-| `PUT /api/machines/{id}/jobs` | `accepts`. `GET /api/agents` has it too, as `acceptsJobs` |
+| `GET /api/machines/{id}/jobs` | `accepts`, `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
+| `PUT /api/machines/{id}/jobs` | `accepts`, `limits`, or both: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
 | `GET /api/jobs` | `open`: all that wait or run, oldest first. `ended`: a page of those that ended in the last 30 days, newest first. `next`: for `?before=` of the next page, whose `open` is `null`. `?limit=` is 50, at most 200 |
@@ -947,7 +976,8 @@ A job in the list has `id`, `keyName`, `machine`, `image`, `imageId`, `state`, `
 how many jobs its machine finishes before it), `submitterAway`, `outcome` (`state`, `code`, `reason`,
 `message`), `ending` (`outcome` is decided, and the job is being removed), `createdAt`, `startedAt`, `endedAt`, `removed` (nothing is left on
 its machine), `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout`, and `log`: `bytes`, `startCut`, `endMissing` and
-`dropped` (it had to make room), or `null` if none is stored. It never has the arguments, which can hold secrets.
+`dropped` (it had to make room), or `null` if none is stored. `cpus`, `memoryMb` and `timeout` are what the job got. Before its start they are what it
+asked for, or `null`. It never has the arguments, which can hold secrets.
 
 The log of a job that isn't over comes from the worker, from its last `tail` lines (500) or from `since` on. Before the container starts,
 the stream waits. Its event `end` comes once the job is over, so from then on the stored log can be had from the same address. That one is
@@ -971,11 +1001,12 @@ On its Unix socket, for the agent only:
 
 | Default | Value |
 |---|---|
-| `timeout`, `startWithin` | 24 hours, 1 hour |
-| CPU, memory | The machine's limit; without one, all cores and 80% of its memory |
+| `timeout` | 24 hours, or the limit if that is lower |
+| `startWithin` | 1 hour |
+| CPU, memory | All cores and 80% of the machine's memory, or the limit if that is lower |
 | Pids | 4,096 |
 | Jobs at once on a machine | 1, the oldest first |
-| Jobs that wait or run, on all machines | At most 200 |
+| Jobs that wait or run | At most 20 for each key, which can be changed, and 200 in total |
 | A control stream without an answer | 45 seconds |
 | Stored logs | The last 1 MiB of each job, 30 days, 100 MiB in total |
 | Ports of an agent | 16, from 20490 |

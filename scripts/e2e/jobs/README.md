@@ -30,6 +30,7 @@ With `VM=b` in front of `vm.sh` and `push.sh` it is another VM, so that tests ca
 | `t9.sh 4 300 400` | A late write never replaces a newer one. Control: `answers=0` has to find some that did |
 | `t10.sh crash`, then `t10.sh check` | The worker loses its power during a job, and its log is stored afterwards. The guest needs a few seconds in between |
 | `t11.sh` | The stored log is the end of what the submitter got: too long, cancelled while it writes, with Driftwatch or the agent away at the end. `long`, `cancel`, `away` and `short` are its parts |
+| `t12.sh` | Limits of the machine: what Docker and the job's cgroup got, also with limits above what the machine has; the run time stays when Driftwatch and the agent restart; more than a limit is refused |
 | `speed.sh 3` | One large file and many small ones, compared with the prototype if it was built |
 
 `away.sh 75` runs here instead of in a guest: Driftwatch is away during a job, and nginx answers 502. It needs two VMs, one with Driftwatch and the
@@ -39,7 +40,7 @@ for the other. `away.sh` also shows how slowly another program on the worker wri
 
 ## The web UI
 
-`ui.mjs` clicks through job keys, the machine's switch and the LAN address in headless Chrome, while a job runs. It needs a fresh `ui.sh` each time,
+`ui.mjs` clicks through job keys, the machine's switch, the limits of both, and the LAN address in headless Chrome, while a job runs. It needs a fresh `ui.sh` each time,
 since it revokes the key. The session is one of the VM's; the folder has to be in the repo, where the sandboxed `node` can read it.
 
 ```sh
@@ -55,7 +56,8 @@ scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh old' && node scripts/e2e/jobs/ui.mj
 scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh down'
 ```
 
-The Jobs page and the log viewer have runs of their own. In one Chrome, one at a time: a tab in the background doesn't draw.
+The Jobs page and the log viewer have runs of their own. In one Chrome, one at a time: a tab in the background doesn't draw. With
+a second VM, and a second Chrome whose debugging port is the last argument of `ui.mjs`, two can run at once.
 
 ```sh
 scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh empty' && (umask 077; scripts/e2e/jobs/vm.sh ssh 'cat /root/session' >$out/session)

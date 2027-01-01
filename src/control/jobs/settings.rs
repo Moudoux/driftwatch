@@ -1,4 +1,4 @@
-//! Which machines accept jobs, and Driftwatch's LAN address, for the web UI.
+//! Which machines accept jobs, how much a job may use there, and Driftwatch's LAN address, for the web UI.
 
 use std::net::SocketAddr;
 
@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::json;
 
+use super::limits::Limits;
 use super::{MachineSettings, lan, run};
 use crate::control::App;
 use crate::control::api::ApiError;
@@ -39,20 +40,25 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
             Err(e) => (None, Some(e.to_string())),
         },
     };
+    let MachineSettings { accepts, limits } = app.db.job_machine(&id)?;
     Ok(Json(json!({
-        "accepts": app.db.job_machine(&id)?.accepts,
+        "accepts": accepts,
+        "limits": limits,
         "worker": worker,
         "problem": problem,
     })))
 }
 
-#[derive(Deserialize)]
+/// What is left out stays as it is.
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveBody {
-    pub accepts: bool,
+    pub accepts: Option<bool>,
+    /// All of them: one that isn't there is no limit.
+    pub limits: Option<Limits>,
 }
 
-/// `PUT /api/machines/{id}/jobs`. Jobs that were accepted before go on.
+/// `PUT /api/machines/{id}/jobs`. Jobs that were accepted before go on, with what they asked for.
 pub async fn save(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -64,17 +70,26 @@ pub async fn save(
         ));
     }
     let mut settings = app.db.job_machine(&id)?;
-    settings.accepts = b.accepts;
+    if let Some(limits) = b.limits {
+        limits.validate().map_err(ApiError::bad_request)?;
+        settings.limits = limits;
+    }
+    settings.accepts = b.accepts.unwrap_or(settings.accepts);
     app.db.set_job_machine(&id, &settings)?;
     run::ensure(&app, &id);
-    let does = if b.accepts {
-        "accepts"
-    } else {
-        "no longer accepts"
-    };
-    tracing::info!("'{id}' {does} jobs");
-    let MachineSettings { accepts } = settings;
-    Ok(Json(json!({ "accepts": accepts })))
+    if let Some(accepts) = b.accepts {
+        let does = if accepts {
+            "accepts"
+        } else {
+            "no longer accepts"
+        };
+        tracing::info!("'{id}' {does} jobs");
+    }
+    if b.limits.is_some() {
+        tracing::info!("changed the limits for jobs on '{id}'");
+    }
+    let MachineSettings { accepts, limits } = settings;
+    Ok(Json(json!({ "accepts": accepts, "limits": limits })))
 }
 
 /// `GET /api/jobs/lan`: where agents reach Driftwatch on the LAN, checked now.

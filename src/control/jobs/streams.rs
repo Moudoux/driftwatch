@@ -24,7 +24,7 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use super::keys::{Caller, authenticate, bearer, refusal};
 use super::{
-    Answer, Ask, Live, MAX_OPEN, Outcome, Spec, View, add, check, decide, random_id, until,
+    Answer, Ask, Live, MAX_OPEN, Outcome, Spec, View, add, check, decide, limits, random_id, until,
 };
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
@@ -418,14 +418,27 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
         tracing::error!("submit a job: {e:#}");
         Failure::new(Reason::Internal, "Driftwatch couldn't store the job")
     };
-    let accepts = app.db.job_machine(&machine.id).map_err(internal)?.accepts;
-    if !accepts || !matches!(machine.target, Target::Remote(_)) {
+    let settings = app.db.job_machine(&machine.id).map_err(internal)?;
+    if !settings.accepts || !matches!(machine.target, Target::Remote(_)) {
         return no(
             Reason::MachineNotAccepting,
             "the machine doesn't accept jobs",
         );
     }
-    if app.jobs.live.lock().unwrap().len() >= MAX_OPEN {
+    let allowed = &caller.permissions;
+    limits::check(&spec, settings.limits, allowed.limits)?;
+    let _alone = app.jobs.submitting.lock().unwrap();
+    let (all, own) = {
+        let live = app.jobs.live.lock().unwrap();
+        let own = live.values().filter(|j| j.key_id == caller.key_id).count();
+        (live.len(), own)
+    };
+    if own >= allowed.max_open {
+        let most = allowed.max_open;
+        let message = format!("the key has {own} jobs that wait or run, and may have {most}");
+        return no(Reason::NotAllowed, &message);
+    }
+    if all >= MAX_OPEN {
         return no(Reason::NotAllowed, "too many jobs are waiting");
     }
     let (id, token) = (random_id(), random_token());
@@ -456,6 +469,7 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
             outcome: None,
             port: None,
             export_path: None,
+            got: None,
             resume_hash,
             created_at: now(),
             started_at: None,

@@ -50,6 +50,9 @@ export function duration(seconds: number): string {
   return `${Math.floor(h / 24)}d ${h % 24}h`;
 }
 
+/** A length that was set: "1d" instead of "1d 0h". */
+export const span = (seconds: number) => duration(seconds).replace(/ 0[hm]$/, "");
+
 const pad = (n: number, w = 2) => String(n).padStart(w, "0");
 
 /** Log timestamp (unix micros) as local HH:MM:SS.mmm, with the date if not today. */

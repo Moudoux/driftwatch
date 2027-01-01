@@ -4,9 +4,11 @@
 
 use anyhow::{Context, Result};
 use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::{Db, now};
+use crate::control::jobs::limits::Got;
 use crate::control::jobs::logs::JobLog;
 use crate::control::jobs::{MachineSettings, Outcome, Spec};
 use crate::jobs::JobId;
@@ -41,6 +43,8 @@ pub struct JobRow {
     /// Since it was given to the agent.
     pub port: Option<u16>,
     pub export_path: Option<String>,
+    /// Also since then, but not if an older version gave it to the agent.
+    pub got: Option<Got>,
     pub resume_hash: Vec<u8>,
     pub created_at: i64,
     pub started_at: Option<i64>,
@@ -53,6 +57,8 @@ pub struct ListedJob {
     pub key_name: String,
     pub machine: String,
     pub spec: Spec,
+    /// As in `JobRow`.
+    pub got: Option<Got>,
     pub image_id: Option<String>,
     pub state: State,
     /// Also of a job that isn't over yet, once it is decided.
@@ -86,6 +92,14 @@ pub struct Given<'a> {
     pub port: u16,
     pub export_path: &'a str,
     pub agent_hash: &'a [u8],
+    pub got: Got,
+}
+
+/// What `jobs.spec` has next to the `Spec`, which ignores it.
+#[derive(Deserialize)]
+struct Extra {
+    #[serde(default)]
+    got: Option<Got>,
 }
 
 const KEY: &str =
@@ -131,11 +145,13 @@ fn listed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedJob> {
             dropped: r.get(15)?,
         }),
     };
+    let spec: String = r.get(3)?;
     Ok(ListedJob {
         id: json(0, &format!("{:?}", r.get::<_, String>(0)?))?,
         key_name: r.get(1)?,
         machine: r.get(2)?,
-        spec: json(3, &r.get::<_, String>(3)?)?,
+        got: json::<Extra>(3, &spec)?.got,
+        spec: json(3, &spec)?,
         image_id: r.get(4)?,
         state: json(5, &format!("{:?}", r.get::<_, String>(5)?))?,
         outcome: outcome.map(|o| json(6, &o)).transpose()?,
@@ -151,11 +167,13 @@ fn listed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedJob> {
 /// A job that can't be read is an error, never left out: the agent removes every job that isn't in the list it gets.
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     let outcome: Option<String> = r.get(5)?;
+    let spec: String = r.get(3)?;
     Ok(JobRow {
         id: json(0, &format!("{:?}", r.get::<_, String>(0)?))?,
         key_id: r.get(1)?,
         machine: r.get(2)?,
-        spec: json(3, &r.get::<_, String>(3)?)?,
+        got: json::<Extra>(3, &spec)?.got,
+        spec: json(3, &spec)?,
         state: json(4, &format!("{:?}", r.get::<_, String>(4)?))?,
         outcome: outcome.map(|o| json(5, &o)).transpose()?,
         port: r.get(6)?,
@@ -187,6 +205,11 @@ impl Db {
                 key_row,
             )
             .optional()?)
+    }
+
+    pub fn job_key(&self, id: i64) -> Result<Option<JobKeyRow>> {
+        let key = format!("{KEY} WHERE id = ?1");
+        Ok(self.conn().query_row(&key, [id], key_row).optional()?)
     }
 
     pub fn job_keys(&self) -> Result<Vec<JobKeyRow>> {
@@ -448,13 +471,15 @@ impl Db {
     /// The agent is about to get it. From now on something of it may be on the worker.
     pub fn give_job(&self, id: &JobId, given: &Given<'_>) -> Result<()> {
         self.conn().execute(
-            "UPDATE jobs SET state = ?2, port = ?3, export_path = ?4, agent_hash = ?5 WHERE id = ?1",
+            "UPDATE jobs SET state = ?2, port = ?3, export_path = ?4, agent_hash = ?5,
+                 spec = json_set(spec, '$.got', json(?6)) WHERE id = ?1",
             params![
                 id.to_string(),
                 name(State::Preparing),
                 given.port,
                 given.export_path,
-                given.agent_hash
+                given.agent_hash,
+                serde_json::to_string(&given.got)?
             ],
         )?;
         Ok(())
@@ -463,19 +488,18 @@ impl Db {
     /// The agent never got it, so it waits again.
     pub fn take_job_back(&self, id: &JobId) -> Result<()> {
         self.conn().execute(
-            "UPDATE jobs SET state = ?2, port = NULL, export_path = NULL, agent_hash = NULL WHERE id = ?1",
+            "UPDATE jobs SET state = ?2, port = NULL, export_path = NULL, agent_hash = NULL,
+                 spec = json_remove(spec, '$.got') WHERE id = ?1",
             params![id.to_string(), name(State::Queued)],
         )?;
         Ok(())
     }
 
     /// The agent has it, so its arguments aren't needed any more. They may hold secrets.
-    pub fn forget_job_args(&self, id: &JobId, spec: &Spec) -> Result<()> {
-        let mut spec = spec.clone();
-        spec.args.clear();
+    pub fn forget_job_args(&self, id: &JobId) -> Result<()> {
         self.conn().execute(
-            "UPDATE jobs SET spec = ?2 WHERE id = ?1",
-            params![id.to_string(), serde_json::to_string(&spec)?],
+            "UPDATE jobs SET spec = json_remove(spec, '$.args') WHERE id = ?1",
+            [id.to_string()],
         )?;
         Ok(())
     }
@@ -605,14 +629,21 @@ mod tests {
         assert_eq!(row.state, State::Queued);
         assert_eq!(row.spec.args.len(), 2);
 
+        let got = Got {
+            cpus: 1.5,
+            memory_mb: 512,
+            timeout: 60,
+        };
         let given = Given {
             port: 20490,
             export_path: "/x",
             agent_hash: b"a",
+            got,
         };
         db.give_job(&job, &given).unwrap();
-        db.forget_job_args(&job, &spec()).unwrap();
+        db.forget_job_args(&job).unwrap();
         let row = db.job(&job).unwrap().unwrap();
+        assert_eq!(row.got, Some(got), "forgotten with the arguments");
         assert_eq!((row.state, row.port), (State::Preparing, Some(20490)));
         assert!(row.spec.args.is_empty());
 

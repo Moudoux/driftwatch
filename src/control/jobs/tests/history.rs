@@ -11,7 +11,7 @@ fn leak(text: String) -> &'static str {
 }
 
 impl Rig {
-    async fn list(&self, before: Option<&str>, limit: u32) -> Value {
+    pub(super) async fn list(&self, before: Option<&str>, limit: u32) -> Value {
         let query = match before {
             Some(before) => format!("/?limit={limit}&before={before}"),
             None => format!("/?limit={limit}"),
@@ -29,7 +29,7 @@ impl Rig {
     }
 
     /// One job by its own address.
-    async fn one(&self, job: &str) -> Value {
+    pub(super) async fn one(&self, job: &str) -> Value {
         let job = web::one(Extract(self.app().clone()), Path(job.to_string())).await;
         body(job.expect("no such job")).await
     }
