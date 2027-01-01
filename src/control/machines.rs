@@ -87,7 +87,7 @@ impl AgentClient {
         )
     }
 
-    async fn get(&self, path: &str) -> Result<Response<Incoming>> {
+    pub async fn get(&self, path: &str) -> Result<Response<Incoming>> {
         http::send(
             self.connect().await?,
             http::get(path, &pki::agent_san(&self.id))?,

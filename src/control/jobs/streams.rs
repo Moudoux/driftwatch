@@ -285,13 +285,14 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         }
     }
 
-    async fn exit(&mut self, outcome: Outcome) {
+    async fn exit(&mut self, outcome: Outcome, log_incomplete: bool) {
         let _ = self
             .say(&ToSubmitter::Exit {
                 state: outcome.state,
                 code: outcome.code,
                 reason: outcome.reason,
                 message: outcome.message,
+                log_incomplete,
             })
             .await;
         let _ = self.0.shutdown().await;
@@ -299,7 +300,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
 
     async fn refuse(&mut self, f: Failure) {
         let failed = Outcome::failed(JobState::Failed, f.reason, f.message);
-        self.exit(failed).await;
+        self.exit(failed, false).await;
     }
 }
 
@@ -334,17 +335,23 @@ async fn control(app: &App, caller: Caller, token: Option<Vec<u8>>, stream: Upgr
             let mine =
                 |key: i64, hash: &[u8]| key == caller.key_id && token.as_deref() == Some(hash);
             let live = id.as_ref().and_then(|id| app.jobs.get(id));
+            let after = logs_after.and_then(|t| log::micros(&t));
             if let Some(live) = live.filter(|j| mine(j.key_id, &j.resume_hash)) {
-                let after = logs_after.and_then(|t| log::micros(&t));
                 return session(app, &live, lines, to, after).await;
             }
             // It may have ended while the submitter was away. The token is good for that only.
             let row = id.and_then(|id| app.db.job(&id).ok().flatten());
             let over = row
                 .filter(|r| mine(r.key_id, &r.resume_hash) && r.state.is_final())
-                .and_then(|r| r.outcome);
+                .and_then(|r| Some((r.id, r.outcome?, r.started_at.is_some())));
             match over {
-                Some(outcome) => to.exit(outcome).await,
+                Some((id, outcome, started)) => {
+                    let Ok(missing) = rest_of_log(app, &id, after, &mut to).await else {
+                        return;
+                    };
+                    let incomplete = missing && started && outcome.log_matters();
+                    to.exit(outcome, incomplete).await;
+                }
                 None => {
                     tokio::time::sleep(times.wrong_key).await;
                     let none =
@@ -358,6 +365,41 @@ async fn control(app: &App, caller: Caller, token: Option<Vec<u8>>, stream: Upgr
                 "the first message has to be submit or resume, of a version that Driftwatch knows";
             to.refuse(Failure::new(Reason::BadRequest, wrong)).await;
         }
+    }
+}
+
+/// Sends what is stored of a job's log to a submitter that was away at the end: every line after a time, which is how a log
+/// goes on. Returns whether some may be missing.
+async fn rest_of_log(
+    app: &App,
+    id: &JobId,
+    after: Option<i64>,
+    to: &mut Writer<impl AsyncWrite + Unpin>,
+) -> Result<bool, ()> {
+    let stored = app.db.job_log(id).unwrap_or_else(|e| {
+        tracing::error!("job {id}: couldn't read its log: {e:#}");
+        None
+    });
+    let Some(stored) = stored else {
+        return Ok(true);
+    };
+    let is_new = |t: i64| after.is_none_or(|a| t > a);
+    // What was cut off before the first line is old too, if that line is.
+    let gap = stored.start_cut && stored.lines().next().is_none_or(|(_, t, _)| is_new(t));
+    for (stream, t, text) in stored.lines().filter(|(_, t, _)| is_new(*t)) {
+        to.say(&log_line(stream, t, text.into())).await?;
+    }
+    Ok(gap || stored.end_missing)
+}
+
+fn log_line(stream: StreamKind, t: i64, text: String) -> ToSubmitter {
+    ToSubmitter::Log {
+        stream: match stream {
+            StreamKind::Stdout => LogStream::Stdout,
+            StreamKind::Stderr => LogStream::Stderr,
+        },
+        at: log::text(t),
+        text,
     }
 }
 
@@ -476,13 +518,16 @@ async fn session(
             live.logged.send_replace(true);
         }
         if let Some(outcome) = now.exit {
+            // Asked before the queue is emptied: then its last line was in there.
+            let whole = *logged.borrow();
+            let incomplete = !whole && now.started_at.is_some() && outcome.log_matters();
             // Log lines that are already here come first.
             while let Ok(message) = queue.try_recv() {
                 if matches!(message, ToSubmitter::Log { .. }) && to.say(&message).await.is_err() {
                     return;
                 }
             }
-            return to.exit(outcome).await;
+            return to.exit(outcome, incomplete).await;
         }
         let news = said
             .as_ref()
@@ -607,15 +652,7 @@ impl Logs {
                             if !seen.is_new(t) {
                                 continue;
                             }
-                            let line = ToSubmitter::Log {
-                                stream: match s {
-                                    StreamKind::Stdout => LogStream::Stdout,
-                                    StreamKind::Stderr => LogStream::Stderr,
-                                },
-                                at: log::text(t),
-                                text: m,
-                            };
-                            if out.send(line).await.is_err() {
+                            if out.send(log_line(s, t, m)).await.is_err() {
                                 return;
                             }
                         }
@@ -626,18 +663,25 @@ impl Logs {
                         }
                         // The agent was away, and starts from the beginning.
                         LogEvent::State { c, .. } if c == "*" => began = false,
-                        LogEvent::State { state, .. } if state == "ping" || state == "error" => {}
+                        LogEvent::State { state, .. } if state == "ping" => {}
+                        // Docker didn't give the log. If the container has ended, the agent doesn't ask again, and the state that
+                        // comes next would look like the end of the log.
+                        LogEvent::State { state, .. } if state == "error" => {
+                            tokio::time::sleep(app.jobs.times.retry).await;
+                            continue 'connected;
+                        }
                         LogEvent::State { state, .. } => {
                             if began && state != "running" {
-                                break;
+                                whole.send_replace(true);
+                                return;
                             }
                             began = true;
                         }
                     }
                 }
-                break;
+                // The container is gone, and nothing said that its log had ended.
+                return;
             }
-            whole.send_replace(true);
         });
         Self(task.abort_handle())
     }

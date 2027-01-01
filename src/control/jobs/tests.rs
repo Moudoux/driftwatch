@@ -2,6 +2,8 @@
 //! the real ones. Each control server and each agent has a runtime of its own, so that stopping it ends everything it does,
 //! as the end of its process would. The test itself is the worker's kernel.
 
+mod history;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;

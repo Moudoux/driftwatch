@@ -48,6 +48,8 @@ pub struct World {
     pub start_fails: bool,
     /// The container of each request for a log.
     pub logs_read: Vec<String>,
+    /// Docker can't read the log of a job's own container.
+    pub log_fails: bool,
 }
 
 #[derive(Clone)]
@@ -91,6 +93,7 @@ impl FakeDocker {
             pull_waits: false,
             start_fails: false,
             logs_read: vec![],
+            log_fails: false,
         };
         let fake = Self {
             world: Arc::new(Mutex::new(world)),
@@ -153,14 +156,17 @@ fn frame(line: &str) -> Bytes {
     out.into()
 }
 
-/// With the times that `timestamps=1` asks for, also those before `since`, which isn't exact in Docker either.
+/// With the times that `timestamps=1` asks for, also those before `since`, which isn't exact in Docker either. `tail`: only so
+/// many of the lines so far.
 fn job_log(
     world: Arc<Mutex<World>>,
     name: String,
     follow: bool,
+    tail: Option<usize>,
 ) -> impl Stream<Item = Result<Bytes, std::convert::Infallible>> {
     async_stream::stream! {
-        let mut sent = 0;
+        let so_far = world.lock().unwrap().log.len();
+        let mut sent = tail.map_or(0, |tail| so_far.saturating_sub(tail));
         loop {
             let (new, runs) = {
                 let w = world.lock().unwrap();
@@ -276,8 +282,14 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             let runs = c.state == "running"
                 && query.get("follow").is_some_and(|f| f == "1" || f == "true");
             if !name.ends_with("-keeper") {
+                if w.log_fails {
+                    return no(StatusCode::INTERNAL_SERVER_ERROR, "can't read the log");
+                }
                 drop(w);
-                return Body::from_stream(job_log(world, name.to_string(), runs)).into_response();
+                // `all` isn't a number.
+                let tail = query.get("tail").and_then(|t| t.parse().ok());
+                let log = job_log(world, name.to_string(), runs, tail);
+                return Body::from_stream(log).into_response();
             }
             let said = [Ok::<_, std::convert::Infallible>(frame(w.keeper_says))];
             let said = futures_util::stream::iter(said);

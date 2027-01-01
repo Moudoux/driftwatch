@@ -111,6 +111,9 @@ start() { # the job's command; its mounts in M, other options in S. With LAB, dr
 }
 job_id() { sed -n 's/^\(dw: \)\?job \([0-9a-f]*\)$/\2/p' $OUT $OUT.err; }
 accepted() { [ -n "$(job_id)" ]; }
+# what the web UI gets: the job as it is listed, and the events of its log
+job() { web GET /jobs | jq -c --arg id "$ID" '((.open // []) + .ended)[] | select(.id == $id)'; }
+stored() { web GET "/jobs/$ID/log" | sed -n 's/^data: \(\[.*\)/\1/p' | jq -c '.[]'; }
 logs() { if [ -n "${LAB:-}" ]; then sed -n 's/^log //p' $OUT; else cat $OUT; fi; }
 is_running() { [ "$(docker inspect -f '{{.State.Status}}' "driftwatch-job-$ID")" = running ]; }
 running() {

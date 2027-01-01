@@ -17,7 +17,7 @@ use serde_json::json;
 use super::auth::{self, Session, clean_name};
 use super::db::Principal;
 use super::db::{AgentRow, now};
-use super::machines::LOCAL_ID;
+use super::machines::{EventStream, LOCAL_ID};
 use super::webauthn::{b64, unb64};
 use super::{App, history, hosts, jobs, mcp, notify, oidc, power, snippets};
 use crate::model::valid_container_ref;
@@ -42,7 +42,7 @@ impl ApiError {
         tracing::error!("internal error: {e}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
     }
-    fn not_found(what: &str) -> Self {
+    pub fn not_found(what: &str) -> Self {
         Self::new(StatusCode::NOT_FOUND, format!("{what} not found"))
     }
 }
@@ -143,6 +143,9 @@ pub fn router(app: App) -> Router {
             "/jobs/lan",
             get(jobs::settings::lan).put(jobs::settings::set_lan),
         )
+        .route("/jobs", get(jobs::web::list))
+        .route("/jobs/{id}/log", get(jobs::web::log))
+        .route("/jobs/{id}/cancel", post(jobs::web::cancel))
         .route(
             "/machines/{id}/jobs",
             get(jobs::settings::show).put(jobs::settings::save),
@@ -241,7 +244,11 @@ async fn logs(State(app): State<App>, Query(q): Query<LogsQuery>) -> ApiResult<i
         return Err(ApiError::bad_request("invalid container list"));
     }
     let tail = q.tail.unwrap_or(500).min(20_000);
-    let events = machine.logs(ids, tail, q.since);
+    Ok(log_stream(machine.logs(ids, tail, q.since)))
+}
+
+/// Log events as the web UI's log viewer reads them.
+pub fn log_stream(events: EventStream) -> impl IntoResponse {
     // Batch lines so busy containers don't produce one SSE event per line.
     let batches = tokio_stream::StreamExt::chunks_timeout(events, 500, Duration::from_millis(50));
     let stream = batches
@@ -259,10 +266,10 @@ async fn logs(State(app): State<App>, Query(q): Query<LogsQuery>) -> ApiResult<i
         }));
     let sse = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)));
     // Stop nginx (and similar reverse proxies) from buffering the live stream.
-    Ok((
+    (
         [("x-accel-buffering", "no"), ("cache-control", "no-cache")],
         sse,
-    ))
+    )
 }
 
 // ---- agents ----

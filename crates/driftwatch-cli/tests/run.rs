@@ -183,6 +183,31 @@ fn a_slow_reader_gets_everything() {
 }
 
 #[test]
+fn the_end_of_the_log_is_missing() {
+    let fake = Fake::new(|_, mut conn| {
+        conn.accept();
+        conn.state(State::Running);
+        conn.log(LogStream::Stdout, "one");
+        conn.say(&ToSubmitter::Exit {
+            state: State::Done,
+            code: Some(0),
+            reason: None,
+            message: None,
+            log_incomplete: true,
+        });
+    });
+    let missing = "dw: the end of the log may be missing";
+    let ended = fake.end(fake.dw(&SMALL));
+    assert_eq!((ended.code, ended.out.as_str()), (0, "one\n"));
+    let said: Vec<&str> = ended.err.lines().collect();
+    assert!(said.ends_with(&[missing, "dw: done"]), "{said:?}");
+    // That is a problem, so `-q` doesn't leave it out.
+    let quiet = [&SMALL[..1], &["-q"], &SMALL[1..]].concat();
+    let ended = fake.end(fake.dw(&quiet));
+    assert_eq!((ended.code, ended.err.trim()), (0, missing));
+}
+
+#[test]
 fn a_job_that_didnt_end_well() {
     let fail = |state, code, reason, message: &str| {
         let message = message.to_string();
@@ -193,6 +218,7 @@ fn a_job_that_didnt_end_well() {
                 code,
                 reason,
                 message: Some(message.clone()),
+                log_incomplete: false,
             });
         });
         let ended = fake.end(fake.dw(&SMALL));
@@ -218,6 +244,7 @@ fn a_job_that_is_never_accepted() {
             code: None,
             reason: Some(Reason::NotAllowed),
             message: Some("the key isn't for this machine".into()),
+            log_incomplete: false,
         });
     });
     let ended = fake.end(fake.dw(&SMALL));

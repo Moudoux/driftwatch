@@ -1275,7 +1275,10 @@ mod tests {
     /// restarted, and only then is Switchboard back.
     #[tokio::test]
     async fn a_login_alert_survives_an_outage_and_a_restart() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // An address of its own: on 127.0.0.1, somebody else may have the port by the time it is needed again.
+        let [a, b, c] = rand::random::<[u8; 3]>();
+        let own = std::net::SocketAddr::from(([127, a, b, c.clamp(2, 250)], 0));
+        let listener = tokio::net::TcpListener::bind(own).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}");
         drop(listener);

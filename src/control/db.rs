@@ -314,6 +314,19 @@ CREATE TABLE IF NOT EXISTS jobs (
     removed     INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS jobs_open ON jobs(removed, created_at);
+CREATE INDEX IF NOT EXISTS jobs_ended ON jobs(ended_at);
+-- The end of each job's log, as jobs/logs.rs writes it. start_cut: there was
+-- more before it. end_missing: it couldn't be read up to its end. text: NULL
+-- once it had to make room for newer ones, and the last column, so that the
+-- others are read without it.
+CREATE TABLE IF NOT EXISTS job_logs (
+    job         TEXT PRIMARY KEY,
+    bytes       INTEGER NOT NULL,
+    start_cut   INTEGER NOT NULL,
+    end_missing INTEGER NOT NULL,
+    stored_at   INTEGER NOT NULL,
+    text        BLOB
+);
 "#;
 
 /// Without the reason: it could quote the credentials.
@@ -483,6 +496,10 @@ impl Db {
     pub fn delete_agent(&self, id: &str) -> Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM job_logs WHERE job IN (SELECT id FROM jobs WHERE machine = ?1)",
+            [id],
+        )?;
         // A new agent may get the same id: it shouldn't inherit the history,
         // nor approved logins. Alerts still waiting in the outbox are sent.
         for table in [

@@ -99,6 +99,8 @@ pub struct Exit {
     /// Why it isn't `Done`, for programs. `message` says it for people.
     pub reason: Option<Reason>,
     pub message: Option<String>,
+    /// The last lines of the log may be missing. Never set for a job that was cancelled: its log ends where it was stopped.
+    pub log_incomplete: bool,
 }
 
 impl Exit {

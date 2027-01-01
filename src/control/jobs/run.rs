@@ -5,7 +5,7 @@
 //! | `queued` | The submitter is there, the agent is ready and has no other job. Then it sends the variables, and the agent gets the job |
 //! | `preparing`, `running`, `finishing` | The agent says so |
 //! | (ended well) | The submitter has synced its files |
-//! | (decided) | The agent has removed everything. How it ends is stored before that, and the first decision counts |
+//! | (decided) | The agent has removed everything. How it ends is stored before that, and the first decision counts. So is the end of its log |
 //!
 //! Whoever restarts, the task starts with what the agent says (`Link::hello`), and the agent gets the complete list of jobs
 //! before anything else. A job that isn't in that list is removed there.
@@ -21,7 +21,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
-use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, mounts, until};
+use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, logs, mounts, until};
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
 use crate::control::db::jobs::{Given, JobRow};
@@ -166,7 +166,7 @@ impl Link {
                 Some(live) => self.carry_on(&live, None).await?,
                 // Over, but its machine was away then.
                 None => {
-                    self.remove(&row.id).await?;
+                    self.remove(&row.id, self.app.jobs.times.answer).await?;
                     self.app.db.end_job(&row.id, row.state, true)?;
                 }
             }
@@ -414,25 +414,28 @@ impl Link {
                 return Ok(());
             }
         };
-        // Whoever gave it up wants it gone at once. Otherwise its log comes first, since it goes with the container.
-        let natural = matches!(outcome.state, State::Done | State::Failed)
-            && !matches!(
-                outcome.reason,
-                Some(Reason::KeyRevoked | Reason::MachineLost)
-            );
-        if natural && live.is_attached() && live.view.borrow().started_at.is_some() {
+        // Otherwise its log comes first, since it goes with the container.
+        let times = self.app.jobs.times;
+        let mut for_log = if outcome.at_once() {
+            times.last_look
+        } else {
+            times.answer
+        };
+        if !outcome.at_once() && live.is_attached() && live.view.borrow().started_at.is_some() {
             let mut logged = live.logged.subscribe();
             let mut attached = live.attached.subscribe();
             tokio::select! {
                 () = until(&mut logged, |l| *l) => {}
                 () = until(&mut attached, Option::is_none) => {}
-                () = tokio::time::sleep(self.app.jobs.times.answer) => {
-                    tracing::info!("job {}: its last log lines may be missing", live.id);
+                () = tokio::time::sleep(times.answer) => {
+                    tracing::info!("job {}: the submitter may not have its last log lines", live.id);
+                    // It may be the way to the log that doesn't work, and that has had its time.
+                    for_log = times.last_look;
                 }
             }
         }
         let removed = loop {
-            match self.remove(&live.id).await {
+            match self.remove(&live.id, for_log).await {
                 Ok(()) => break true,
                 Err(e) => {
                     tracing::debug!("job {}: can't remove it yet: {e:#}", live.id);
@@ -449,7 +452,10 @@ impl Link {
         Ok(())
     }
 
-    async fn remove(&mut self, id: &JobId) -> Result<()> {
+    /// `for_log`: how long reading the end of its log may take.
+    async fn remove(&mut self, id: &JobId, for_log: Duration) -> Result<()> {
+        // Before `hello`: an agent that gets the list of jobs removes this one, since it isn't in it any more.
+        self.keep_log(id, for_log).await?;
         self.hello(None).await?;
         let machine = self.agent().await?;
         let Target::Remote(agent) = &machine.target else {
@@ -463,6 +469,34 @@ impl Link {
             // It may have restarted since.
             self.introduced &= !e.is(StatusCode::CONFLICT);
             return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Stores the end of the job's log. An error only if the agent is away: then the job can't be removed either, and there is
+    /// another try. Nothing else keeps a job from being removed.
+    async fn keep_log(&self, id: &JobId, limit: Duration) -> Result<()> {
+        let db = &self.app.db;
+        if db.has_whole_job_log(id).unwrap_or(false) {
+            return Ok(());
+        }
+        let machine = self.agent().await?;
+        let log = logs::read(&machine, id, limit, self.app.jobs.times.retry).await?;
+        // Without a container, its log is gone.
+        let log = log.unwrap_or_else(|| logs::JobLog {
+            end_missing: true,
+            ..logs::JobLog::default()
+        });
+        let store = || {
+            let started = db.job(id)?.is_some_and(|row| row.started_at.is_some());
+            if log.text.is_empty() && !started {
+                // There never was one.
+                return Ok(());
+            }
+            db.store_job_log(id, &log)
+        };
+        if let Err(e) = store() {
+            tracing::error!("job {id}: couldn't store its log: {e:#}");
         }
         Ok(())
     }

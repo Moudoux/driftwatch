@@ -87,6 +87,7 @@ impl Conn {
             code,
             reason: None,
             message: None,
+            log_incomplete: false,
         });
     }
 }

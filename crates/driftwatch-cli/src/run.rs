@@ -167,8 +167,14 @@ async fn follow(mut job: Job, mut signals: Signals, mut cancelled: Option<u8>, q
             place.send(line);
         }
     }
-    let (code, last) = ended(job.wait().await, cancelled);
+    let end = job.wait().await;
+    let incomplete = end.as_ref().is_ok_and(|exit| exit.log_incomplete);
+    let (code, last) = ended(end, cancelled);
     let rest = async {
+        if incomplete {
+            let missing = "the end of the log may be missing".into();
+            let _ = lines.send(Line::Own(missing)).await;
+        }
         if code != 0 || !quiet {
             let _ = lines.send(Line::Own(last)).await;
         }
@@ -239,6 +245,7 @@ mod tests {
             code,
             reason,
             message: reason.map(|_| "why".into()),
+            log_incomplete: false,
         })
     }
 

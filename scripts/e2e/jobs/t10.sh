@@ -5,11 +5,14 @@
 . /root/lib.sh
 if [ "$1" = crash ]; then
 	up
-	start sleep 600
+	start sh -c 'echo before; sleep 600'
 	running
+	eventually 10 grep -q before $OUT || fail "it said nothing"
 	echo "$ID" >/root/crashed
 	sync
-	echo b >/proc/sysrq-trigger
+	# After this has returned: the connection that started it would never end.
+	setsid sh -c 'sleep 1; echo b >/proc/sysrq-trigger' >/dev/null 2>&1 &
+	exit 0
 fi
 ID=$(cat /root/crashed)
 say "Docker says: $(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}, started {{.State.StartedAt}}' "driftwatch-job-$ID"); up since $(uptime -s)"
@@ -21,4 +24,6 @@ eventually 60 says || fail "nothing was decided"
 say "$(says)"
 says | grep -q 'the machine' || fail "another reason"
 eventually 10 is_clean || fail "left over: $(stuck)"
+say "log: $(job | jq -c .log)"
+[ "$(stored | jq -r 'select(.k == "l") | .m')" = before ] || fail "the log from before isn't stored: $(stored)"
 finish

@@ -6,6 +6,8 @@
 //!   copied from one side to the other.
 //! - `run.rs`: one task for each machine. Only it changes something on the machine's agent, so requests can't overtake
 //!   each other.
+//! - `logs.rs`: the end of each job's log, stored before its container is removed.
+//! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
 //! - `lan.rs`: where agents and submitters reach Driftwatch on the LAN.
 //! - `settings.rs`: which machines accept jobs, for the web UI.
 //!
@@ -14,11 +16,13 @@
 
 pub mod keys;
 pub mod lan;
+pub mod logs;
 mod run;
 pub mod settings;
 pub mod streams;
 #[cfg(test)]
 mod tests;
+pub mod web;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -60,8 +64,12 @@ pub struct Times {
     pub idle: Duration,
     pub ping_every: Duration,
     pub ping_limit: Duration,
-    /// For the variables of a job, and for its last log lines.
+    /// For the variables of a job, for its last log lines, and for the log that is stored.
     pub answer: Duration,
+    /// For the log of a job that should be gone at once.
+    pub last_look: Duration,
+    /// Between two looks for jobs and logs that are too old.
+    pub cleanup: Duration,
     /// Before a wrong key is answered.
     pub wrong_key: Duration,
 }
@@ -77,6 +85,8 @@ impl Default for Times {
             ping_every: Duration::from_secs(PING_EVERY),
             ping_limit: Duration::from_secs(PING_LIMIT),
             answer: Duration::from_secs(30),
+            last_look: Duration::from_secs(3),
+            cleanup: Duration::from_secs(86_400),
             wrong_key: Duration::from_secs(1),
         }
     }
@@ -118,6 +128,18 @@ impl Outcome {
             reason: None,
             message: None,
         }
+    }
+
+    /// Whoever gave a job up wants it gone at once. Otherwise its submitter gets its whole log first.
+    fn at_once(&self) -> bool {
+        !matches!(self.state, State::Done | State::Failed)
+            || matches!(self.reason, Some(Reason::KeyRevoked | Reason::MachineLost))
+    }
+
+    /// Whether the submitter should know if the end of the log is missing. Otherwise the job was stopped, and its log ends
+    /// there.
+    fn log_matters(&self) -> bool {
+        matches!(self.state, State::Done | State::Failed) && self.reason != Some(Reason::KeyRevoked)
     }
 }
 
@@ -308,6 +330,15 @@ pub fn spawn(app: &App) -> Result<()> {
     for machine in app.db.job_machines()? {
         run::ensure(app, &machine);
     }
+    let app = app.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = app.db.prune_jobs() {
+                tracing::warn!("couldn't remove old jobs and their logs: {e:#}");
+            }
+            tokio::time::sleep(app.jobs.times.cleanup).await;
+        }
+    });
     Ok(())
 }
 

@@ -7,12 +7,15 @@ use rusqlite::{OptionalExtension, params};
 use serde::de::DeserializeOwned;
 
 use super::{Db, now};
+use crate::control::jobs::logs::JobLog;
 use crate::control::jobs::{MachineSettings, Outcome, Spec};
 use crate::jobs::JobId;
 use driftwatch_proto::State;
 
-/// How long a job is kept after its end, and a key after it expired.
+/// How long a job and its log are kept after its end, and a key after it expired.
 const KEEP: i64 = 30 * 86_400;
+/// All stored logs together.
+const MAX_LOGS: i64 = 100 << 20;
 
 #[derive(Debug, Clone)]
 pub struct JobKeyRow {
@@ -43,6 +46,41 @@ pub struct JobRow {
     pub started_at: Option<i64>,
 }
 
+/// A job for the web UI.
+#[derive(Debug)]
+pub struct ListedJob {
+    pub id: JobId,
+    pub key_name: String,
+    pub machine: String,
+    pub spec: Spec,
+    pub image_id: Option<String>,
+    pub state: State,
+    /// Also of a job that isn't over yet, once it is decided.
+    pub outcome: Option<Outcome>,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    /// Nothing of it is left on its machine.
+    pub removed: bool,
+    pub log: Option<LogInfo>,
+    /// Its place among those that have ended.
+    pub place: Place,
+}
+
+/// What is known of a stored log without reading it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LogInfo {
+    pub bytes: i64,
+    pub start_cut: bool,
+    pub end_missing: bool,
+    /// It had to make room for newer ones.
+    pub dropped: bool,
+}
+
+/// When a job ended, and its row, since several can end in one second.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place(pub i64, pub i64);
+
 /// What is stored right before the agent gets a job.
 pub struct Given<'a> {
     pub port: u16,
@@ -53,6 +91,9 @@ pub struct Given<'a> {
 const KEY: &str =
     "SELECT id, name, hint, permissions, created_at, expires_at, last_used_at FROM job_keys";
 const JOB: &str = "SELECT id, key_id, machine, spec, state, outcome, port, export_path, resume_hash, created_at, started_at FROM jobs";
+
+const LISTED: &str = "SELECT jobs.id, key_name, machine, spec, image_id, state, outcome, created_at, started_at, ended_at, removed,
+    jobs.rowid, bytes, start_cut, end_missing, text IS NULL FROM jobs LEFT JOIN job_logs ON job = jobs.id";
 
 fn key_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobKeyRow> {
     Ok(JobKeyRow {
@@ -66,18 +107,49 @@ fn key_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobKeyRow> {
     })
 }
 
+fn json<T: DeserializeOwned>(column: usize, text: &str) -> rusqlite::Result<T> {
+    serde_json::from_str(text).map_err(|_| {
+        // Without serde's message, which can quote an argument.
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            "a stored job can't be read".into(),
+        )
+    })
+}
+
+fn listed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedJob> {
+    let outcome: Option<String> = r.get(6)?;
+    let ended_at: Option<i64> = r.get(9)?;
+    let bytes: Option<i64> = r.get(12)?;
+    let log = match bytes {
+        None => None,
+        Some(bytes) => Some(LogInfo {
+            bytes,
+            start_cut: r.get(13)?,
+            end_missing: r.get(14)?,
+            dropped: r.get(15)?,
+        }),
+    };
+    Ok(ListedJob {
+        id: json(0, &format!("{:?}", r.get::<_, String>(0)?))?,
+        key_name: r.get(1)?,
+        machine: r.get(2)?,
+        spec: json(3, &r.get::<_, String>(3)?)?,
+        image_id: r.get(4)?,
+        state: json(5, &format!("{:?}", r.get::<_, String>(5)?))?,
+        outcome: outcome.map(|o| json(6, &o)).transpose()?,
+        created_at: r.get(7)?,
+        started_at: r.get(8)?,
+        ended_at,
+        removed: r.get(10)?,
+        log,
+        place: Place(ended_at.unwrap_or_default(), r.get(11)?),
+    })
+}
+
 /// A job that can't be read is an error, never left out: the agent removes every job that isn't in the list it gets.
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
-    fn json<T: DeserializeOwned>(column: usize, text: &str) -> rusqlite::Result<T> {
-        serde_json::from_str(text).map_err(|_| {
-            // Without serde's message, which can quote an argument.
-            rusqlite::Error::FromSqlConversionFailure(
-                column,
-                rusqlite::types::Type::Text,
-                "a stored job can't be read".into(),
-            )
-        })
-    }
     let outcome: Option<String> = r.get(5)?;
     Ok(JobRow {
         id: json(0, &format!("{:?}", r.get::<_, String>(0)?))?,
@@ -231,13 +303,7 @@ impl Db {
         spec: &Spec,
         resume_hash: &[u8],
     ) -> Result<()> {
-        let now = now();
-        let c = self.conn();
-        c.execute(
-            "DELETE FROM jobs WHERE ended_at < ?1 AND removed = 1",
-            [now - KEEP],
-        )?;
-        c.execute(
+        self.conn().execute(
             "INSERT INTO jobs (id, key_id, key_name, machine, spec, state, resume_hash, created_at, removed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)",
             params![
@@ -248,10 +314,117 @@ impl Db {
                 serde_json::to_string(spec)?,
                 name(State::Queued),
                 resume_hash,
-                now
+                now()
             ],
         )?;
         Ok(())
+    }
+
+    /// Every job that isn't over, oldest first. One that can't be read is left out of this list.
+    pub fn listed_open_jobs(&self) -> Result<Vec<ListedJob>> {
+        let c = self.conn();
+        let mut q = c.prepare(&format!(
+            "{LISTED} WHERE ended_at IS NULL ORDER BY created_at, jobs.rowid"
+        ))?;
+        readable(q.query_map([], listed_row)?)
+    }
+
+    /// At most `limit` jobs that ended in the last 30 days and before the one at `before`, newest first.
+    pub fn listed_ended_jobs(&self, before: Option<Place>, limit: u32) -> Result<Vec<ListedJob>> {
+        let c = self.conn();
+        let mut q = c.prepare(&format!(
+            "{LISTED} WHERE ended_at >= ?1 AND (ended_at, jobs.rowid) < (?2, ?3)
+             ORDER BY ended_at DESC, jobs.rowid DESC LIMIT ?4"
+        ))?;
+        let Place(at, row) = before.unwrap_or(Place(i64::MAX, i64::MAX));
+        readable(q.query_map(params![now() - KEEP, at, row, limit], listed_row)?)
+    }
+
+    /// One that is over, as long as it is in the list.
+    pub fn listed_job(&self, id: &JobId) -> Result<Option<ListedJob>> {
+        self.conn()
+            .query_row(
+                &format!("{LISTED} WHERE jobs.id = ?1 AND (ended_at IS NULL OR ended_at >= ?2)"),
+                params![id.to_string(), now() - KEEP],
+                listed_row,
+            )
+            .optional()
+            .context("read a job")
+    }
+
+    /// Forgets jobs that ended over 30 days ago, and logs that are as old. A job of which something may be left on its
+    /// machine stays, without its log.
+    pub fn prune_jobs(&self) -> Result<()> {
+        let old = now() - KEEP;
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM jobs WHERE ended_at < ?1 AND removed = 1",
+            [old],
+        )?;
+        tx.execute(
+            "DELETE FROM job_logs WHERE stored_at < ?1 OR job NOT IN (SELECT id FROM jobs)",
+            [old],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---- logs ----
+
+    /// A whole log stays as it is. One without its end is replaced by one that has more. Then the oldest ones go until all of
+    /// them have room.
+    pub fn store_job_log(&self, id: &JobId, log: &JobLog) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO job_logs (job, bytes, start_cut, end_missing, stored_at, text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(job) DO UPDATE SET bytes = excluded.bytes, start_cut = excluded.start_cut,
+                 end_missing = excluded.end_missing, stored_at = excluded.stored_at, text = excluded.text
+             WHERE end_missing AND (excluded.bytes >= bytes OR NOT excluded.end_missing)",
+            params![
+                id.to_string(),
+                log.text.len() as i64,
+                log.start_cut,
+                log.end_missing,
+                now(),
+                log.text.as_bytes()
+            ],
+        )?;
+        tx.execute(
+            "UPDATE job_logs SET text = NULL, bytes = 0 WHERE text IS NOT NULL AND rowid IN (
+                 SELECT row FROM (SELECT rowid AS row, SUM(bytes) OVER (ORDER BY stored_at DESC, rowid DESC) AS newer
+                 FROM job_logs) WHERE newer > ?1)",
+            [MAX_LOGS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the log is stored up to its end.
+    pub fn has_whole_job_log(&self, id: &JobId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM job_logs WHERE job = ?1 AND NOT end_missing)",
+            [id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// `None` if there is none, or not any more.
+    pub fn job_log(&self, id: &JobId) -> Result<Option<JobLog>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT text, start_cut, end_missing FROM job_logs WHERE job = ?1 AND text IS NOT NULL",
+                [id.to_string()],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(text, start_cut, end_missing)| JobLog {
+            text: String::from_utf8_lossy(&text).into_owned(),
+            start_cut,
+            end_missing,
+        }))
     }
 
     pub fn job(&self, id: &JobId) -> Result<Option<JobRow>> {
@@ -360,6 +533,23 @@ impl Db {
         Ok(())
     }
 
+    /// As if it had ended and its log had been stored so many seconds earlier.
+    #[cfg(test)]
+    pub fn age_job(&self, id: &JobId, seconds: i64) {
+        for (table, column, key) in [("jobs", "ended_at", "id"), ("job_logs", "stored_at", "job")] {
+            let sql = format!("UPDATE {table} SET {column} = {column} - ?2 WHERE {key} = ?1");
+            let changed = params![id.to_string(), seconds];
+            self.conn().execute(&sql, changed).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn replace_job_log(&self, id: &JobId, log: &JobLog) {
+        let sql = "DELETE FROM job_logs WHERE job = ?1";
+        self.conn().execute(sql, [id.to_string()]).unwrap();
+        self.store_job_log(id, log).unwrap();
+    }
+
     /// When each port of a machine was used last, for those that were.
     pub fn job_ports(&self, machine: &str) -> Result<Vec<(u16, i64)>> {
         let c = self.conn();
@@ -370,6 +560,20 @@ impl Db {
         let rows = q.query_map([machine], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// For lists that people look at: one bad row mustn't hide the others.
+fn readable(rows: impl Iterator<Item = rusqlite::Result<ListedJob>>) -> Result<Vec<ListedJob>> {
+    let mut all = vec![];
+    for row in rows {
+        match row {
+            Err(rusqlite::Error::FromSqlConversionFailure(..)) => {
+                tracing::warn!("a stored job can't be read, and isn't in the list");
+            }
+            row => all.push(row?),
+        }
+    }
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -432,6 +636,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_log_without_its_end_is_replaced_by_a_better_one() {
+        let t = testing::app(None).await;
+        let db = &t.app.db;
+        let job = id('a');
+        db.insert_job(&job, (1, "key"), "nas", &spec(), b"r")
+            .unwrap();
+        let log = |text: &str, end_missing| JobLog {
+            text: text.into(),
+            start_cut: false,
+            end_missing,
+        };
+        let stored = || db.job_log(&job).unwrap().unwrap();
+        assert!(!db.has_whole_job_log(&job).unwrap());
+        let half = log("o1 a\no2 b\n", true);
+        db.store_job_log(&job, &half).unwrap();
+        db.store_job_log(&job, &log("", true)).unwrap();
+        assert_eq!(stored(), half, "the second try got less");
+        assert!(!db.has_whole_job_log(&job).unwrap());
+        let whole = log("o2 b\n", false);
+        db.store_job_log(&job, &whole).unwrap();
+        assert_eq!(stored(), whole);
+        assert!(db.has_whole_job_log(&job).unwrap());
+        db.store_job_log(&job, &log("o1 a\no2 b\no3 c\n", false))
+            .unwrap();
+        assert_eq!(stored(), whole, "it is written once");
+
+        // A new machine may get the same id.
+        db.delete_agent("nas").unwrap();
+        assert!(db.job(&job).unwrap().is_none() && db.job_log(&job).unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn a_job_that_cannot_be_read_is_an_error() {
         let t = testing::app(None).await;
         let db = &t.app.db;
@@ -449,6 +685,8 @@ mod tests {
         // Half a list would make the agent remove the other half.
         let error = format!("{:#}", db.open_jobs().unwrap_err());
         assert!(!error.contains("hunter2"), "{error}");
+        // But people can still see the other ones.
+        assert_eq!(db.listed_open_jobs().unwrap().len(), 1);
     }
 
     #[tokio::test]

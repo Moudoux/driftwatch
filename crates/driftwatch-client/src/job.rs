@@ -397,12 +397,14 @@ impl Run {
                 code,
                 reason,
                 message,
+                log_incomplete,
             } => {
                 return Next::Over(Exit {
                     state,
                     code,
                     reason,
                     message,
+                    log_incomplete,
                 });
             }
             ToSubmitter::Ping | ToSubmitter::Unknown => {}

@@ -28,7 +28,8 @@ With `VM=b` in front of `vm.sh` and `push.sh` it is another VM, so that tests ca
 | `t7.sh reload`, `t7.sh restart`, `t7.sh kill` | nginx reloads 5 times, restarts as `docker restart` does, and is killed 3 times during a job |
 | `t8.sh 444`, `t8.sh 000` | More read-only files open at once than the library keeps descriptors |
 | `t9.sh 4 300 400` | A late write never replaces a newer one. Control: `answers=0` has to find some that did |
-| `t10.sh crash`, then `t10.sh check` | The worker loses its power during a job. The guest needs half a minute in between |
+| `t10.sh crash`, then `t10.sh check` | The worker loses its power during a job, and its log is stored afterwards. The guest needs a few seconds in between |
+| `t11.sh` | The stored log is the end of what the submitter got: too long, cancelled while it writes, with Driftwatch or the agent away at the end. `long`, `cancel`, `away` and `short` are its parts |
 | `speed.sh 3` | One large file and many small ones, compared with the prototype if it was built |
 
 `away.sh 75` runs here instead of in a guest: Driftwatch is away during a job, and nginx answers 502. It needs two VMs, one with Driftwatch and the

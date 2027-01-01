@@ -9,7 +9,8 @@ worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jo
 machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
 nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". The guide for setting it up is in the
 README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". **Phase 1 is done**: the first jobs ran on
-real machines, see "The first jobs on real machines". Phase 2 isn't started.
+real machines, see "The first jobs on real machines". Phase 2 has begun: logs are stored, and there are routes for a Jobs page
+("Stored logs", "The web UI's routes"). The page itself isn't there yet.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -294,14 +295,40 @@ The end of a job, in this order:
 
 The agent does steps 1 and 2 by itself and then reports `ended`. Steps 4 and 5 are its answer to `DELETE /v1/jobs/{id}`, which
 the control server sends after the library has confirmed step 3. Until then the containers stay, so their logs can be read. The
-library is asked to sync only after the last log line, so its answer also says that it has the whole log. A job that failed isn't asked:
-if its stream breaks in the last moment, its last lines can be missing.
+library is asked to sync only after the last log line, so its answer also says that it has the whole log. A job that failed isn't asked. If
+Driftwatch can't say that the submitter has the log up to its end, `exit` has `logIncomplete`, and `dw` says so. For a job that was
+cancelled or whose key was revoked it is left out: it was stopped, and so was its log.
+
+Before the `DELETE`, Driftwatch also stores the end of the log ("Stored logs").
 
 The port goes dead before the volumes are removed: Docker deletes a volume's folder with everything in it, which must never
 reach the submitter's files through a mount that is still there.
 
-A job that is `cancelled` or `lost` starts with step 4. Otherwise a killed process can hang while it writes. At its `timeout` the
-agent makes the port dead and kills the containers by itself, and they too stay until the `DELETE`.
+A job that is `cancelled` or `lost` starts with step 4, after at most 3 seconds for its log. Otherwise a killed process can hang while it
+writes. At its `timeout` the agent makes the port dead and kills the containers by itself, and they too stay until the `DELETE`.
+
+### Stored logs
+
+Docker deletes a log with its container, so Driftwatch reads the end of it right before: the last 1 MiB, once, for every job that had a
+container. Until then a log is only on the worker. It uses routes that every agent has:
+
+- `GET /v1/logs` with `tail` gives the last lines. It is asked for 2,000, then for as many as it takes by the length of those, then for as
+  many as 1 MiB can have. Docker counts the parts of a line over 16 KiB as lines **[source: moby 29.10.2, `copier.go`]**, so fewer lines
+  than were asked for don't prove that there are no more.
+- The agent gives the container's state once more when its log has ended. Docker closes the log before it says that the container has
+  stopped **[source: `daemon/monitor.go`]**, so nothing is missing then.
+- **A container that still runs is followed**, and would never end. So Driftwatch asks `GET /v1/logs/range` for the newest line, and stops
+  at that one. Paging back with that route doesn't work: Docker picks the last lines first, and looks at `until` after that **[source:
+  `loggerutils/logfile.go`]**.
+- **The log is read before the agent gets a new list of jobs**, not only before the `DELETE`. After a restart, a job whose end is decided
+  isn't in that list, and the agent removes what isn't in it.
+- Reading may take 30 seconds, and 3 if the job should be gone at once. After that the job is removed all the same. Only an agent that
+  can't be reached is waited for, as for the removal itself. If the machine is back after its job was `machineLost`, the log is stored then.
+
+Two things are stored with it. `startCut`: there was more before it. `endMissing`: it couldn't be read up to its end. A log of a job that
+was cancelled ends where it was read, which isn't `endMissing`.
+
+A submitter that was away when its job ended gets the rest of the log from what is stored, and then the result.
 
 ## When something breaks
 
@@ -313,7 +340,7 @@ agent makes the port dead and kills the containers by itself, and they too stay 
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
 | The library can't reach Driftwatch | It tries again, for 10 minutes from when it last heard of it. Then `wait` returns an error: nobody knows how the job ended. |
 | The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, its `timeout` and a new token. `timeout` counts from the container's start, which Docker knows, so no deadline is stored. A job whose container wasn't started yet fails with `internal`. |
-| Docker on the worker is upgraded | That replaces its socket, and a container that mounts the file keeps the old one. `docker-jobs` ends after 30 seconds without Docker, and its restart policy gives it the new one: the job goes on. If the agent's way to Docker's list and logs has the old socket too, the rest of the job's log is missing, and the job ends a minute later. |
+| Docker on the worker is upgraded | That replaces its socket, and a container that mounts the file keeps the old one. `docker-jobs` ends after 30 seconds without Docker, and its restart policy gives it the new one: the job goes on. If the agent's way to Docker's list and logs has the old socket too, the rest of the job's log is missing (`dw` says so), and the job ends a minute later. |
 | The worker loses power | `failed`, `machineLost`: the agent sees that the container was started before the machine was. Never run again by itself: a job may not be repeatable. |
 | The worker stays away | After 10 minutes `failed`, `machineLost`. What is left there is removed when it is back. A job that waits for the machine waits until `startWithin`. |
 
@@ -471,7 +498,8 @@ dw run --on desktop -v ./videos:/data[:ro] [--scratch PATH] [-e NAME[=VALUE]] [-
 | 130, 143, 129 | Cancelled by Ctrl-C, SIGTERM or SIGHUP, and gone |
 | 141 | Cancelled since stdout was closed |
 
-A container can end with these too. The last line that starts with `dw: ` says which it was.
+A container can end with these too. The last line that starts with `dw: ` says which it was. If the end of the log may be missing, the line
+before it says that, also with `-q`.
 
 - **The key** is stored in `driftwatch/job-key` in `$XDG_CONFIG_HOME` or `~/.config`. `dw` refuses it if others can read the file. The two
   environment variables go before it. `dw login` takes the key from the terminal or a pipe, and asks Driftwatch what it is good for. One that is
@@ -487,14 +515,19 @@ New tables (the schema only grows):
 - `job_keys`: like `mcp_keys`.
 - `job_machines`: machine, accepts jobs, `lan` or `tailscale`, limits, power off afterwards, and whether a job turned it on.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
-  container only), agent port, export path, `timeout`, and the hashes of the resume and agent tokens. Kept 30 days with the
-  last 1 MiB of logs.
+  container only), agent port, export path, `timeout`, and the hashes of the resume and agent tokens. Kept 30 days.
+- `job_logs`: the end of each job's log, at most 1 MiB, kept 30 days and at most 100 MiB in total. Over that the oldest logs go first, and
+  their jobs stay in the list. Whatever a job prints is in there, and can be read by everybody who is signed in to the web UI. MCP and job
+  keys don't get it, except for a job's own submitter as above.
+
+Old jobs and logs are deleted once a day, and when Driftwatch starts. A job of which something may be left on its machine stays, but isn't
+shown any more.
 
 Environment variables can hold secrets: they stay in the submitter, which sends them when the job starts. Driftwatch
 stores their names only. Arguments are stored until the agent has the job, then deleted.
 
 What may grow later is JSON in one column, since a table can't get new ones. A machine with a job that waits or runs can't be
-removed. No log lines are stored yet.
+removed.
 
 ## Web UI
 
@@ -503,7 +536,7 @@ removed. No log lines are stored yet.
 - **Settings → Job keys**: the keys, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
   command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
-- **Jobs** (later): what waits and runs, logs, cancel, and the last 30 days.
+- **Jobs** (the page is next, its routes are there): what waits and runs, logs, cancel, and the last 30 days.
 
 ## Changes to existing rules
 
@@ -570,7 +603,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`.
+   `user = image`. **Stored logs are done**, with the routes for the Jobs page.
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -787,6 +820,22 @@ with its folder in memory. So the submitter's own encryption isn't on the contro
 
 That other programs aren't slowed down holds while the files can be reached. The slow case under "When something breaks" wasn't tried here.
 
+### Stored logs and the web UI's routes (phase 2, 2027-01-01)
+
+The same kind of virtual machine and nginx, with `dw run` (`t11.sh`, `t10.sh`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| 120,000 lines on stdout and stderr, one of them 40,000 characters long | The stored 1 MiB is the end of what `dw` got, on both streams, and is marked as cut |
+| Cancelled in the web UI while it writes as fast as it can, over a million lines | Gone after 1.7 s. 33,825 lines are stored, without a gap |
+| Driftwatch killed, or the agent, and back after the container has ended | The whole log is stored |
+| The worker loses its power | The log from before is stored once the machine is back |
+| A job that only says something | 0.5 s from `dw run` to its end |
+| The tests from before with a whole job, cut streams, restarts of either side, and a killed submitter | Hold, as before |
+
+- **Missing lines could go unnoticed**: if Docker refused to give a log, or the container was gone when Driftwatch connected again, the
+  submitter's log counted as complete. Found by the test for `logIncomplete`, and fixed.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -825,7 +874,7 @@ Control stream, one JSON object per line with a `type`. Unknown fields and types
 | | `log` | `stream`, `at`, `text` |
 | | `sendEnv` | The job is about to start: please send `env`. Asked even if there are no variables: a submitter that never got `accepted` can't answer, and has submitted the job again |
 | | `sync` | Please sync, then send `synced` |
-| | `exit` | `state`, `code`, `reason`, `message` |
+| | `exit` | `state`, `code`, `reason`, `message`, and `logIncomplete` if the end of the log may be missing |
 | | `ping` | |
 
 `user` is `{"ids": {"uid": …, "gid": …}}` or `"image"`, and times are in seconds. A submitter also ignores states and reasons that it
@@ -867,6 +916,18 @@ Signed in, as for all of the web UI's API:
 | `PUT /api/machines/{id}/jobs` | `accepts`. `GET /api/agents` has it too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
+| `GET /api/jobs` | `open`: all that wait or run, oldest first. `ended`: a page of those that ended in the last 30 days, newest first. `next`: for `?before=` of the next page, whose `open` is `null`. `?limit=` is 50, at most 200 |
+| `GET /api/jobs/{id}/log` | Server-sent events as from `GET /api/logs`, with the job's id as `c`. See below |
+| `POST /api/jobs/{id}/cancel` | Answers at once. 409 if the job has ended already, or is about to for another reason |
+
+A job in the list has `id`, `keyName`, `machine`, `image`, `imageId`, `state`, `detail` (why it waits), `outcome` (`state`, `code`, `reason`,
+`message`), `ending` (`outcome` is decided, and the job is being removed), `createdAt`, `startedAt`, `endedAt`, `removed` (nothing is left on
+its machine), `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout`, and `log`: `bytes`, `startCut`, `endMissing` and
+`dropped` (it had to make room), or `null` if none is stored. It never has the arguments, which can hold secrets.
+
+The log of a job that isn't over comes from the worker, from its last `tail` lines (500) or from `since` on. Before the container starts,
+the stream waits. Its event `end` comes once the job is over, so from then on the stored log can be had from the same address. That one is
+sent whole, with a state `startCut` before its first line or `endMissing` after its last one if that is so, or only `noLog`, with the reason.
 
 ### The routes of `docker-jobs`
 
@@ -892,6 +953,7 @@ On its Unix socket, for the agent only:
 | Jobs at once on a machine | 1, the oldest first |
 | Jobs that wait or run, on all machines | At most 200 |
 | A control stream without an answer | 45 seconds |
+| Stored logs | The last 1 MiB of each job, 30 days, 100 MiB in total |
 | Ports of an agent | 16, from 20490 |
 | Network | Internet |
 | Submitter runs as root | The job is container root, without capabilities |
@@ -905,4 +967,3 @@ The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOB
 - **Private images.** Docker's API wants the registry login with each pull, and the agent has none. Phase 1 takes public
   images and those already on the worker. Later: logins in the web UI.
 - **Old images** pile up on the worker.
-- **`dw` doesn't say when the end of a log is missing.** Only Driftwatch's own log does.

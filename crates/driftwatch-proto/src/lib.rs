@@ -114,6 +114,9 @@ pub enum ToSubmitter {
         reason: Option<Reason>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        /// Driftwatch can't say that the submitter got the log up to its end.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        log_incomplete: bool,
     },
     Ping,
     /// A type this version doesn't know. [`parse`] leaves it out.
@@ -415,8 +418,19 @@ mod tests {
                 code: Some(1),
                 reason: Some(Reason::WritesUnconfirmed),
                 message: Some("no".into()),
+                log_incomplete: false,
             },
             r#"{"type":"exit","state":"failed","code":1,"reason":"writesUnconfirmed","message":"no"}"#,
+        );
+        same(
+            ToSubmitter::Exit {
+                state: State::Done,
+                code: Some(0),
+                reason: None,
+                message: None,
+                log_incomplete: true,
+            },
+            r#"{"type":"exit","state":"done","code":0,"logIncomplete":true}"#,
         );
         same(ToSubmitter::Ping, r#"{"type":"ping"}"#);
     }
@@ -458,7 +472,8 @@ mod tests {
                 state: State::Unknown,
                 code: None,
                 reason: Some(Reason::Unknown),
-                message: None
+                message: None,
+                log_incomplete: false,
             }))
         );
     }
