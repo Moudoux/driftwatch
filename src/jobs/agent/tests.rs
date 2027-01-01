@@ -31,13 +31,14 @@ async fn agent(docker: &FakeDocker) -> Agent {
     agent_since(docker, None).await
 }
 
-/// The routes of an agent for other tests, and where its ports really are. Its keeper may take long.
-pub async fn routes(docker: &FakeDocker) -> (Router, Vec<std::net::SocketAddr>) {
+/// The routes of an agent for other tests, and where its ports really are. Its keeper may take long. `quick`: how long it
+/// waits for what `docker-jobs` says about its jobs.
+pub async fn routes(docker: &FakeDocker, quick: Duration) -> (Router, Vec<std::net::SocketAddr>) {
     let times = Times {
         stall: Duration::from_secs(30),
         retry: Duration::from_millis(20),
     };
-    let (jobs, at) = build(docker, None, times).await;
+    let (jobs, at) = build(docker, None, times, quick).await;
     (router(jobs), at)
 }
 
@@ -47,7 +48,7 @@ async fn agent_since(docker: &FakeDocker, booted_at: Option<i64>) -> Agent {
         stall: Duration::from_millis(600),
         retry: Duration::from_millis(20),
     };
-    let (jobs, at) = build(docker, booted_at, times).await;
+    let (jobs, at) = build(docker, booted_at, times, QUICK).await;
     let socket = docker
         .dir
         .0
@@ -66,6 +67,7 @@ async fn build(
     docker: &FakeDocker,
     booted_at: Option<i64>,
     times: Times,
+    quick: Duration,
 ) -> (Shared, Vec<std::net::SocketAddr>) {
     let settings = Settings {
         docker: docker.dir.0.join("jobs.sock"),
@@ -74,6 +76,7 @@ async fn build(
     };
     let mut jobs = Jobs::new(settings, Ok(SHIFTED), times);
     jobs.booted_at = booted_at;
+    jobs.docker = jobs.docker.with_quick(quick);
     let jobs = Arc::new(jobs);
     let (mut listeners, mut at) = (vec![], vec![]);
     for _ in PORTS.iter() {

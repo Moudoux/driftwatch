@@ -61,6 +61,7 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - **Removing a job begins with the `DELETE`**, never with `hello`: while a mount hangs, Docker doesn't answer `inspect` for its container, so the agent can't answer `GET /v1/jobs`. Only the dead port ends such a mount.
 - **Docker's error for a mount quotes the job's export path**: it goes through `brief` in `docker_jobs.rs`. How a job ends is logged without its message, which can have an address.
 - **`docker-jobs` ends when Docker's socket stays dead** (`cut_off`): an upgrade of Docker makes a new socket, and only a new start mounts it. So it needs a restart policy, and everything about a job has to stay in Docker.
+- **Driftwatch waits longer for `GET` and `PUT /v1/jobs` than the agent waits for Docker** (`Times::agent` and `unix::QUICK`): while a mount hangs, the agent answers only when its own time is over, and without that answer the new token after a restart never gets there. A job's `id_shift` is known before its token is sent, since the library keeps the one of its first stream.
 - **Only the keeper's exit code 0 confirms a job's writes**, so nothing else in it may end with 0.
 - **`/v1/jobs` routes don't exist without `DRIFTWATCH_JOBS_DOCKER`**, and never answer 404 with it.
 - **Docker requests go through an allowlisting proxy** in the real deployment (`system-config/pi/files/home/stacks/docker-api/nginx.conf`). A new Docker API path must be added there, and its absence must not take a machine offline.

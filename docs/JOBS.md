@@ -1,8 +1,8 @@
 # Jobs: run a container on another machine, with the submitter's own files
 
 Status (2027-01-01): **phases 1 and 2 are built**, and everything below describes them unless it says that it comes later ("Build
-order"). The README has the guide for setting it up. Everything was tested in virtual machines, and phase 1 also on real machines: see "Prototype
-results" and the sections after it. Not built yet, all of it phase 3: files over Tailscale, files in memory or encrypted ones, and logins for private registries.
+order"). The README has the guide for setting it up. Everything was tested in virtual machines, and the main parts also on real machines: see "Prototype
+results" and the sections after it. Phase 3 has begun with two corrections ("A restart during a mount"). Not built yet, all of it phase 3: files over Tailscale, files in memory or encrypted ones, and logins for private registries.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -353,7 +353,7 @@ A submitter that was away when its job ended gets the rest of the log from what 
 | What | Then |
 |---|---|
 | A data stream breaks | The agent closes the kernel's connection once. The kernel connects again at once. It only waits, from 3 seconds on, after an attempt that failed. The agent holds that connection until there is a new stream, and the kernel repeats its calls. |
-| Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. |
+| Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. A job that is still mounting its files goes on too, after up to half a minute: Docker says nothing about a container while its mount hangs, so the agent's first answer takes that long, and only then does the agent get a token that Driftwatch knows. |
 | The submitter is away | The job waits on its files. After 2 minutes it is `lost`. The clock starts again when Driftwatch itself restarts. |
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
 | The library can't reach Driftwatch | It tries again, for 10 minutes from when it last heard of it. Then `wait` returns an error: nobody knows how the job ended. |
@@ -691,7 +691,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
    `user = image`. **Done** on 2027-01-01.
-3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
+3. **Later**, in this order: a restart during a mount (**done** on 2027-01-01), logins for private registries, `Files` for memory and encrypted data. Tailscale waits until it is needed.
 
 ## Prototype results
 
@@ -1019,6 +1019,39 @@ Two virtual machines, one with `userns-remap` and one without, and `dw run` as u
 | A process of container root switches to another user | Refused |
 | A uid or gid of 70000 | With a shift, refused with the reason, for the submitter and for an image, by number and by name. Without one it works |
 
+### Phase 2 on real machines (2027-01-01)
+
+The machines of "The first jobs on real machines", with the released image, a real power button, and `dw` on a desktop on the same LAN. The worker has
+`userns-remap`. One run each, all **[measured]**.
+
+| | Result |
+|---|---|
+| The Test button. Driftwatch is the submitter here, on the small ARM board | 62 MB/s read, 104 written. 452 small files read each second, 507 written. The control link answers in 45 ms. Nothing left afterwards |
+| A job as the submitter, and one as the image's user (container root without capabilities) | Both read a file that only the submitter may read. New files belong to the submitter |
+| The worker is turned off in the web UI, and 33 s later a job is submitted | Pressed once, 51 s after the press that turned it off. The worker is there 30 s later, and the job ends well within a second |
+| Nothing else is submitted, and nobody logs in | Pressed once, 601 s after the job ended. 8 s later the worker is away, and it stays off |
+
+Not tried there: images with a user other than root, limits, and failures while a machine starts or stops. Those were tested in virtual machines or with the fake button.
+
+### A restart during a mount (phase 3, 2027-01-01)
+
+A virtual machine with `userns-remap`. The submitter is stopped (`SIGSTOP`) right before Docker mounts the job's files, so the mount hangs. Then Driftwatch restarts, and
+the submitter goes on (`t4.sh mount`). One run each, all **[measured]**.
+
+| Driftwatch, agent | Result |
+|---|---|
+| Driftwatch from before, a new agent (nothing changed in it) | `failed`, `mountFailed` after 2 minutes, when `docker-jobs` gives up the mount |
+| The new Driftwatch, and an agent from before or a new one | The job goes on, and ends well 33 s after the restart |
+
+There were two mistakes, both in Driftwatch:
+
+- **It gave up too early.** It asked the agent for its jobs before it sent the new tokens, and waited 30 seconds, as long as the agent waits for Docker. So the agent's answer came too late each time,
+  the tokens were never sent, and the mount never got a stream. Now Driftwatch waits 45 seconds, also for the answer to the tokens.
+- **The first stream had the wrong ids.** The agent opens streams as soon as it has the token, before it has answered. Until that answer, Driftwatch told the submitter that ids aren't shifted,
+  and the library keeps what the first stream says. So the job was refused its own files. Now the shift comes from the agent's first answer.
+
+With a fake Docker, each correction alone still fails: no stream without the first, and a refused mount without the second.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -1068,6 +1101,9 @@ Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`
 `machineLost`, `keyRevoked`, `internal`.
 
 ### The agent's routes
+
+`GET` and `PUT /v1/jobs` answer after the agent has asked Docker, or after 30 seconds if Docker says nothing, as while a mount hangs. Driftwatch waits 45 seconds
+for them. `PUT` has taken effect before its answer: streams with the new token can come first.
 
 A job's id is 16 to 64 lowercase letters and digits. A failure is `{"reason": …, "message": …}`. The agent and `docker-jobs`
 refuse unknown fields in what they are sent, so a new field has to be left out while it has its default.
@@ -1150,6 +1186,7 @@ On its Unix socket, for the agent only:
 | Jobs at once on a machine | 1, the oldest first |
 | Jobs that wait or run | At most 20 for each key, which can be changed, and 200 in total |
 | A control stream without an answer | 45 seconds |
+| The agent's answer about its jobs | 45 seconds: it waits 30 for Docker itself |
 | Stored logs | The last 1 MiB of each job, 30 days, 100 MiB in total |
 | Ports of an agent | 16, from 20490 |
 | A test | 3 minutes at most, 45 seconds until the first stream arrives |

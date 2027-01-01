@@ -47,6 +47,7 @@ use tokio::time::Instant;
 use super::App;
 use super::db::jobs::JobRow;
 use super::db::now;
+use crate::jobs::unix::QUICK;
 use crate::jobs::{Failure, Job, JobId, Mount, PortRange};
 
 /// What the submitter asked for. It has the names of its variables only.
@@ -67,6 +68,8 @@ pub struct Times {
     pub machine_lost: Duration,
     /// For a data stream to get its other half.
     pub stream: Duration,
+    /// For what the agent says about its jobs, after it has asked Docker.
+    pub agent: Duration,
     /// Before something that failed is tried again.
     pub retry: Duration,
     /// Between two looks at an agent that has nothing to do.
@@ -94,6 +97,8 @@ impl Default for Times {
             away: Duration::from_secs(120),
             machine_lost: Duration::from_secs(600),
             stream: Duration::from_secs(10),
+            // The agent itself waits this long for `docker-jobs`, and an answer that says so is worth more than none.
+            agent: QUICK + Duration::from_secs(15),
             retry: Duration::from_secs(2),
             idle: Duration::from_secs(30),
             ping_every: Duration::from_secs(PING_EVERY),

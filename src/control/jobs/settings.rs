@@ -30,7 +30,7 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
             None,
             Some("only machines with an agent can run jobs".into()),
         ),
-        Target::Remote(agent) => match run::overview(agent).await {
+        Target::Remote(agent) => match run::overview(agent, app.jobs.times.agent).await {
             Ok(worker) => (
                 Some(json!({
                     "arch": worker.arch, "cpus": worker.cpus, "memoryMb": worker.memory_mb,

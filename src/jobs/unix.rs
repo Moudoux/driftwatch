@@ -91,11 +91,23 @@ pub struct Client {
     socket: PathBuf,
     /// Who is there, for messages.
     name: &'static str,
+    /// For `get`.
+    quick: Duration,
 }
 
 impl Client {
     pub fn new(socket: PathBuf, name: &'static str) -> Self {
-        Self { socket, name }
+        Self {
+            socket,
+            name,
+            quick: QUICK,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_quick(mut self, quick: Duration) -> Self {
+        self.quick = quick;
+        self
     }
 
     /// Sends a request and returns the answer with its body still to come, if it was a success. Dropping the future or the
@@ -172,6 +184,7 @@ impl Client {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Refused> {
-        self.json(Method::GET, path, None::<&()>, Some(QUICK)).await
+        self.json(Method::GET, path, None::<&()>, Some(self.quick))
+            .await
     }
 }

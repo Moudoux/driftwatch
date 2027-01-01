@@ -35,6 +35,7 @@ use crate::control::db::now;
 use crate::control::testing::{self, TestApp};
 use crate::jobs::JobId;
 use crate::jobs::fake_docker::{FakeDocker, NO_PROGRAM, OWN_ID};
+use crate::jobs::unix::QUICK;
 use crate::pki::{self, Issued};
 
 const URL: &str = "https://logs.agent.driftwatch";
@@ -183,6 +184,8 @@ struct Rig {
     host_state: Option<PathBuf>,
     /// The agent has the routes of jobs.
     runs_jobs: bool,
+    /// How long the agent waits for what Docker says about its jobs. From its next start on.
+    agent_waits: Duration,
 }
 
 struct Folder(PathBuf);
@@ -297,6 +300,7 @@ impl Rig {
             shm,
             host_state: None,
             runs_jobs: true,
+            agent_waits: QUICK,
         };
         rig.start_agent().await;
         rig.accept(true).await;
@@ -381,8 +385,9 @@ impl Rig {
         let tls = pki::server_config(ca, &issued.cert_pem, &issued.key_pem).unwrap();
         let (docker, at) = (self.docker.clone(), self.agent_at);
         let (host_state, runs_jobs) = (self.host_state.clone(), self.runs_jobs);
+        let waits = self.agent_waits;
         let agent = Process::start(async move {
-            let (jobs, ports) = crate::jobs::agent::tests::routes(&docker).await;
+            let (jobs, ports) = crate::jobs::agent::tests::routes(&docker, waits).await;
             let socket = format!("unix://{}", docker.socket().display());
             let logs = crate::agent::routes(crate::docker::Docker::new(&socket), host_state);
             let listener = TcpListener::bind(at).await.unwrap();
@@ -908,6 +913,74 @@ async fn a_job_whose_mount_hangs_ends() {
     let (_, exit) = finish(job).await;
     assert_eq!(exit.state, State::Cancelled);
     assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(rig.is_clean());
+}
+
+/// A job whose mount hangs. Both sides wait for what Docker says about it, a fifteenth of the time that they do otherwise.
+async fn mounting() -> (Rig, Job, String) {
+    let mut rig = Rig::with(Times {
+        agent: Times::default().agent / 15,
+        ..times()
+    })
+    .await;
+    rig.agent_waits = QUICK / 15;
+    rig.kill_agent().await;
+    rig.start_agent().await;
+    rig.docker.with(|w| w.mount_hangs = true);
+    let job = rig.submit().await;
+    let id = job.id().to_string();
+    let path = format!("/containers/{}-keeper/start", container(&id));
+    eventually("no mount", async || !rig.docker.bodies(&path).is_empty()).await;
+    (rig, job, id)
+}
+
+/// The agent can't say anything about its jobs then, but it has to get the new token: without it, the mount never gets a
+/// stream. And the first stream already needs the right ids.
+async fn mount_while_docker_hangs(restart: bool) {
+    let (mut rig, job, id) = mounting().await;
+    if restart {
+        rig.restart_control().await;
+    }
+    let mut kernel = rig.kernel(&id).await;
+    rig.docker
+        .with(|w| (w.mounted, w.mount_hangs) = (true, false));
+    rig.until(&id, State::Running).await;
+    let file = kernel.create("result").await;
+    assert_eq!(kernel.write(&file, 0, "it went on").await, Some(0));
+    rig.docker.end(&container(&id), 0);
+    let (events, exit) = finish(job).await;
+    assert!(exit.success(), "{exit:?}");
+    assert_eq!(log(&events), ["one", "two"]);
+    assert_eq!(rig.read("result"), "it went on");
+    assert_eq!(rig.starts(&id), 1);
+    assert!(rig.is_clean());
+}
+
+/// The control of the next one.
+#[tokio::test]
+async fn a_mount_while_docker_says_nothing() {
+    mount_while_docker_hangs(false).await;
+}
+
+#[tokio::test]
+async fn a_restart_while_a_job_mounts_its_files() {
+    mount_while_docker_hangs(true).await;
+}
+
+/// The agent answers the list of jobs only after it has asked Docker again, which may still hang: the submitter isn't back
+/// yet, for example. It has the token all the same, and shouldn't get another one each time.
+#[tokio::test]
+async fn a_mount_that_still_hangs_after_a_restart() {
+    let (mut rig, job, id) = mounting().await;
+    rig.restart_control().await;
+    let live = rig.app().jobs.get(&rig.row(&id).id).unwrap();
+    let detail = || live.view.borrow().detail.clone();
+    eventually("nothing came of it", async || detail().is_some()).await;
+    assert_eq!(detail().as_deref(), Some("mounting the files"));
+    job.cancel();
+    rig.mount_ends_with_port(&id).await;
+    let (_, exit) = finish(job).await;
+    assert_eq!(exit.state, State::Cancelled);
     assert!(rig.is_clean());
 }
 

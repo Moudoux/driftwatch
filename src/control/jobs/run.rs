@@ -38,7 +38,7 @@ use crate::jobs::agent::{KnownJob, KnownJobs, Phase, StartJob, Status, Worker};
 use crate::jobs::dial::Target as Data;
 use crate::jobs::unix::Refused;
 
-/// For what the agent answers from memory, or after a question to Docker.
+/// For what the agent answers from memory. What it asks Docker about first has `Times::agent`.
 const QUICK: Duration = Duration::from_secs(30);
 /// Docker may take its time to stop and remove containers: the agent itself waits for 5 minutes.
 const REMOVE: Duration = Duration::from_secs(310);
@@ -60,9 +60,9 @@ pub fn ensure(app: &App, machine: &str) {
 }
 
 /// What an agent says about running jobs.
-pub async fn overview(agent: &AgentClient) -> Result<Worker, Refused> {
+pub async fn overview(agent: &AgentClient, limit: Duration) -> Result<Worker, Refused> {
     let answer = agent
-        .ask_job(Method::GET, "/v1/jobs", None::<&()>, QUICK)
+        .ask_job(Method::GET, "/v1/jobs", None::<&()>, limit)
         .await
         .map_err(|mut e| {
             if e.is(StatusCode::NOT_FOUND) {
@@ -278,7 +278,7 @@ impl Link {
         let Target::Remote(agent) = &machine.target else {
             return Err(anyhow!("only machines with an agent can run jobs"));
         };
-        let mut worker = overview(agent).await?;
+        let mut worker = overview(agent, self.app.jobs.times.agent).await?;
         if worker.holding || !self.introduced {
             let has = |id: &JobId| worker.jobs.iter().any(|j| j.id == *id);
             let mut known = vec![];
@@ -300,7 +300,7 @@ impl Link {
             if !known.is_empty() {
                 let way = self.way().await?;
                 for (row, port) in &known {
-                    let data = self.new_token(&row.id, &way)?;
+                    let data = self.new_token(&row.id, &way, worker.id_shift)?;
                     // Not its limit of today. What an older version started has only what was asked for.
                     let got = row.got.map(|g| g.timeout).or(row.spec.timeout);
                     let timeout = got.unwrap_or(DEFAULT_TIMEOUT);
@@ -312,19 +312,13 @@ impl Link {
                     jobs.insert(row.id.clone(), known);
                 }
             }
+            let (known, limit) = (KnownJobs { jobs }, self.app.jobs.times.agent);
             let answer = agent
-                .ask_job(Method::PUT, "/v1/jobs", Some(&KnownJobs { jobs }), QUICK)
+                .ask_job(Method::PUT, "/v1/jobs", Some(&known), limit)
                 .await?;
             worker = serde_json::from_slice(&answer)
                 .map_err(|_| anyhow!("the agent's answer isn't valid"))?;
             self.introduced = true;
-        }
-        for listed in &worker.jobs {
-            if let Some(live) = self.app.jobs.get(&listed.id)
-                && let Some(w) = &mut live.seat.lock().unwrap().on_worker
-            {
-                w.id_shift = worker.id_shift;
-            }
         }
         self.seen = Instant::now();
         Ok(worker)
@@ -334,15 +328,15 @@ impl Link {
         lan::find(&self.app).await.map_err(|e| anyhow!(e))
     }
 
-    /// A new token for the agent: only the hash of the last one is stored.
-    fn new_token(&self, id: &JobId, way: &lan::Way) -> Result<Data> {
+    /// A new token for the agent: only the hash of the last one is stored. The agent may open a stream before it has answered,
+    /// and the submitter keeps the `id_shift` of the first one.
+    fn new_token(&self, id: &JobId, way: &lan::Way, id_shift: u32) -> Result<Data> {
         let token = random_token();
         let agent_hash = hash(&token);
         self.app.db.set_job_token(id, &agent_hash)?;
         if let Some(live) = self.app.jobs.get(id) {
             let mut seat = live.seat.lock().unwrap();
             if let Some((_, export_path)) = seat.given.clone() {
-                let id_shift = seat.on_worker.as_ref().map_or(0, |w| w.id_shift);
                 seat.on_worker = Some(OnWorker {
                     agent_hash,
                     id_shift,

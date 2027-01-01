@@ -63,6 +63,8 @@ pub struct World {
     /// The kernel waits for an answer to the keeper's mount. Until then, Docker says nothing about that container. Ends with an
     /// error, as when the port goes dead.
     pub mount_hangs: bool,
+    /// The mount that hung got its answer: once `mount_hangs` is over, it ends well.
+    pub mounted: bool,
     mounting: bool,
     /// `docker-jobs` is from before tests of a machine.
     pub before_tests: bool,
@@ -113,6 +115,7 @@ impl FakeDocker {
             logs_read: vec![],
             log_fails: false,
             mount_hangs: false,
+            mounted: false,
             mounting: false,
             before_tests: false,
         };
@@ -268,7 +271,7 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
     while (starts || path.ends_with("-keeper/json")) && waits(&world.lock().unwrap()) {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    if starts {
+    if starts && !world.lock().unwrap().mounted {
         let why = "failed to mount local volume: mount :/hunter2/0:/var/lib/x, flags: 0x6, data: addr=1: input/output error";
         return no(StatusCode::INTERNAL_SERVER_ERROR, why);
     }

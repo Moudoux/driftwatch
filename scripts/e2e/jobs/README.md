@@ -23,7 +23,7 @@ With `REMAP=no` in front of `vm.sh up`, Docker in the VM doesn't shift the ids o
 | `t1.sh` | A whole job: ids, two mounts of which one is read-only, a variable, a scratch folder that the image has too. Then one from inside a container |
 | `t2.sh` | Late `mmap` writes arrive before the job ends, and writes that a full disk refused are reported |
 | `t3.sh 30 600` | No false errors while streams are cut. Control: `t3.sh 30 600 answers=0` has to show some |
-| `t4.sh submitter`, `t4.sh control`, `t4.sh agent` | The submitter is killed, and its job is lost after 2 minutes; the control server restarts during a job; the agent does, and is down while a job is killed and cancelled |
+| `t4.sh submitter`, `t4.sh control`, `t4.sh agent`, `t4.sh mount` | The submitter is killed, and its job is lost after 2 minutes; the control server restarts during a job; the agent does, and is down while a job is killed and cancelled; the control server restarts while a job's mount hangs. Control for the last one: `OLD_CONTROL=<program in the guest> t4.sh mount` with a build of d1560ed has to fail. With `OLD_AGENT` instead it has to pass |
 | `t5.sh 40000 300` | Every log line comes once and in order while streams are cut |
 | `t7.sh reload`, `t7.sh restart`, `t7.sh kill` | nginx reloads 5 times, restarts as `docker restart` does, and is killed 3 times during a job |
 | `t8.sh 444`, `t8.sh 000` | More read-only files open at once than the library keeps descriptors |
