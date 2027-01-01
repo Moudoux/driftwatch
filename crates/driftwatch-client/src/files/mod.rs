@@ -1,0 +1,133 @@
+//! The submitter's side of a job's mounts: an NFS server for the folders of one job, in the submitter's own process.
+
+mod folder;
+mod open;
+mod table;
+#[cfg(test)]
+mod tests;
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use driftwatch_nfs::{KEPT_ANSWERS, Server};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+use folder::{Folder, Tree};
+
+/// At most this many handles. Then the least used ones go, and the worker's kernel looks them up again.
+const MAX_HANDLES: usize = 1_000_000;
+
+/// Files kept open. 1,024 descriptors is a common limit for a whole process.
+const MAX_OPEN_FILES: usize = 256;
+
+/// Files that a job works on, live.
+#[derive(Clone, Debug)]
+pub struct Files {
+    path: PathBuf,
+    read_only: bool,
+}
+
+impl Files {
+    /// A folder with everything below it. The job reads and changes it with this process's rights, and can't leave it.
+    ///
+    /// The mode of files that belong to this process's user doesn't stop the job from using a file it has open, as on a
+    /// local disk, unless the folder is [`read_only`](Self::read_only). What it may open goes by the mode.
+    pub fn dir(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            read_only: false,
+        }
+    }
+
+    /// The job can't change anything in it.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
+    }
+}
+
+/// The folders of a job, opened when it is submitted. What happens to their paths after that doesn't matter.
+pub struct OpenFiles(Vec<Folder>);
+
+/// What the library learns about the worker when the job starts, from the first `open`.
+#[derive(Clone)]
+pub struct Worker {
+    /// What its Docker adds to the ids in containers.
+    pub id_shift: u32,
+    /// Folder `n` is exported at `<export_path>/<n>`. A secret of the job.
+    pub export_path: String,
+}
+
+#[derive(Clone, Copy)]
+struct Limits {
+    handles: usize,
+    open_files: usize,
+    answers: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handles: MAX_HANDLES,
+            open_files: MAX_OPEN_FILES,
+            answers: KEPT_ANSWERS,
+        }
+    }
+}
+
+impl OpenFiles {
+    pub fn open(files: &[Files]) -> io::Result<Self> {
+        files
+            .iter()
+            .map(|files| {
+                Folder::open(&files.path, files.read_only).map_err(|err| {
+                    io::Error::new(err.kind(), format!("{}: {err}", files.path.display()))
+                })
+            })
+            .collect::<io::Result<_>>()
+            .map(Self)
+    }
+
+    /// The server for these folders. All streams of a job need the same one: it knows the handles and the answers.
+    pub fn serve(self, worker: &Worker) -> io::Result<FileServer> {
+        self.serve_within(worker, Limits::default())
+    }
+
+    fn serve_within(self, worker: &Worker, limits: Limits) -> io::Result<FileServer> {
+        let tree = Arc::new(Tree::new(self.0, worker, limits)?);
+        Ok(FileServer {
+            server: Server::new(Arc::clone(&tree), limits.answers),
+            tree,
+        })
+    }
+}
+
+/// Serves a job's folders over any number of streams.
+#[derive(Clone)]
+pub struct FileServer {
+    tree: Arc<Tree>,
+    server: Server<Tree>,
+}
+
+impl FileServer {
+    /// Serves one stream until it ends. Calls that were received run to their end, whatever happens to the stream.
+    pub async fn stream(&self, stream: impl AsyncRead + AsyncWrite) -> anyhow::Result<()> {
+        self.server.serve(stream).await
+    }
+
+    /// Writes what the job changed to disk, once all its writes have arrived. Not for each COMMIT: a local `close` doesn't
+    /// do so either.
+    pub async fn sync(&self) -> io::Result<()> {
+        let tree = Arc::clone(&self.tree);
+        tokio::task::spawn_blocking(move || tree.sync()).await?
+    }
+
+    /// Removes the `.nfs…` files that the job's own kernel made and left behind, once no more calls can come.
+    pub async fn clean_up(&self) -> io::Result<()> {
+        let tree = Arc::clone(&self.tree);
+        tokio::task::spawn_blocking(move || tree.clean_up()).await?;
+        Ok(())
+    }
+}

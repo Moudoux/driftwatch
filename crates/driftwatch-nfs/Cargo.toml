@@ -1,0 +1,20 @@
+[package]
+name = "driftwatch-nfs"
+version = "0.1.0"
+edition = "2024"
+description = "NFSv3 server over any byte stream: a fork of nfs3_server 0.12.1"
+rust-version = "1.101"
+license = "BSD-3-Clause"
+repository = "https://github.com/Moudoux/driftwatch"
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+derive-where = { version = "1.7.0", default-features = false }
+nfs3_types = { version = "0.6.0", default-features = false }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "rt", "sync"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }

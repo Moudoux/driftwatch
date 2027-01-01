@@ -1,7 +1,10 @@
 # Jobs: run a container on another machine, with the submitter's own files
 
-Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". Next is phase 1.
-Four connections per mount still have to pass the test with cut streams.
+Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". The tests left
+open then have passed with four connections per mount. They also found that a late
+write could undo a newer one, which is fixed in the design ("Repeated calls"). Phase 1 has begun: the messages
+(`crates/driftwatch-proto`) and the file server (`crates/driftwatch-client`, on the NFS server in `crates/driftwatch-nfs`) are
+written and tested in memory. Nothing submits or runs a job yet.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -65,7 +68,7 @@ Not goals: a cluster scheduler, services that keep running, building images, liv
   `nfsserve` 0.11 has none of those and always answers `FILE_SYNC` **[source]**. Use a fork of `nfs3_server`,
   or changes upstream. It has to serve any byte stream (`process_socket` is private), answer repeated calls instead of dropping
   them, check permissions in `ACCESS` (it grants everything), report the real free space, tell `RMDIR` from `REMOVE`, and
-  refuse hard links and FIFOs with `EPERM` **[source]**.
+  refuse hard links and FIFOs with `EPERM` **[source]**. The fork is `crates/driftwatch-nfs`, and its README lists every change.
 - 9p can't recover from a lost connection. SMB's Linux semantics are weaker. FUSE needs privileges on the worker.
 
 ## A job, step by step
@@ -158,6 +161,9 @@ o=addr=<agent>,port=<p>,mountport=<p>,nfsvers=3,proto=tcp,mountproto=tcp,hard,no
 - The `ac…` options keep attributes for at most 5 seconds. The kernel's defaults go up to a minute.
 - `nolock`: locks work between the job's processes, not between the job and the submitter.
 - Read-only mounts are read-only in Docker **and** refused in the library.
+- **The library checks the path.** It is the only one that reads NFS, so it is told `/<random>` (`exportPath` in `open`) and serves
+  nothing at another path. `<n>` is the mount's place in the job, from 0. The kernel shares its connections between the mounts of a
+  job, so every stream serves all of them.
 
 ### Ports that always answer
 
@@ -198,7 +204,8 @@ that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_m
 - **One exception: the mode of the submitter's own files.** A program may write through a descriptor to a file that it made
   read-only, but NFS has no open files, and the library may have to open it again. If only the mode is in the way, it adds the
   owner's read and write permission, opens the file and puts the mode back. What a program may open is still decided by
-  `ACCESS`, which goes by the mode.
+  `ACCESS`, which goes by the mode. A read-only folder has no exception: there are no writes to lose, and not even a mode may
+  change in it.
 - New files belong to the submitter. A `chown` to anyone else fails, as it would for the submitter.
 - `user = image` keeps the image's own user, for images that need root. Files still belong to the submitter.
 
@@ -208,24 +215,31 @@ The library resolves every path with `openat2` and `RESOLVE_BENEATH | RESOLVE_NO
 was opened when the job was submitted. Symlinks are sent as they are and resolved in the job's own file system, so one
 that points outside leads nowhere.
 
-File handles are random numbers from a table in the library. An entry holds its parent's handle, its name, and the device and
-inode it had:
+File handles are random numbers from a table in the library. An entry holds its parent's handle, its name, and the device,
+inode and time of creation it had:
 
-- To use one, the library follows the parents up, opens the path and compares device and inode. A difference is `ESTALE`.
+- To use one, the library follows the parents up, opens the path and compares the three. A difference is `ESTALE`.
   So a folder can be renamed without touching what is below it.
+- Device and inode alone aren't enough: on ext4, a file that was deleted and made again had the same inode number 200 times out of
+  200 **[measured]**, and a job's old descriptor would have written into the new file. The time of creation comes from `statx`. A
+  file system without one falls back to device and inode.
 - Open descriptors are a small cache on top, never one per handle: 1,024 is a common limit.
 - At most 1,000,000 entries. Then the least used ones that aren't open go, and the kernel looks them up again.
 
 ### Repeated calls
 
 After a broken connection the kernel repeats calls that may have run already. A second `rename` or `mkdir` would then
-fail, and the job would see an error that never happened.
+fail, and the job would see an error that never happened. A write is worse: a call that the library has already received
+still runs after its stream broke. If it is slow, the repeat and even a newer write to the same place can come first, and
+then old data replaces new without an error **[measured]**.
 
 - The library keeps the last 131,072 answers of calls that change names (`CREATE`, `MKDIR`, `SYMLINK`, `REMOVE`, `RMDIR`,
-  `RENAME`) and of `SETATTR`, across the job's connections. The kernel only repeats calls that had no answer yet. The key is the
-  call's id, its procedure and a hash of its arguments.
-- A repeat gets the stored answer. A repeat of a call that still runs waits for it.
-- Reads and writes simply run again.
+  `RENAME`), of `SETATTR` and of `WRITE`, across the job's connections. The kernel only repeats calls that had no answer yet. The key is the
+  call's id, its procedure and a hash of its arguments with their length. For `WRITE` only the first 256 bytes are hashed, which
+  hold the handle and the offset. The kernel's own NFS server does the same **[source: Linux 6.12, `fs/nfsd/nfs3proc.c`, `cache.h`]**.
+- A repeat gets the stored answer. A repeat of a call that still runs waits for it, and a running call is never dropped from the list. So each call runs once, whichever copy
+  comes first.
+- Reads simply run again.
 
 ### What works differently from a local disk
 
@@ -450,8 +464,8 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
       10,000 small files, and the control machine's CPU use. There is no pass mark. The numbers decide whether the larger
       buffer is worth its configuration.
 
-   Left for the start of phase 1: point 3 again, with four connections per mount, and the contents of a file that was being
-   written while the agent restarted.
+   Point 3 with four connections per mount, and the contents of a file that was being written while the agent restarted,
+   were tested afterwards: see "With four connections per mount".
 1. **A job end to end**, on a machine that is on, one at a time, LAN only: protocol with resuming, library with `Files::dir`,
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
@@ -501,6 +515,17 @@ What was wrong or missing in the design, which is changed since:
    and sends `RMDIR` and `REMOVE` to the same function **[source]**.
 5. **Hard links and FIFOs fail with "Unknown error 524"**, which programs don't know. The library should answer with `EPERM`.
 6. **Stored answers need a limit.** "For the whole job" would grow without end. The prototype keeps the last 131,072.
+
+### With four connections per mount (2027-01-01)
+
+The same virtual machine, with `nconnect=4`. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| No false errors while streams are cut | Holds with stored answers: 320 repeated calls in 308 cut streams (all four at once), 84 in 81 (single ones), no error. Control, repeats run again: errors in each of the 12 workers |
+| The agent restarted during a job | Holds: all 3 GiB right, compared page by page |
+| Writes can simply run again | **Didn't hold**, so the design changed. With a submitter that took 300 ms for one write in 32, about 50 writes of broken streams landed over newer data in 240 cuts. In two of four such runs the file ended with 1 MiB of old data, and the keeper confirmed it. None without the delay |
+| With the answers of `WRITE` stored | Holds: no late write in 274 cuts with 77 repeated writes, where the first copy was still running, and none in 243 cuts with 63, where the repeat came first. Each byte was written once. The speed is the same: 1,421 and 1,440 MB/s, six runs each |
 
 ### On the real machines (2027-01-01)
 
@@ -566,12 +591,15 @@ Control stream, one JSON object per line with a `type`. Unknown fields and types
 | | `cancel`, `ping` | |
 | Driftwatch | `accepted` | `job`, `token` (for `resume` and data streams) |
 | | `state` | `state`, `detail` |
-| | `open` | `conn`, `idShift` |
+| | `open` | `conn`, `idShift`, `exportPath` |
 | | `log` | `stream`, `at`, `text` |
 | | `sendEnv` | The job is about to start: please send `env` |
 | | `sync` | Please sync, then send `synced` |
 | | `exit` | `state`, `code`, `reason`, `message` |
 | | `ping` | |
+
+`user` is `{"ids": {"uid": …, "gid": …}}` or `"image"`, and times are in seconds. A submitter also ignores states and reasons that it
+doesn't know. In `submit`, a value that Driftwatch doesn't know is a `badRequest`: an unknown `network` must not become the internet.
 
 Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`, `startTimeout`, `imageNotFound`,
 `imageArchitecture`, `lanUnreachable`, `mountFailed`, `containerFailed`, `timeout`, `writesUnconfirmed`, `submitterAway`,

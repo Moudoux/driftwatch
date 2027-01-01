@@ -40,12 +40,13 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY crates ./crates
 COPY --from=web /web/dist ./web/dist
 # The registry cache is shared by the parallel amd64/arm64 builds; lock it so
 # they don't unpack the same crate at the same time.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/src/target,id=driftwatch-target-$TARGETARCH \
-    cargo build --release --locked --target "$(cat /triple)" \
+    cargo build --release --locked -p driftwatch --target "$(cat /triple)" \
     && cp "target/$(cat /triple)/release/driftwatch" /driftwatch
 
 # ---- just the binary (used to attach binaries to GitHub releases) ----

@@ -1,3 +1,10 @@
+[workspace]
+members = ["crates/*"]
+# So that the plain cargo commands, and with them CI, cover every crate.
+default-members = [".", "crates/*"]
+# Only on one machine, and a workspace of its own.
+exclude = ["prototype"]
+
 [package]
 name = "driftwatch"
 version = "0.1.0"

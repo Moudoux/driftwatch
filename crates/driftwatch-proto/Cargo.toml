@@ -1,0 +1,13 @@
+[package]
+name = "driftwatch-proto"
+version = "0.1.0"
+edition = "2024"
+description = "Messages between Driftwatch and the programs that submit jobs to it"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://github.com/Moudoux/driftwatch"
+publish = false
+
+[dependencies]
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }

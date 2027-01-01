@@ -1,0 +1,22 @@
+[package]
+name = "driftwatch-client"
+version = "0.1.0"
+edition = "2024"
+description = "Submits jobs to Driftwatch and serves their files"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://github.com/Moudoux/driftwatch"
+publish = false
+
+[dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+driftwatch-nfs = { path = "../driftwatch-nfs" }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+# openat2, statx and the other *at calls, without unsafe code.
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "process"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "rt"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "time"] }
