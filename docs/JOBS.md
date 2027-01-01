@@ -8,8 +8,8 @@ worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jo
 (`src/control/jobs/`: keys, streams, running one job at a time), the command `dw` (`crates/driftwatch-cli`), and the web UI for keys,
 machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
 nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". The guide for setting it up is in the
-README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". Still missing from phase 1: the
-first job on real machines.
+README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". **Phase 1 is done**: the first jobs ran on
+real machines, see "The first jobs on real machines". Phase 2 isn't started.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -768,6 +768,24 @@ The same kind of virtual machine, with the real image, and Tailscale's container
 - **After an upgrade of Docker, a job's end was never noticed**: `docker-jobs` kept the old socket, and `dw` waited for a job that was over. Fixed
   as under "When something breaks".
 - **The example for nginx didn't pass on upgrades**, so no job could start behind it. Fixed, and a job ran through it.
+
+### The first jobs on real machines (phase 1, 2027-01-01)
+
+The machines of "On the real machines", now with the released image, the real nginx with 128 KiB buffers, and `dw` on a desktop on the same LAN,
+with its folder in memory. So the submitter's own encryption isn't on the control machine, unlike in the prototype. One run each, all **[measured]**.
+
+| | Result |
+|---|---|
+| Ids, owner, log, stderr, exit code | Right |
+| The firewall | The internet and DNS work. The router, the control machine's port 443, the worker's SSH, the agent and a tailnet address are refused. The desktop reaches the first three |
+| Write 1 GiB, with `fsync` | 48 MB/s, every byte right |
+| Read 1 GiB, in a new job | 43 MB/s, right |
+| 1,000 files of 4 KiB, one at a time | 363/s written, 338/s read, all right |
+| Another site behind the same nginx meanwhile | 14 ms instead of 12 (median), slowest 24 ms |
+| Another program on the worker that writes to its disk meanwhile | As fast as without the transfer: 454 MB/s, the slowest 16 MiB in 54 ms instead of 59 |
+| Cancelled with Ctrl-C while it wrote | Exit code 130, and gone after 1.9 s. No container, volume, NFS mount or client left |
+
+That other programs aren't slowed down holds while the files can be reached. The slow case under "When something breaks" wasn't tried here.
 
 ### Recommendation
 
