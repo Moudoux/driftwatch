@@ -10,7 +10,7 @@ use driftwatch_nfs::nfs3_types::nfs3::*;
 use tokio::time::{sleep, timeout};
 
 use super::client::{Answer, Call, Nfs, entry, mode, size};
-use super::{Job, Limits, read};
+use super::{Files, Job, Limits, Memory, read};
 
 /// What `Job::wait` relies on: once it returns, nothing is written any more.
 #[tokio::test]
@@ -83,10 +83,10 @@ impl Kind {
 
     async fn prepare(self, job: &mut Job) -> Call {
         use NFS_PROGRAM as P;
-        fs::write(job.path("file"), "before").unwrap();
-        fs::create_dir(job.path("dir")).unwrap();
         let (nfs, root) = (&mut job.nfs, &job.root);
-        let file = nfs.lookup(root, "file").await.unwrap();
+        let file = nfs.create(root, "file", 0o644).await.unwrap();
+        nfs.write(&file, 0, b"before").await.unwrap();
+        nfs.mkdir(root, "dir").await.unwrap();
         let create = |name, how| CREATE3args {
             where_: entry(root, name),
             how,
@@ -178,11 +178,15 @@ impl Kind {
         }
     }
 
-    fn is_right(self, job: &Job) -> bool {
-        let exists = |name| fs::symlink_metadata(job.path(name)).is_ok();
+    /// As a new connection sees it.
+    async fn is_right(self, job: &Job) -> bool {
+        let mut nfs = Nfs::connect(&job.server);
+        let names = nfs.names(&job.root, 4096).await.unwrap();
+        let exists = |name: &str| names.iter().any(|other| other == name);
         match self {
             Self::Setattr | Self::CreateUnchecked | Self::Write => {
-                fs::read(job.path("file")).unwrap() == NEW
+                let file = nfs.lookup(&job.root, "file").await.unwrap();
+                nfs.read_at(&file, 0, 1 << 20).await.unwrap().0 == NEW[..]
             }
             Self::CreateGuarded | Self::CreateExclusive | Self::Mkdir | Self::Symlink => {
                 exists("new")
@@ -211,12 +215,16 @@ struct Problems {
     wrong_files: bool,
 }
 
-async fn try_out(kind: Kind, situation: Situation, answers: usize) -> Problems {
-    let mut job = Job::within(Limits {
+async fn try_out(kind: Kind, situation: Situation, answers: usize, memory: bool) -> Problems {
+    let limits = Limits {
         answers,
         ..Limits::default()
-    })
-    .await;
+    };
+    let mut job = if memory {
+        Job::with(limits, |_| vec![Files::memory(&Memory::new(1 << 20))]).await
+    } else {
+        Job::within(limits).await
+    };
     let call = kind.prepare(&mut job).await;
     let before = job.gate().passed(kind.gate());
     let (mut broken, mut new) = (Nfs::connect(&job.server), Nfs::connect(&job.server));
@@ -253,7 +261,7 @@ async fn try_out(kind: Kind, situation: Situation, answers: usize) -> Problems {
                 kind.go_on(&job, &mut new).await;
                 job.gate().open();
                 for _ in 0..500 {
-                    if !kind.changes_data() || !kind.is_right(&job) {
+                    if !kind.changes_data() || !kind.is_right(&job).await {
                         break;
                     }
                     sleep(Duration::from_millis(10)).await;
@@ -275,22 +283,26 @@ async fn try_out(kind: Kind, situation: Situation, answers: usize) -> Problems {
     let once = if kind == Kind::Write { 2 } else { 1 };
     problems.ran_twice = job.gate().passed(kind.gate()) - before > once;
     problems.false_error |= !Kind::worked(&first) || !Kind::worked(&second);
-    problems.wrong_files = !kind.is_right(&job);
+    problems.wrong_files = !kind.is_right(&job).await;
     problems
 }
 
 async fn all_kinds(situation: Situation) {
-    for kind in KINDS {
-        let problems = try_out(kind, situation, Limits::default().answers).await;
-        assert_eq!(problems, Problems::default(), "{kind:?}, {situation:?}");
+    for (kind, memory) in KINDS
+        .iter()
+        .flat_map(|kind| [(*kind, false), (*kind, true)])
+    {
+        let what = format!("{kind:?}, {situation:?}, in memory: {memory}");
+        let problems = try_out(kind, situation, Limits::default().answers, memory).await;
+        assert_eq!(problems, Problems::default(), "{what}");
 
-        let problems = try_out(kind, situation, 0).await;
-        assert!(problems.ran_twice, "{kind:?}, {situation:?}: finds nothing");
+        let problems = try_out(kind, situation, 0, memory).await;
+        assert!(problems.ran_twice, "{what}: finds nothing");
         // What it does to the job.
         if kind.changes_data() {
-            assert!(problems.wrong_files, "{kind:?}, {situation:?}: harmless");
+            assert!(problems.wrong_files, "{what}: harmless");
         } else if !matches!(situation, Situation::StillRuns) {
-            assert!(problems.false_error, "{kind:?}, {situation:?}: harmless");
+            assert!(problems.false_error, "{what}: harmless");
         }
     }
 }

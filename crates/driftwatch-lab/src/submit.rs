@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use driftwatch_client::{Client, Event, Files, Network};
+use driftwatch_client::{Client, Event, Files, Job, Network};
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::Args;
@@ -44,7 +44,11 @@ pub async fn run(args: &Args, command: Vec<String>) -> Result<()> {
     if args.get("answers").is_some() {
         job = job.keep_answers(args.num("answers", 0)? as usize);
     }
-    let mut job = job.submit().await?;
+    follow(job.submit().await?).await
+}
+
+/// Prints what happens to a job until its end.
+pub async fn follow(mut job: Job) -> Result<()> {
     println!("job {}", job.id());
     let mut term = signal(SignalKind::terminate())?;
     loop {

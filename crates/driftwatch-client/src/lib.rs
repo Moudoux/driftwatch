@@ -48,6 +48,11 @@ use driftwatch_proto::{Mount, Secret, Submit, User, VERSION};
 use connect::Server;
 use files::OpenFiles;
 
+/// What may change with any version, until an app has used it: files that are only in memory, or encrypted on the disk.
+pub mod unstable {
+    pub use crate::files::memory::{Entry, Kind, Memory, Reader, Writer};
+}
+
 /// The file server without a control stream, for tests that bring their own streams. Not part of the library's interface.
 #[doc(hidden)]
 pub mod serve {
@@ -92,7 +97,8 @@ impl std::error::Error for Error {}
 /// How a job ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exit {
-    /// [`State::Done`] if the container ended by itself and every write it made is on this machine's disk.
+    /// [`State::Done`] if the container ended by itself and every write it made is on this machine's disk, or in its
+    /// [`Memory`](unstable::Memory).
     pub state: State,
     /// The container's own exit code.
     pub code: Option<i64>,

@@ -17,6 +17,7 @@ Added:
 - Several exports in one server, each writable or not (`mount`, `check_writable`).
 - `ACCESS` asks the file system. Upstream grants everything.
 - `Server::finish` waits for the calls that still run after their streams have ended.
+- `read_waits`: reads that wait for a function of the app run beside the others, and take no place from them.
 - `FSSTAT` reports the real free space. Upstream reports 1 TiB.
 - `RMDIR` apart from `REMOVE`, and `CREATE` tells the file system whether the name must be free (`GUARDED`).
 
@@ -26,7 +27,7 @@ Changed:
 - Calls run on the blocking pool, so a file system may make ordinary system calls.
 - `READDIR` goes on after the folder has changed, as `READDIRPLUS` does upstream.
 - Files may be larger than 128 GiB.
-- `EXPORT` names no export, and neither paths nor credentials are logged. Failed calls are logged as `debug`.
+- `EXPORT` names no export, and neither paths, names of files nor credentials are logged. Failed calls are logged as `debug`.
 
 Removed: the TCP listener, the portmapper, the transaction tracker, the read-only adapter, the in-memory and mirror file
 systems, and upstream's table of pedantic lints.

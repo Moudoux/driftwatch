@@ -7,7 +7,7 @@ use nfs3_types::rpc::{accept_stat_data, auth_flavor, auth_stat, auth_unix};
 use nfs3_types::xdr_codec::{Decoder, Error, Pack, Unpack};
 use tokio::io::AsyncRead;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, trace};
 
 use crate::answers::{Next, Running, Waiting};
@@ -153,6 +153,10 @@ impl Drop for Counted {
     }
 }
 
+/// Reads of one stream that wait, see [`read_waits`](crate::vfs::NfsReadFileSystem::read_waits). Each is only a few hundred bytes,
+/// and the kernel has to have some end to it.
+const MAX_WAITING: usize = 4096;
+
 /// Reads RPC records and dispatches each complete call in its own task.
 pub(crate) async fn read_and_dispatch_loop<R, T>(
     mut record_reader: RpcRecordReader<R>,
@@ -163,6 +167,7 @@ where
     R: AsyncRead + Unpin,
     T: NfsFileSystem + 'static,
 {
+    let waiting = Arc::new(Semaphore::new(MAX_WAITING));
     // Read before reserving so the next framing error can still be
     // surfaced even when all reply slots are in use.
     while let Some(message) = record_reader.read_record().await? {
@@ -192,6 +197,23 @@ where
             }
         };
         let context = context.clone();
+        if nfs_handlers::is_waiting_read(&context, &message, &args) {
+            // It changes nothing, so it needs no thread that runs it to its end, and nobody has to wait for it.
+            drop(permit);
+            let place = Arc::clone(&waiting).acquire_owned().await?;
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let _place = place;
+                tokio::select! {
+                    reply = run(context, message, args) => {
+                        let _ = replies.send(reply).await;
+                    }
+                    // Nobody is there for the answer.
+                    () = replies.closed() => {}
+                }
+            });
+            continue;
+        }
         let runtime = Handle::current();
         // On the blocking pool, where a call also runs to its end if the stream or the runtime goes away.
         let counted = Counted::new(&context.running);

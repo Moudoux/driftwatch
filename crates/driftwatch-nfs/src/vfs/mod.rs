@@ -106,6 +106,14 @@ pub trait NfsReadFileSystem: Send + Sync {
         count: u32,
     ) -> impl Future<Output = Result<(Bytes, bool), nfsstat3>> + Send;
 
+    /// Whether [`read`](Self::read) of this file waits for something that may take long or never come, such as a function of
+    /// the app. Then it has to wait as a future does, without blocking its thread. Such a read takes no place from the other calls
+    /// of its stream, is dropped when the stream ends, and [`Server::finish`](crate::Server::finish) doesn't wait for it.
+    fn read_waits(&self, id: &Self::Handle) -> bool {
+        let _ = id;
+        false
+    }
+
     /// Simple version of readdir. Only need to return filename and id
     ///
     /// By default it uses `readdirplus` method to create an iterator

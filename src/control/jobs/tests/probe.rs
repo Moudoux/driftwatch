@@ -6,6 +6,7 @@ use super::turn_on::{OFF, a_while};
 use super::*;
 use crate::control::jobs::probe;
 use crate::control::power::{Action, Phase};
+use driftwatch_client::unstable::Memory;
 
 const ALL: &str = concat!(
     r#"{"done":{"step":"read","count":33554432,"micros":500000}}"#,
@@ -64,18 +65,18 @@ impl Rig {
         id
     }
 
-    /// The folders of tests in memory.
-    fn folders(&self) -> Vec<PathBuf> {
-        let all = std::fs::read_dir(&self.shm.0).unwrap();
-        all.map(|e| e.unwrap().path()).collect()
+    /// The files of the test that runs.
+    fn files(&self) -> Memory {
+        let test = self.app().jobs.test_of(MACHINE).expect("no test runs");
+        test.test.as_ref().unwrap().memory().unwrap()
     }
 
     /// What the container does with the large file.
     fn write_large(&self) {
-        let large = self.folders()[0].join("large");
-        let data: Vec<u8> = std::fs::read(&large).unwrap().iter().map(|b| !b).collect();
+        let files = self.files();
+        let data: Vec<u8> = files.read("large").unwrap().iter().map(|b| !b).collect();
         assert_eq!(data.len(), 32 << 20);
-        std::fs::write(large, data).unwrap();
+        files.write("large", &data).unwrap();
     }
 
     fn prints(&self, lines: &'static str) {
@@ -90,7 +91,7 @@ impl Rig {
         assert!(self.is_clean(), "left on the worker");
         assert!(self.app().db.open_jobs().unwrap().is_empty());
         assert_eq!(self.app().db.last_job_end(MACHINE).unwrap(), None);
-        assert_eq!(self.folders(), Vec::<PathBuf>::new());
+        assert!(self.app().jobs.test_of(MACHINE).is_none());
     }
 }
 
@@ -115,8 +116,13 @@ async fn it_measures_and_leaves_nothing() {
     assert_eq!(kernel.write(&file, 0, "one").await, Some(0));
     rig.front.cut();
     assert_eq!(kernel.write(&file, 3, " two").await, Some(0));
-    let x = std::fs::read_to_string(rig.folders()[0].join("x")).unwrap();
-    assert_eq!(x, "one two");
+    let files = rig.files();
+    assert_eq!(files.read("x").unwrap(), b"one two");
+    // There is room for as many small files again, and not for much more.
+    for n in 0..500 {
+        files.write(format!("made/{n}"), &[7; 4096]).unwrap();
+    }
+    assert!(files.limit() - files.used() < 4 << 20);
 
     // It is nowhere among the jobs.
     let list = rig.list(None, 9).await;
@@ -149,7 +155,7 @@ async fn it_measures_and_leaves_nothing() {
     assert!(result["response"].as_u64().unwrap() > 0);
     let numbers = ["read", "write", "smallRead", "smallWrite"].map(|k| result[k].as_f64().unwrap());
     assert_eq!(numbers, [67_108_864.0, 33_554_432.0, 2000.0, 500.0]);
-    assert!(rig.folders().is_empty());
+    assert_eq!((files.used(), files.list().len()), (0, 0));
 
     // Now it is the job's turn, on another port.
     rig.until(&waits, State::Running).await;
@@ -193,9 +199,11 @@ async fn what_went_wrong() {
         if large {
             rig.write_large();
         }
+        let files = rig.files();
         rig.prints(lines);
         rig.docker.end(&container(&id), code);
         rig.failed_at(part, why).await;
+        assert_eq!(files.used(), 0);
     }
     // The keeper doesn't confirm the writes.
     rig.docker.with(|w| w.keeper_ends = Some(3));
@@ -241,31 +249,13 @@ async fn a_machine_that_cannot_be_tested() {
 }
 
 #[tokio::test]
-async fn without_room_for_its_files() {
-    let rig = Rig::new().await;
-    std::fs::remove_dir_all(&rig.shm.0).unwrap();
-    rig.press_test().await;
-    let failed = rig.result(true).await["failed"].clone();
-    assert_eq!(failed["part"], "driftwatch");
-    let message = failed["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("no room for its files in "),
-        "{message}"
-    );
-    assert!(rig.is_clean() && rig.app().db.open_jobs().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn driftwatch_restarts_meanwhile() {
     let mut rig = Rig::new().await;
     rig.press_test().await;
     let id = rig.test_runs().await;
-    // As if it had been killed: then nothing removes its files.
-    let left = rig.shm.0.join("driftwatch-test-left");
-    std::fs::create_dir(&left).unwrap();
     rig.restart_control().await;
     eventually("something is left", async || {
-        rig.is_clean() && rig.app().db.open_jobs().unwrap().is_empty() && rig.folders().is_empty()
+        rig.is_clean() && rig.app().db.open_jobs().unwrap().is_empty()
     })
     .await;
     assert_eq!(rig.starts(&id), 1);

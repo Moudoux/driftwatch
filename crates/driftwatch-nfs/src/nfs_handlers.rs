@@ -9,6 +9,19 @@ use crate::rpcwire::call::{RpcCall, RpcCallOutcome};
 use crate::rpcwire::handle;
 use crate::vfs::{MAX_IO, NextResult, NfsFileSystem};
 
+/// Whether this is a READ that may have to wait, see [`read_waits`](crate::vfs::NfsReadFileSystem::read_waits).
+pub(crate) fn is_waiting_read<T>(context: &RPCContext<T>, message: &RpcCall, args: &Decoder) -> bool
+where
+    T: NfsFileSystem,
+{
+    let call = message.body();
+    (call.prog, call.vers, call.proc) == (PROGRAM, VERSION, NFS_PROGRAM::NFSPROC3_READ as u32)
+        && READ3args::unpack(&mut args.clone())
+            .ok()
+            .and_then(|args| context.file_handle_converter.fh_from_nfs(&args.file).ok())
+            .is_some_and(|id| context.vfs.read_waits(&id))
+}
+
 pub(crate) async fn handle_nfs<T>(
     context: RPCContext<T>,
     message: RpcCall,
@@ -137,7 +150,7 @@ where
             })
         }
         Err(stat) => {
-            debug!("lookup error {xid}({:?}) --> {stat}", dirops.name,);
+            debug!("lookup error {xid} --> {stat}");
             LOOKUP3res::Err((stat, LOOKUP3resfail { dir_attributes }))
         }
     }
@@ -633,7 +646,6 @@ where
     let dirops = args.where_;
     let createhow = args.how;
 
-    debug!("nfsproc3_create({xid}, {dirops:?}, {createhow:?})");
     let dirid = fh_to_writable_id!(context, &dirops.dir);
     // get the object attributes before the write
     let before = match get_wcc_attr(&context, &dirid).await {
@@ -976,7 +988,7 @@ where
 
     match context.vfs.readlink(&id).await {
         Ok(data) => {
-            debug!("readlink success {xid} --> {data:?}");
+            debug!("readlink success {xid}");
             READLINK3res::Ok(READLINK3resok {
                 symlink_attributes,
                 data: data.into_owned(),

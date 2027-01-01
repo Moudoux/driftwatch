@@ -2,7 +2,7 @@
 # What ui.mjs looks at from outside: everything is set up, and a job runs until its key is revoked. `ui.sh old` puts
 # an agent from before jobs in the place of this one: /usr/local/bin/driftwatch-old. `ui.sh down` checks how the job ended.
 # For the Jobs page: `ui.sh empty` has no job yet, then `ui.sh jobs` adds some in every state. `ui.sh containers` has containers
-# that say something, stop, start again and go away. For the Test button, after `empty`: `ui.sh broken` leaves no room for its files, and
+# that say something, stop, start again and go away. For the Test button, after `empty`: `ui.sh broken` closes the ports for its mount, and
 # `ui.sh untested` has a docker-jobs from before it, /usr/local/bin/driftwatch-untested. `ui.sh clean` removes everything.
 # shellcheck source=scripts/e2e/jobs/lib.sh
 . /root/lib.sh
@@ -57,11 +57,13 @@ jobs)
 	say "one job runs and three wait"
 	;;
 broken)
-	docker rm -f -v lab-control >/dev/null
-	control --shm-size 16m
+	docker rm -f -v lab-control >/dev/null # with the results of earlier tests
+	control
 	eventually 20 accepts || fail "the machine isn't ready"
+	iptables -I OUTPUT -d "$AGENT" -p tcp --dport 20490:20505 -j REJECT
 	;;
 untested)
+	iptables -D OUTPUT -d "$AGENT" -p tcp --dport 20490:20505 -j REJECT 2>/dev/null
 	docker rm -f -v lab-control lab-docker-jobs >/dev/null
 	control
 	docker_jobs -v /usr/local/bin/driftwatch-untested:/usr/local/bin/driftwatch:ro
@@ -77,7 +79,10 @@ containers)
 	docker run -d --rm --init --name lab-brief --network none localhost/lab:1 sh -c 'echo hello; sleep 25; echo bye' >/dev/null
 	say "containers that say something"
 	;;
-clean) finish ;;
+clean)
+	iptables -D OUTPUT -d "$AGENT" -p tcp --dport 20490:20505 -j REJECT 2>/dev/null
+	finish
+	;;
 down)
 	ended "failed (keyRevoked)"
 	finish

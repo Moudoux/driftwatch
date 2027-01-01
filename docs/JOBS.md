@@ -2,7 +2,7 @@
 
 Status (2027-01-01): **phases 1 and 2 are built**, and everything below describes them unless it says that it comes later ("Build
 order"). The README has the guide for setting it up. Everything was tested in virtual machines, and the main parts also on real machines: see "Prototype
-results" and the sections after it. Phase 3 has begun with two corrections ("A restart during a mount") and logins for private registries. Not built yet, all of it phase 3: files over Tailscale, and files in memory or encrypted ones.
+results" and the sections after it. Of phase 3, two corrections ("A restart during a mount"), logins for private registries, and files in memory or encrypted ones are built. Only files over Tailscale are left, and they wait until they are needed.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -305,7 +305,7 @@ The end of a job, in this order:
 2. The keeper calls `syncfs` on each mount. It waits for the writes and returns errors since the mount was opened **[source:
    `fs/sync.c`, `fs/nfs/write.c`]**. An error, a keeper that died, or 60 seconds without a byte of progress is `failed` with
    `writesUnconfirmed`.
-3. The library syncs the files that were written to disk. It doesn't do so for each NFS COMMIT, since a local `close` doesn't
+3. The library syncs the files that were written to disk. In memory there is nothing to sync. It doesn't do so for each NFS COMMIT, since a local `close` doesn't
    either. If that fails, the job is `failed` with `writesUnconfirmed`. The library keeps the first result: a second sync would
    succeed, since the operating system reports such an error once.
 4. The job's port goes dead.
@@ -544,8 +544,8 @@ while let Some(event) = job.next().await { /* state, log line */ }
 let exit = job.wait().await?;
 ```
 
-- `Files` hides NFS. `Files::dir` comes first. Files in memory, or an app that keeps its data encrypted and decrypts blocks as
-  the job reads them, follow without a change to the protocol. The trait behind them stays private until then.
+- `Files` hides NFS. Each mount is a folder on a disk (`Files::dir`) or one in memory (`Files::memory`, see below). Neither Driftwatch nor the worker
+  knows which.
 - Dropping `Job` cancels it.
 - **Each log line comes once**, also after a break. A line's time alone can't say where to go on: Docker takes it before it stores the line,
   and separately for stdout and stderr. So whoever connects again asks for one second more and leaves out as many lines as it had of that
@@ -554,6 +554,41 @@ let exit = job.wait().await?;
   server. Apps use the client as a Git dependency on a tag. Few dependencies, rustls on aws-lc-rs, no server code.
 - Protocol messages have a version, and unknown fields are ignored: apps, control server and agents are upgraded
   separately.
+
+### Files in memory, and encrypted data
+
+**Unstable** until an app uses them, so they are in `driftwatch_client::unstable`.
+
+```rust
+let input = Memory::new(1 << 20); // at most so many bytes
+input.write("settings.json", settings)?;
+input.source("film.mkv", size, move |offset, buf| blob.read_at(offset, buf))?; // such as one that decrypts
+let results = Memory::new(64 << 20);
+// .mount("/in", Files::memory(&input).read_only())
+// .mount("/out", Files::memory(&results))
+// .mount("/data", Files::dir("/data"))
+job.wait().await?;
+for entry in results.list() { encrypt(results.reader(&entry.path)?)?; }
+```
+
+- **Nothing of either gets to a disk of the submitter**, unless its system swaps, hibernates or makes a core dump. The library doesn't lock its memory, since most systems allow
+  only a few MB of that. On the way, the data is in the memory of Driftwatch, nginx and the worker ("Security"), and the worker may swap too.
+- **A `Memory` is one folder**, also after the job, and the results of one job can be the input of the next. A rename from one mount to another fails with `EXDEV`, as between two folders.
+- **Its limit is a full disk for the job.** What counts are the sizes of all files, rounded up to 4 KiB and with their holes, and 1 KiB for each file, folder or link, 2 KiB with a read function. So neither
+  names, empty files nor holes get around it. A file that was deleted while it is open counts until it is closed.
+  - A write is stored whole or refused. A program often hears of that only when it closes the file. If it doesn't look, the job still ends as `failed` with `writesUnconfirmed`.
+  - Calls on their way aren't in the limit: at most 16 for each connection, with 1 MiB each.
+  - **Freed memory can stay with the process.** glibc has a heap for each of several threads and keeps what is freed there. An app that runs for long and has a `Memory` for each job
+    can end up with several times the limit. `malloc_trim(0)` after a job gives it back, and Driftwatch does that after each test.
+- **A read function** is given a place in the file and a buffer, as `FileExt::read_at`. The job can't write to such a file: many formats make a nonce from a block's number, and writing a block again would use it twice.
+  - **The job gets an I/O error and never wrong data** if the function fails, ends too early, says more than it was asked for, panics, or takes longer than 60 seconds. What it does then is up to its program, so the job can still be `done`.
+    The library can't tell whether the program wanted that data, since the kernel reads ahead.
+  - **A slow one stops nothing else.** Every other call has one of 16 places of its connection, and the kernel sends the calls of all mounts over the same connections. So a few blocked reads would stop the job. Theirs take no place.
+  - They run on threads of their own, at most 4 at once for each file and 32 for each job. Tokio waits for its own threads when an app ends, so a function that never returns would keep the app from ending.
+  - One that took too long keeps its thread, since it still runs. Once all 4 of a file do, its reads fail at once, until one returns.
+  - `Job::wait` doesn't wait for them: they change nothing.
+- `.nfs…` files that the job's kernel left behind are removed here too, before `Job::wait` returns.
+- Names of files aren't logged, also not as `debug`: an app may write its log to the disk.
 
 ## The command line
 
@@ -636,7 +671,7 @@ removed.
 It shows the LAN address, the response time of the control link, how fast the machine reads and writes one file of 32 MiB, and how many files of 4 KiB it reads
 and writes each second. If something doesn't work, it says which part: Driftwatch, the machine, the LAN address, the mount, reading, writing or the small files.
 
-- **It is a small job.** Driftwatch is the submitter and serves the files from memory (`/dev/shm`). The container is the agent's own image, so nothing is pulled. It has no
+- **It is a small job.** Driftwatch is the submitter and serves the files from its own memory, in a `Memory` of 40 MiB. The container is the agent's own image, so nothing is pulled. It has no
   network and no capabilities, and a read-only root. `docker-jobs` decides what runs in it, whatever the request says.
 - **An app's own job can be slower**, since its files take one way more: from the app to Driftwatch.
 - **What is read was never on the machine before, and every write is synced**, so the numbers aren't those of its cache. It writes the inverse of what it read, and
@@ -715,7 +750,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
    `user = image`. **Done** on 2027-01-01.
-3. **Later**, in this order: a restart during a mount (**done** on 2027-01-01), logins for private registries (**done** on 2027-01-01), `Files` for memory and encrypted data. Tailscale waits until it is needed.
+3. **Later**, in this order: a restart during a mount (**done** on 2027-01-01), logins for private registries (**done** on 2027-01-01), `Files` for memory and encrypted data (**done** on 2027-01-01). Tailscale waits until it is needed.
 
 ## Prototype results
 
@@ -1017,7 +1052,7 @@ In the virtual machine, with everything on one computer, so the speeds only say 
 | Its numbers are those of a job | Five tests: 620 to 700 MB/s read, 620 to 730 written, 1,200 to 1,700 small files read each second, 1,900 to 2,200 written. A job through `dw` right after them wrote 1 GiB with 500 MB/s, and 1,300 small files each second. It takes 2 s |
 | Driftwatch and the worker in two virtual machines | 90 to 117 MB/s read and 136 written, 780 small files read each second and 1,200 written |
 | A file that the worker never had isn't read from its cache | 32 MiB arrive in 32 reads. Control: the second time there are none, at 18 GB/s. `O_DIRECT` avoids the cache too, and isn't needed. Reading back what was just written came from the cache in 1 of 3 |
-| Files in `/dev/shm` of a read-only container | Work. Docker gives it 64 MB. If it is too small or missing, the test says so |
+| Files in `/dev/shm` of a read-only container | Work. Docker gives it 64 MB. If it is too small or missing, the test says so. Since phase 3 the files are in Driftwatch's own memory |
 | Driftwatch, and then the agent, killed at ten moments during a test | Nothing left on the worker, in the database or in memory. The next test works |
 | A job beside a test | One that comes meanwhile waits, then ends well. While a job runs, the test is refused |
 | The machine can't reach the LAN address; a reverse proxy without `Upgrade`; a port that refuses the mount | Each fails with its own part, and leaves nothing |
@@ -1094,6 +1129,37 @@ without it and with containerd's. One run each, all **[measured]**.
 With a fake Docker, where its requests can be read: the login is in the header of the pull, and in no other request, table, log, error or answer.
 
 A mistake from before was found on the way: if the database failed just as a job was given to the agent, the job kept its place, never started and never ended. Now it is given back.
+
+### Files in memory and encrypted data (phase 3, 2027-01-01)
+
+A virtual machine with the submitter, Driftwatch and the worker (`t16.sh`). The input is 64 MiB that the submitter has only encrypted (AES-256-GCM in blocks of 64 KiB). Each 4 KiB of the plain text has the same
+32 random bytes in it, which can be searched for. The results go to a folder in memory. All **[measured]**.
+
+| | Result |
+|---|---|
+| A job reads the encrypted input and writes its inverse, 12 times, while a proxy cuts the data streams 391 times | `done`, and the results are right |
+| The whole disk of the virtual machine (24 GB) is searched for these bytes afterwards, and for their inverse | The input 0 times, the results 0 times. Control: with the results in a folder on the disk, 16,388 times |
+| Results that are larger than their folder in memory | The program gets "No space left on device". It ends with 0 all the same, and the job is `failed` with `writesUnconfirmed`. What was stored stays below the limit |
+| A read function that fails from the middle of its file on | "Input/output error" for that file. The rest of the job works, and it ends as its program does |
+| A read function that never returns | The other files go on at once. The program that reads it gets its error after 120 s, twice the library's limit: probably the kernel asks again after the first error **[verify]** |
+| The same job is cancelled while it waits for that function | Over after about 1 s |
+
+The Test button, ten tests each, in the same virtual machine. Averages:
+
+| | Files in `/dev/shm` | Files in Driftwatch's memory |
+|---|---|---|
+| Read, written | 740, 770 MB/s | 720, 790 MB/s |
+| Small files read, written each second | 1,670, 2,250 | 1,910, 2,700 |
+| Memory of Driftwatch's container: before, at most, after ten tests | 3, 56, 13 MB | 3, 56, 13 MB |
+
+The speed for large files differs by up to 40% from one test to the next, so those are the same. Small files are faster, since nothing is opened or synced.
+
+Found on the way:
+
+- **Freed memory stayed with Driftwatch.** Without `malloc_trim`, it had 118 MB after ten tests and 191 MB after 24, nearly all of it free: each test had left its files' memory in the heap of another thread.
+  With it, 10 MB after 12 tests.
+- **A file with a read function takes more memory than an empty one**, about 5.2 MB for what was counted as 4 MB. It counts 2 KiB now. A test measures what a `Memory` really takes.
+- **If every stream of a job is cut each 150 ms, also its control stream, it doesn't get anywhere.** That is the same with folders on a disk, and nothing new. With a cut each 400 ms it does.
 
 ### Recommendation
 
@@ -1240,6 +1306,7 @@ On its Unix socket, for the agent only:
 | Network | Internet |
 | User | The submitter's uid and gid. If that is root, the job is container root, without capabilities |
 | Mounts, scratch folders | At most 32 each |
+| A read function of the app | 60 seconds for each read, 4 at once for each file, 32 for each job |
 
 The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOBS_DOCKER` (the socket of `docker-jobs`),
 `DRIFTWATCH_JOBS_ADDRESS` (the agent's fixed address) and `DRIFTWATCH_JOBS_PORTS` (`20490-20505`).

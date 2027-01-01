@@ -4,8 +4,10 @@
 mod client;
 mod folders;
 mod inside;
+mod memory;
 mod modes;
 mod repeats;
+mod sources;
 mod users;
 
 use std::collections::HashMap;
@@ -17,7 +19,7 @@ use driftwatch_nfs::nfs3_types::nfs3::nfs_fh3;
 
 use self::client::Nfs;
 use super::table::random;
-use super::{FileServer, Files, Limits, OpenFiles, Worker};
+use super::{FileServer, Files, Limits, Memory, OpenFiles, Worker};
 
 const SHIFT: u32 = 200_000;
 const EXPORT: &str = "/b7c1";
@@ -106,7 +108,7 @@ impl Job {
     }
 
     fn gate(&self) -> &Gate {
-        &self.server.tree.gate
+        &self.server.mounts.common.gate
     }
 }
 

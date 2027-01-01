@@ -35,7 +35,6 @@ mod turn_on;
 pub mod web;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -318,8 +317,6 @@ pub struct Jobs {
     reports: Mutex<HashMap<String, probe::Report>>,
     /// When a test used a port of a machine: its row goes, and the next job should take another one.
     tested_ports: Mutex<HashMap<(String, u16), i64>>,
-    /// Where the files of a test are.
-    shm: PathBuf,
     /// Requests that Driftwatch makes to itself, see `lan.rs`.
     expected: Mutex<HashSet<String>>,
     /// More CAs that may have signed the certificate of the public URL (`DRIFTWATCH_OIDC_CA_FILE`).
@@ -336,7 +333,6 @@ impl Jobs {
             quiet: turn_off::Quiet::default(),
             reports: Mutex::default(),
             tested_ports: Mutex::default(),
-            shm: "/dev/shm".into(),
             expected: Mutex::default(),
             web_ca,
             times: Times::default(),
@@ -346,12 +342,6 @@ impl Jobs {
     #[cfg(test)]
     pub fn with_times(mut self, times: Times) -> Self {
         self.times = times;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_shm(mut self, shm: PathBuf) -> Self {
-        self.shm = shm;
         self
     }
 
@@ -382,7 +372,6 @@ impl Jobs {
 
 /// Goes on with every job from before a restart.
 pub fn spawn(app: &App) -> Result<()> {
-    probe::clean(&app.jobs.shm);
     for row in app.db.open_jobs()? {
         // Only its remains on the worker are left.
         if row.state.is_final() {

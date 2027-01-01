@@ -2,6 +2,7 @@
 
 mod docker_api;
 mod front;
+mod memory;
 mod relay;
 mod submit;
 mod wire;
@@ -50,6 +51,9 @@ async fn main() -> Result<()> {
         "docker-api" => docker_api::run(&args).await,
         "front" => front::run(&args).await,
         "submit" => submit::run(&args, argv.collect()).await,
+        "memory" => memory::run(&args, argv.collect()).await,
+        "invert" => memory::invert(args.need("from")?, args.need("to")?, args.num("passes", 1)?),
+        "scan" => memory::scan(args.need("device")?, args.need("marker")?),
         "relay" => relay::run(&args).await,
         "mmap-write" => work::mmap_write(
             args.need("path")?,
@@ -85,7 +89,7 @@ async fn main() -> Result<()> {
             args.num("threads", 1)? as u32,
         ),
         _ => bail!(
-            "docker-api | front | submit | relay | mmap-write | verify | names | write | verify-big | write-order | read | listing | small"
+            "docker-api | front | submit | memory | invert | scan | relay | mmap-write | verify | names | write | verify-big | write-order | read | listing | small"
         ),
     }
 }

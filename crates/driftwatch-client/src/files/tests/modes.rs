@@ -43,7 +43,7 @@ async fn more_read_only_files_than_the_cache_holds() {
             // Cut to size, like ftruncate on a descriptor.
             job.nfs.setattr(&files[0].1, size(2)).await.unwrap();
             assert_eq!(job.nfs.getattr(&files[0].1).await.unwrap().size, 2);
-            assert!(job.server.tree.open_files() <= open_files);
+            assert!(job.server.mounts.disks.open_files() <= open_files);
         }
         job.server.sync().await.unwrap();
         fs::set_permissions(job.path("0-1"), fs::Permissions::from_mode(0o600)).unwrap();

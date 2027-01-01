@@ -5,16 +5,13 @@
 //!   the machine isn't turned off, the agent is told of it, and what is left of it is removed after a restart of either side.
 //!   Lists leave it out, and the row goes as soon as the machine has nothing of it any more.
 //! - It never waits: it is refused, or begins at once (`Link::test` in `run.rs`), or fails. So it never turns a machine on.
-//! - Its files are in memory, since Driftwatch's own container is read-only. They are served from here, so its data takes one way
+//! - Its files are in this process's memory, and go with the test. They are served from here, so its data takes one way
 //!   less than an app's: that one has its own connection to Driftwatch.
 //! - Its container is the agent's own image (`jobs/tester.rs`), and prints what it measured.
 //! - The result is kept in memory only, one for each machine.
 
-use std::fs::{DirBuilder, File};
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -25,6 +22,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use driftwatch_client::Files;
 use driftwatch_client::serve::{FileServer, OpenFiles, Worker};
+use driftwatch_client::unstable::Memory;
 use driftwatch_proto::{Mount, Network, Reason, State as JobState, User, VERSION};
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
@@ -42,11 +40,10 @@ use crate::jobs::tester::{FILES, LARGE, Line, MADE, SMALL, SMALL_SIZE, Step};
 /// Why jobs wait meanwhile.
 pub(super) const BUSY: &str = "the machine is being tested in the web UI";
 
-/// Docker gives a container 64 MB of shared memory.
 const LARGE_SIZE: usize = 32 << 20;
 const SMALL_FILES: usize = 500;
-
-const PREFIX: &str = "driftwatch-test-";
+/// Of its files. The machine writes the large one over, and as many small ones as there are.
+const ROOM: u64 = 40 << 20;
 
 /// How long the container may run.
 const RUNS: Duration = Duration::from_secs(120);
@@ -55,7 +52,7 @@ const RUNS: Duration = Duration::from_secs(120);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Part {
-    /// This side: no room for the files.
+    /// This side.
     Driftwatch,
     /// Its agent, or `docker-jobs`.
     Machine,
@@ -245,6 +242,16 @@ pub(super) fn decided(app: &App, live: &Live, test: &Test, outcome: &Outcome) {
     });
 }
 
+/// Gives freed memory back to the system. glibc has a heap for each of several threads and keeps what is freed in them, so each test
+/// could leave its 36 MB in another one: 191 MB after 24 tests, and a small control server has 256 MB.
+fn give_memory_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only touches memory that is free, and takes the heaps' own locks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// Nothing of it is on the machine any more, or the machine is away. Its files go when no call uses them.
 pub(super) fn over(app: &App, live: &Arc<Live>) {
     let (app, live) = (app.clone(), Arc::clone(live));
@@ -253,8 +260,12 @@ pub(super) fn over(app: &App, live: &Arc<Live>) {
         if let Some(server) = test.server.get() {
             server.finish().await;
         }
+        // The server still has it, as long as somebody has this test.
         let folder = test.folder.lock().unwrap().take();
-        let _ = tokio::task::spawn_blocking(move || drop(folder)).await;
+        if let Some(folder) = folder {
+            folder.memory.clear();
+            let _ = tokio::task::spawn_blocking(give_memory_back).await;
+        }
         report(&app, &live.machine, |r| r.running = false);
     });
 }
@@ -264,18 +275,24 @@ impl Test {
         let _ = self.part.set(part);
     }
 
-    pub async fn make_files(&self, shm: &Path) -> Result<(), String> {
-        let shm = shm.to_path_buf();
-        let made = tokio::task::spawn_blocking(move || {
-            let folder = Folder::make(&shm)
-                .map_err(|e| format!("no room for its files in {}: {e}", shm.display()))?;
-            let files = OpenFiles::open(&[Files::dir(&folder.path)]).map_err(|e| e.to_string())?;
-            Ok::<_, String>((folder, files))
+    pub async fn make_files(&self) -> Result<(), String> {
+        let made = tokio::task::spawn_blocking(|| {
+            let made = Folder::make().and_then(|folder| {
+                let files = OpenFiles::open(&[Files::memory(&folder.memory)])?;
+                Ok((folder, files))
+            });
+            made.map_err(|e| format!("its files: {e}"))
         });
         let (folder, files) = made.await.map_err(|e| e.to_string())??;
         *self.folder.lock().unwrap() = Some(folder);
         *self.files.lock().unwrap() = Some(files);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn memory(&self) -> Option<Memory> {
+        let folder = self.folder.lock().unwrap();
+        folder.as_ref().map(|folder| folder.memory.clone())
     }
 
     pub fn serve(&self, id_shift: u32, export_path: &str) -> io::Result<()> {
@@ -391,28 +408,16 @@ fn part(step: Step) -> Part {
 
 // ---- its files ----
 
-/// A folder in memory, as long as this exists.
 struct Folder {
-    path: PathBuf,
-    /// Held so that another process doesn't take it for a leftover.
-    _lock: File,
+    memory: Memory,
     /// Of what the machine makes of the large file.
     expected: [u8; 32],
 }
 
 impl Folder {
-    fn make(shm: &Path) -> io::Result<Self> {
-        let name = crate::pki::hex(&rand::random::<[u8; 8]>());
-        let path = shm.join(format!("{PREFIX}{name}"));
-        DirBuilder::new().mode(0o700).create(&path)?;
-        let lock = File::open(&path)?;
-        let _ = lock.try_lock();
-        let mut folder = Self {
-            path,
-            _lock: lock,
-            expected: [0; 32],
-        };
-        let mut large = File::create(folder.path.join(LARGE))?;
+    fn make() -> io::Result<Self> {
+        let memory = Memory::new(ROOM);
+        let mut large = memory.writer(LARGE)?;
         let (mut chunk, mut sum) = (vec![0u8; 1 << 20], Sha256::new());
         for _ in 0..LARGE_SIZE / chunk.len() {
             rand::fill(&mut chunk[..]);
@@ -420,23 +425,20 @@ impl Folder {
             chunk.iter_mut().for_each(|b| *b = !*b);
             sum.update(&chunk);
         }
-        folder.expected = sum.finalize().into();
-        for dir in [SMALL, MADE] {
-            DirBuilder::new()
-                .mode(0o700)
-                .create(folder.path.join(dir))?;
-        }
+        memory.folder(MADE)?;
         for n in 0..SMALL_FILES {
-            let file = folder.path.join(SMALL).join(n.to_string());
-            std::fs::write(file, [7; SMALL_SIZE])?;
+            memory.write(format!("{SMALL}/{n}"), &[7; SMALL_SIZE])?;
         }
-        Ok(folder)
+        Ok(Self {
+            memory,
+            expected: sum.finalize().into(),
+        })
     }
 
     /// Every byte of the large file went both ways.
     fn is_right(&self) -> bool {
         let sum = || -> io::Result<[u8; 32]> {
-            let mut large = File::open(self.path.join(LARGE))?;
+            let mut large = self.memory.reader(LARGE)?;
             let (mut chunk, mut sum) = (vec![0u8; 1 << 20], Sha256::new());
             loop {
                 match large.read(&mut chunk)? {
@@ -446,23 +448,5 @@ impl Folder {
             }
         };
         sum().is_ok_and(|s| s == self.expected)
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.path) {
-            tracing::warn!("couldn't remove the files of a test: {e}");
-        }
-    }
-}
-
-/// Removes what a killed Driftwatch left behind. In a container, a restart does that by itself.
-pub(super) fn clean(shm: &Path) {
-    for entry in std::fs::read_dir(shm).into_iter().flatten().flatten() {
-        let ours = entry.file_name().to_string_lossy().starts_with(PREFIX);
-        if ours && File::open(entry.path()).is_ok_and(|f| f.try_lock().is_ok()) {
-            let _ = std::fs::remove_dir_all(entry.path());
-        }
     }
 }

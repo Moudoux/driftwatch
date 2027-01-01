@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bytes::{Buf, Bytes};
 use driftwatch_nfs::nfs3_types::mount::{self, MOUNT_PROGRAM, dirpath, mountres3, mountstat3};
 use driftwatch_nfs::nfs3_types::nfs3::*;
@@ -135,21 +137,37 @@ impl Nfs {
 
     /// The next answer, which has to be for `call`.
     pub async fn answer(&mut self, call: &Call) -> Answer {
+        let (xid, answer) = self.any().await;
+        assert_eq!(xid, call.xid);
+        answer
+    }
+
+    /// The next answers by the ids of their calls, in whatever order they come.
+    pub async fn answers(&mut self, count: usize) -> HashMap<u32, Answer> {
+        let mut answers = HashMap::new();
+        for _ in 0..count {
+            let (xid, answer) = self.any().await;
+            assert!(answers.insert(xid, answer).is_none(), "two answers");
+        }
+        answers
+    }
+
+    async fn any(&mut self) -> (u32, Answer) {
         let marker = self.stream.read_u32().await.unwrap();
         assert!(marker & 1 << 31 != 0, "more than one fragment");
         let mut record = vec![0; (marker & !(1 << 31)) as usize];
         self.stream.read_exact(&mut record).await.unwrap();
         let mut input = Decoder::copying(record);
         let message = rpc_msg::unpack(&mut input).unwrap();
-        assert_eq!(message.xid, call.xid);
-        match message.body {
+        let answer = match message.body {
             msg_body::REPLY(reply_body::MSG_ACCEPTED(reply)) => match reply.reply_data {
                 accept_stat_data::SUCCESS => Answer::Success(input.into_remaining()),
                 other => Answer::Refused(format!("{other:?}")),
             },
             msg_body::REPLY(reply_body::MSG_DENIED(why)) => Answer::Refused(format!("{why:?}")),
             msg_body::CALL(_) => panic!("the server calls"),
-        }
+        };
+        (message.xid, answer)
     }
 
     /// Waits for the first byte of an answer, where none may come.

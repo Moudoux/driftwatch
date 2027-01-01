@@ -840,6 +840,7 @@ name = "driftwatch-lab"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "driftwatch-client",
  "getrandom 0.4.4",
  "rustix",

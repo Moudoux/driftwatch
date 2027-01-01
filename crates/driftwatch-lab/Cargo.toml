@@ -10,9 +10,11 @@ publish = false
 
 [dependencies]
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+# The cipher of the encrypted input, from what rustls uses anyway.
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 driftwatch-client = { path = "../driftwatch-client" }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
-rustix = { version = "1.1.7", default-features = false, features = ["std", "mm"] }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "mm"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

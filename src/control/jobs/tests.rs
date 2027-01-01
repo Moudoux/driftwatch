@@ -179,8 +179,6 @@ struct Rig {
     switchboard: Option<String>,
     key: String,
     folder: Folder,
-    /// Where the files of a test go.
-    shm: Folder,
     /// Where the worker's collector writes, if it has one. From the agent's next start on, as the next one.
     host_state: Option<PathBuf>,
     /// The agent has the routes of jobs.
@@ -214,11 +212,8 @@ async fn start_control(
     agent_at: SocketAddr,
     times: Times,
     switchboard: Option<&str>,
-    shm: &Folder,
 ) -> Process<Control> {
-    let jobs = super::Jobs::new(Some(front.ca.clone()))
-        .with_times(times)
-        .with_shm(shm.0.clone());
+    let jobs = super::Jobs::new(Some(front.ca.clone())).with_times(times);
     // A copy of the database, made before the new one starts.
     let app = testing::app_with(from.map(|c| &c.it.app), switchboard, URL, jobs).await;
     let control = Process::start(async move {
@@ -277,9 +272,8 @@ impl Rig {
         // An address of its own, which it can listen on again after a restart.
         let [a, b, c] = rand::random::<[u8; 3]>();
         let agent_at = SocketAddr::from(([127, a, b, c.clamp(2, 250)], 7443));
-        let shm = Folder::new();
         let to = switchboard.as_deref();
-        let control = start_control(None, &front, agent_at, times, to, &shm).await;
+        let control = start_control(None, &front, agent_at, times, to).await;
         let app = &control.it.app.app;
         let issued = app.ca.issue_agent(MACHINE).unwrap();
         app.db
@@ -298,7 +292,6 @@ impl Rig {
             switchboard,
             key: String::new(),
             folder: Folder::new(),
-            shm,
             host_state: None,
             runs_jobs: true,
             agent_waits: QUICK,
@@ -415,8 +408,8 @@ impl Rig {
     async fn start_control(&mut self) {
         let from = Some(&self.control);
         let (at, switchboard) = (self.agent_at, self.switchboard.as_deref());
-        let (front, shm) = (&self.front, &self.shm);
-        self.control = start_control(from, front, at, self.times, switchboard, shm).await;
+        let front = &self.front;
+        self.control = start_control(from, front, at, self.times, switchboard).await;
     }
 
     async fn restart_control(&mut self) {

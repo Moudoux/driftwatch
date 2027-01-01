@@ -476,7 +476,7 @@ async function testButton() {
   if (state === "broken") {
     await until("it fails", over, 20_000);
     const { failed } = await report();
-    check(`it says which part: ${failed.message}`, failed.part === "driftwatch" && (await shows("Driftwatch couldn't begin")) && (await shows("No space left on device")));
+    check(`it says which part: ${failed.message}`, failed.part === "mount" && (await shows("The machine couldn't mount the files")) && (await shows("couldn't mount the files: ")));
     check("and only what it knew by then", Object.keys(await shown()).join() === "LAN address,Response time" && (await shows("Tested just now.")));
     await looks("test-failed");
     return;

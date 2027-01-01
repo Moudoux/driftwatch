@@ -246,7 +246,7 @@ Going back to an agent without jobs: Tailscale remembers the port it passes on. 
 
 - It works before the machine accepts jobs. It never turns a machine on, and is refused while a job waits or runs there. Jobs that come meanwhile wait.
 - A job's files can be slower, since they first have to get from your program to Driftwatch.
-- Its files (about 36 MB) are in the control server's `/dev/shm`, for which Docker's usual 64 MB are enough. Don't make it smaller with `shm_size`.
+- Its files are in the control server's own memory: about 40 MB for a few seconds, and nothing on its disk.
 - An agent or `docker-jobs` from before this button has to be updated first.
 
 ### A key, and the first job
@@ -309,6 +309,7 @@ The *Jobs* page and the machine's own page say when it is turned off, or why it 
 - **The end of a job's output is kept** on the control server: the last 1 MiB, for 30 days, and 100 MiB for all jobs together. Everybody who is signed in to the web UI may read it, so a job shouldn't print secrets.
 - **While a job can't reach its files**, because the control server or the submitter is away, other programs on that machine write to disk slowly. It ends when the files are back, or after 2 minutes without the submitter.
 - **After an upgrade of Docker**, `docker-jobs` starts again by itself, since its socket is replaced, and running jobs go on. An agent or socket proxy that mounts `docker.sock` has to be restarted by hand.
+- **Rust programs can submit jobs by themselves**, with the library in `crates/driftwatch-client`. They can also give a job files that are only in their memory, or that they decrypt while the job reads them. See [docs/JOBS.md](docs/JOBS.md#the-library).
 - **Don't submit from the machine that runs the job.** The two can end up waiting for each other.
 
 ## MCP for AI agents

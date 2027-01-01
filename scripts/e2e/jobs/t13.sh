@@ -7,8 +7,7 @@ press() { web POST /machines/worker/jobs/test; }
 report() { web GET /machines/worker/jobs/test; }
 is_done() { [ "$(report | jq '.running // false')" = false ]; } # it is `null` after a restart of Driftwatch
 rows() { sqlite3 /srv/control/driftwatch.db "SELECT COUNT(*) FROM jobs WHERE json_extract(spec, '$.test') IS NOT NULL"; }
-in_memory() { docker exec lab-control sh -c 'ls /dev/shm 2>/dev/null | wc -l'; }
-gone() { [ "$(stuck), $(rows) rows, $(in_memory) folders" = "$NOTHING, 0 rows, 0 folders" ]; }
+gone() { [ "$(stuck), $(rows) rows" = "$NOTHING, 0 rows" ]; }
 expect() { # the part that fails, or `null`, and what it says
 	local is
 	eventually 100 is_done || fail "no end: $(report)"
@@ -17,7 +16,7 @@ expect() { # the part that fails, or `null`, and what it says
 	[ "$(jq -r .failed.part <<<"$is")" = "$1" ] || fail "expected $1"
 	case "$is" in *"${2:-}"*) ;; *) fail "it doesn't say: $2" ;; esac
 	sleep 0.5
-	gone || fail "left over: $(stuck), $(rows) rows, $(in_memory) folders"
+	gone || fail "left over: $(stuck), $(rows) rows"
 }
 again() { # a container of Driftwatch with other options
 	docker rm -f -v "lab-$1" >/dev/null
@@ -60,7 +59,7 @@ control | agent)
 		docker kill "lab-$1" >/dev/null
 		had="$(docker ps -aq --filter label=driftwatch.job | wc -l) containers, $(rows) rows"
 		docker start "lab-$1" >/dev/null
-		eventually 60 gone || fail "left over after $after s: $(stuck), $(rows) rows, $(in_memory) folders"
+		eventually 60 gone || fail "left over after $after s: $(stuck), $(rows) rows"
 		eventually 20 accepts
 		eventually 60 is_done || fail "no end: $(report)"
 		say "killed after $after s, with $had: $(report | jq -c 'if . == null then . else .failed end')"
@@ -69,13 +68,10 @@ control | agent)
 	expect null
 	;;
 broken)
-	again control --shm-size 16m
-	press >/dev/null
-	expect driftwatch "No space left"
+	# Without any /dev/shm it works: its files are in Driftwatch's own memory.
 	again control --ipc none
 	press >/dev/null
-	expect driftwatch "No such file"
-	again control
+	expect null
 	# nginx takes the header away from what the agent asks for, and not from Driftwatch's look at itself.
 	conf=$(sed '0,/location \/ {/s//location ~ ^\/api\/v1\/agent { proxy_set_header Upgrade ""; proxy_set_header Connection ""; proxy_set_header Host $host; proxy_pass http:\/\/$upstream:8080; }\n        location \/ {/' /root/run/nginx.conf)
 	echo "$conf" >/root/run/nginx.conf # the same file: the container has only this one

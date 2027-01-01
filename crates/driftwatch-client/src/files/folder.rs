@@ -1,4 +1,4 @@
-//! The folders of a job as an NFS file system. Every path is opened beneath its folder and compared with the file it stood
+//! The folders of a job that are on a disk. Every path is opened beneath its folder and compared with the file it stood
 //! for, and every access is made by this process, so the operating system decides.
 
 use std::collections::{HashMap, VecDeque};
@@ -7,22 +7,15 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bytes::Bytes;
 use driftwatch_nfs::nfs3_types::nfs3::{
     ACCESS3_DELETE, ACCESS3_EXECUTE, ACCESS3_EXTEND, ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ,
-    createverf3, fattr3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, set_atime,
-    set_gid3, set_mode3, set_mtime, set_size3, set_uid3, specdata3, stable_how,
+    createverf3, fattr3, filename3, ftype3, nfsstat3, nfstime3, sattr3, set_atime, set_gid3,
+    set_mode3, set_mtime, set_size3, set_uid3, specdata3,
 };
-use driftwatch_nfs::nfs3_types::rpc::auth_unix;
-use driftwatch_nfs::vfs::adapters::ReadDirPlusToReadDir;
-use driftwatch_nfs::vfs::{
-    DirEntryPlus, NextResult, NfsFileSystem, NfsReadFileSystem, ReadDirIterator,
-    ReadDirPlusIterator, Space,
-};
+use driftwatch_nfs::vfs::{DirEntryPlus, Space};
 use rustix::fs::{
     Access, AtFlags, CWD, FileType, Gid, Mode, OFlags, RawDir, ResolveFlags, SeekFrom, Statx,
     StatxFlags, Timespec, Timestamps, UTIME_NOW, UTIME_OMIT,
@@ -30,23 +23,16 @@ use rustix::fs::{
 use rustix::io::Errno;
 use tracing::{debug, warn};
 
+use super::Limits;
+use super::common::{Common, Res, SILLY, check_name};
 use super::open::OpenFiles;
 use super::table::{Handle, Identity, Table, random};
-use super::{Limits, Worker};
-
-type Res<T> = Result<T, nfsstat3>;
 
 /// `nobody`, for files that aren't the submitter's.
 const NOBODY: u32 = 65_534;
 
-/// How many ids containers have if Docker shifts them.
-const CONTAINER_IDS: u32 = 65_536;
-
 /// With more changed files than this, whole file systems are synced instead of each file.
 const SYNC_EACH: usize = 256;
-
-/// What the kernel renames a file to that is deleted while it is open.
-const SILLY: &[u8] = b".nfs";
 
 const INSIDE: ResolveFlags = ResolveFlags::BENEATH
     .union(ResolveFlags::NO_MAGICLINKS)
@@ -104,21 +90,16 @@ impl Found {
     }
 }
 
-/// Proof that `Tree::disk` is held, for reading or writing.
+/// Proof that `Disks::disk` is held, for reading or writing.
 trait Held {}
 impl Held for RwLockReadGuard<'_, ()> {}
 impl Held for RwLockWriteGuard<'_, ()> {}
 
-/// All folders of a job. Locks are taken in the order of the fields.
-pub(super) struct Tree {
+/// All folders of a job that are on a disk. Locks are taken in the order of the fields.
+pub(super) struct Disks {
     folders: Vec<Folder>,
     roots: Vec<Handle>,
-    export_path: Vec<u8>,
-    /// The submitter's user and group.
-    me: (u32, u32),
-    /// The job's, as the worker's kernel sees them. With the image's own user, they are known from its first call on.
-    job: OnceLock<(u32, u32)>,
-    id_shift: u32,
+    common: Arc<Common>,
     /// Held for writing while the table and the folders disagree (a rename), or while a file's mode isn't its own. Not
     /// held while data is read or written.
     disk: RwLock<()>,
@@ -132,8 +113,6 @@ pub(super) struct Tree {
     changed_systems: Mutex<HashMap<u64, Arc<OwnedFd>>>,
     /// A changed file had to leave the table, so syncing what is in it isn't enough.
     forgot_changes: AtomicBool,
-    #[cfg(test)]
-    pub(super) gate: super::tests::Gate,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -198,47 +177,17 @@ fn to_io(status: nfsstat3) -> io::Error {
     io::Error::other(status.to_string())
 }
 
-/// A name in a folder, and nothing that leads elsewhere.
-fn check_name(name: &[u8]) -> Res<()> {
-    if name.is_empty() || name == b"." || name == b".." || name.iter().any(|b| b"/\0".contains(b)) {
-        return Err(nfsstat3::NFS3ERR_INVAL);
-    }
-    if name.len() > 255 {
-        return Err(nfsstat3::NFS3ERR_NAMETOOLONG);
-    }
-    Ok(())
-}
-
-impl Tree {
-    pub fn new(folders: Vec<Folder>, worker: &Worker, limits: Limits) -> io::Result<Self> {
-        let export_path = worker.export_path.trim_matches('/');
-        if export_path.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the export path is empty",
-            ));
-        }
+impl Disks {
+    pub fn new(folders: Vec<Folder>, common: Arc<Common>, limits: Limits) -> Self {
         let mut table = Table::new(limits.handles);
         let roots = (0..)
             .zip(&folders)
             .map(|(n, folder)| table.insert_root(n, folder.identity))
             .collect();
-        let me = (
-            rustix::process::geteuid().as_raw(),
-            rustix::process::getegid().as_raw(),
-        );
-        let shifted = |id: u32| worker.id_shift.wrapping_add(id);
-        Ok(Self {
+        Self {
             folders,
             roots,
-            export_path: format!("/{export_path}").into_bytes(),
-            me,
-            job: if worker.image_user {
-                OnceLock::new()
-            } else {
-                (shifted(me.0), shifted(me.1)).into()
-            },
-            id_shift: worker.id_shift,
+            common,
             disk: RwLock::default(),
             table: Mutex::new(table),
             open: Mutex::new(OpenFiles::new(limits.open_files)),
@@ -246,39 +195,16 @@ impl Tree {
             verifiers: Mutex::default(),
             changed_systems: Mutex::default(),
             forgot_changes: AtomicBool::new(false),
-            #[cfg(test)]
-            gate: super::tests::Gate::default(),
-        })
+        }
     }
 
-    /// Who the submitter's files belong to in the job. Container root, until another user is known.
-    fn job(&self) -> (u32, u32) {
-        let root = (self.id_shift, self.id_shift);
-        self.job.get().copied().unwrap_or(root)
-    }
-
-    /// Whether this is the job's user. All processes of a job have the same one, since they have no capabilities and gain no
-    /// privileges. With the image's own user, it is the first one that calls: before the job starts, only root uses its mounts.
-    fn is_job(&self, auth: &auth_unix) -> bool {
-        let in_container = self.id_shift == 0
-            || (self.id_shift..self.id_shift.saturating_add(CONTAINER_IDS)).contains(&auth.uid);
-        let job = match self.job.get() {
-            Some(job) => job,
-            None if in_container => self.job.get_or_init(|| (auth.uid, auth.gid)),
-            None => return false,
-        };
-        job.0 == auth.uid
+    pub fn root(&self, n: usize) -> Handle {
+        self.roots[n]
     }
 
     #[cfg(test)]
     pub fn open_files(&self) -> usize {
         lock(&self.open).len()
-    }
-
-    /// Where tests hold a call, before it has done anything.
-    fn reached(&self, _call: &str) {
-        #[cfg(test)]
-        self.gate.pass(_call);
     }
 
     fn read_disk(&self) -> RwLockReadGuard<'_, ()> {
@@ -365,18 +291,18 @@ impl Tree {
             seconds: time.tv_sec as u32,
             nseconds: time.tv_nsec,
         };
-        let nobody = self.id_shift.wrapping_add(NOBODY);
+        let nobody = self.common.id_shift.wrapping_add(NOBODY);
         fattr3 {
             type_: kind,
             mode: u32::from(stat.stx_mode) & 0o7777,
             nlink: stat.stx_nlink,
-            uid: if stat.stx_uid == self.me.0 {
-                self.job().0
+            uid: if stat.stx_uid == self.common.me.0 {
+                self.common.job().0
             } else {
                 nobody
             },
-            gid: if stat.stx_gid == self.me.1 {
-                self.job().1
+            gid: if stat.stx_gid == self.common.me.1 {
+                self.common.job().1
             } else {
                 nobody
             },
@@ -403,7 +329,7 @@ impl Tree {
         }
     }
 
-    fn get_attributes(&self, handle: Handle) -> Res<fattr3> {
+    pub fn get_attributes(&self, handle: Handle) -> Res<fattr3> {
         let found = self.at(&self.read_disk(), handle)?;
         Ok(self.attributes(found.folder, &found.stat))
     }
@@ -433,7 +359,8 @@ impl Tree {
             match rustix::fs::open(found.path(), flags, Mode::empty()) {
                 Ok(fd) => return Ok(keep(fd)),
                 Err(Errno::ACCESS)
-                    if found.stat.stx_uid == self.me.0 && !self.folder(found.folder).read_only => {}
+                    if found.stat.stx_uid == self.common.me.0
+                        && !self.folder(found.folder).read_only => {}
                 Err(err) => return Err(status(err)),
             }
         }
@@ -495,20 +422,20 @@ impl Tree {
         Ok(found)
     }
 
-    fn set_attributes(&self, handle: Handle, new: &sattr3) -> Res<fattr3> {
+    pub fn set_attributes(&self, handle: Handle, new: &sattr3) -> Res<fattr3> {
         lock(&self.verifiers).remove(&handle);
         {
             let disk = self.read_disk();
             let found = self.changing(&disk, handle)?;
             // To anyone else, the submitter couldn't either.
-            let is_mine = found.stat.stx_uid == self.me.0;
-            if matches!(new.uid, set_uid3::Some(uid) if uid != self.job().0 || !is_mine)
-                || matches!(new.gid, set_gid3::Some(gid) if gid != self.job().1)
+            let is_mine = found.stat.stx_uid == self.common.me.0;
+            if matches!(new.uid, set_uid3::Some(uid) if uid != self.common.job().0 || !is_mine)
+                || matches!(new.gid, set_gid3::Some(gid) if gid != self.common.job().1)
             {
                 return Err(nfsstat3::NFS3ERR_PERM);
             }
-            if matches!(new.gid, set_gid3::Some(_)) && found.stat.stx_gid != self.me.1 {
-                let group = Some(Gid::from_raw(self.me.1));
+            if matches!(new.gid, set_gid3::Some(_)) && found.stat.stx_gid != self.common.me.1 {
+                let group = Some(Gid::from_raw(self.common.me.1));
                 rustix::fs::chownat(&found.fd, "", None, group, AtFlags::EMPTY_PATH)
                     .map_err(status)?;
             }
@@ -630,7 +557,7 @@ impl Tree {
         Ok(())
     }
 
-    fn read_data(&self, handle: Handle, offset: u64, count: u32) -> Res<(Bytes, bool)> {
+    pub fn read_data(&self, handle: Handle, offset: u64, count: u32) -> Res<(Bytes, bool)> {
         let fd = self.data(handle, false)?;
         let mut data = vec![0; count as usize];
         let mut length = 0;
@@ -647,7 +574,7 @@ impl Tree {
         Ok((data.into(), offset + length as u64 >= size))
     }
 
-    fn write_data(&self, handle: Handle, offset: u64, data: &[u8]) -> Res<fattr3> {
+    pub fn write_data(&self, handle: Handle, offset: u64, data: &[u8]) -> Res<fattr3> {
         let folder = lock(&self.table)
             .folder(handle)
             .ok_or(nfsstat3::NFS3ERR_STALE)?;
@@ -655,7 +582,7 @@ impl Tree {
         let fd = self.data(handle, true)?;
         let dev = identity(&stat(&fd).map_err(status)?).dev;
         self.will_change(&self.read_disk(), handle, dev, Some(&fd));
-        self.reached("write");
+        self.common.reached("write");
         let mut length = 0;
         while length < data.len() {
             match rustix::io::pwrite(&fd, &data[length..], offset + length as u64) {
@@ -726,7 +653,7 @@ impl Tree {
         }
     }
 
-    fn list(&self, dir: Handle, cookie: u64, with_handles: bool) -> Res<Listing<'_>> {
+    pub fn list(&self, dir: Handle, cookie: u64, with_handles: bool) -> Res<Listing<'_>> {
         let found = self.at(&self.read_disk(), dir)?;
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let fd = rustix::fs::open(found.path(), flags, Mode::empty()).map_err(status)?;
@@ -747,8 +674,8 @@ impl Tree {
 }
 
 /// A folder that is being listed. Cookies are the file system's own positions, so they stay valid while it changes.
-struct Listing<'a> {
-    tree: &'a Tree,
+pub(super) struct Listing<'a> {
+    tree: &'a Disks,
     dir: Handle,
     folder: u16,
     own_id: u64,
@@ -777,7 +704,7 @@ impl Listing<'_> {
         Ok(())
     }
 
-    fn next_entry(&mut self) -> Res<Option<DirEntryPlus<Handle>>> {
+    pub fn next_entry(&mut self) -> Res<Option<DirEntryPlus<Handle>>> {
         loop {
             if self.entries.is_empty() {
                 self.fill()?;
@@ -809,69 +736,21 @@ impl Listing<'_> {
     }
 }
 
-impl ReadDirPlusIterator<Handle> for Listing<'_> {
-    async fn next(&mut self) -> NextResult<DirEntryPlus<Handle>> {
-        match self.next_entry() {
-            Ok(Some(entry)) => NextResult::Ok(entry),
-            Ok(None) => NextResult::Eof,
-            Err(err) => NextResult::Err(err),
-        }
-    }
-}
-
-/// The server runs each call on a thread that may block, so these do.
-impl NfsReadFileSystem for Tree {
-    type Handle = Handle;
-
-    fn mount(&self, path: &[u8]) -> Option<Handle> {
-        let n = path.strip_prefix(&*self.export_path)?.strip_prefix(b"/")?;
-        let is_asked_for = |i: &usize| i.to_string().as_bytes() == n;
-        (0..self.roots.len())
-            .find(is_asked_for)
-            .map(|i| self.roots[i])
-    }
-
-    /// The job's user, container root (the keeper), and the worker's own kernel, as root or without a user.
-    fn authorize(&self, auth: Option<&auth_unix>) -> bool {
-        auth.is_none_or(|auth| [0, self.id_shift].contains(&auth.uid) || self.is_job(auth))
-    }
-
-    async fn lookup(&self, dir: &Handle, name: &filename3<'_>) -> Res<Handle> {
-        match &*name.0 {
-            b"." => Ok(*dir),
+/// The calls, each on a thread that may block.
+impl Disks {
+    pub fn lookup(&self, dir: Handle, name: &[u8]) -> Res<Handle> {
+        match name {
+            b"." => Ok(dir),
             // Of a folder's root, that is the root itself.
-            b".." => lock(&self.table)
-                .parent(*dir)
-                .ok_or(nfsstat3::NFS3ERR_STALE),
-            name => Ok(self.look_up(*dir, name)?.0),
+            b".." => lock(&self.table).parent(dir).ok_or(nfsstat3::NFS3ERR_STALE),
+            name => Ok(self.look_up(dir, name)?.0),
         }
     }
 
-    async fn getattr(&self, handle: &Handle) -> Res<fattr3> {
-        self.get_attributes(*handle)
-    }
-
-    async fn read(&self, handle: &Handle, offset: u64, count: u32) -> Res<(Bytes, bool)> {
-        self.read_data(*handle, offset, count)
-    }
-
-    async fn readdir(&self, dir: &Handle, cookie: u64) -> Res<impl ReadDirIterator> {
-        self.list(*dir, cookie, false)
-            .map(ReadDirPlusToReadDir::new)
-    }
-
-    async fn readdirplus(
-        &self,
-        dir: &Handle,
-        cookie: u64,
-    ) -> Res<impl ReadDirPlusIterator<Handle>> {
-        self.list(*dir, cookie, true)
-    }
-
-    async fn access(&self, handle: &Handle, wanted: u32) -> Res<u32> {
+    pub fn access(&self, handle: Handle, wanted: u32) -> Res<u32> {
         // The mode counts here, so not while it is changed for a moment.
-        let found = self.at(&self.read_disk(), *handle)?;
-        let _disk = self.read_disk();
+        let disk = self.read_disk();
+        let found = self.at(&disk, handle)?;
         let (path, read_only) = (found.path(), self.folder(found.folder).read_only);
         let mut granted = 0;
         for (bits, access) in [
@@ -892,8 +771,8 @@ impl NfsReadFileSystem for Tree {
         Ok(granted & wanted)
     }
 
-    async fn space(&self, handle: &Handle) -> Res<Space> {
-        let found = self.at(&self.read_disk(), *handle)?;
+    pub fn space(&self, handle: Handle) -> Res<Space> {
+        let found = self.at(&self.read_disk(), handle)?;
         let stat = rustix::fs::fstatvfs(&found.fd).map_err(status)?;
         Ok(Space {
             total_bytes: stat.f_blocks.saturating_mul(stat.f_frsize),
@@ -905,62 +784,40 @@ impl NfsReadFileSystem for Tree {
         })
     }
 
-    async fn readlink(&self, handle: &Handle) -> Res<nfspath3<'_>> {
-        let found = self.at(&self.read_disk(), *handle)?;
+    pub fn readlink(&self, handle: Handle) -> Res<Vec<u8>> {
+        let found = self.at(&self.read_disk(), handle)?;
         if found.kind() != FileType::Symlink {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
         let target = rustix::fs::readlinkat(&found.fd, "", Vec::new()).map_err(status)?;
-        Ok(nfspath3::from(target.into_bytes()))
+        Ok(target.into_bytes())
     }
-}
 
-impl NfsFileSystem for Tree {
-    fn check_writable(&self, handle: &Handle) -> Res<()> {
-        let folder = lock(&self.table).folder(*handle);
+    pub fn check_writable(&self, handle: Handle) -> Res<()> {
+        let folder = lock(&self.table).folder(handle);
         self.check_folder_writable(folder.ok_or(nfsstat3::NFS3ERR_STALE)?)
     }
 
-    async fn setattr(&self, handle: &Handle, new: sattr3) -> Res<fattr3> {
-        self.reached("setattr");
-        self.set_attributes(*handle, &new)
-    }
-
-    async fn write(
+    pub fn create(
         &self,
-        handle: &Handle,
-        offset: u64,
-        data: Bytes,
-        _: stable_how,
-    ) -> Res<(fattr3, stable_how)> {
-        // As safe as a local write. It goes to the disk at the end of the job, and this spares a COMMIT for each file.
-        Ok((
-            self.write_data(*handle, offset, &data)?,
-            stable_how::FILE_SYNC,
-        ))
-    }
-
-    async fn create(
-        &self,
-        dir: &Handle,
-        name: &filename3<'_>,
-        new: sattr3,
+        dir: Handle,
+        name: &[u8],
+        new: &sattr3,
         guarded: bool,
     ) -> Res<(Handle, fattr3)> {
-        self.reached("create");
-        if let Some(handle) = self.make(*dir, &name.0, None)? {
-            return Ok((handle, self.set_attributes(handle, &new)?));
+        if let Some(handle) = self.make(dir, name, None)? {
+            return Ok((handle, self.set_attributes(handle, new)?));
         }
-        let (handle, stat) = self.look_up(*dir, &name.0)?;
+        let (handle, stat) = self.look_up(dir, name)?;
         if guarded || FileType::from_raw_mode(stat.stx_mode.into()) != FileType::RegularFile {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
-        let attributes = match new.size {
+        let attributes = match &new.size {
             set_size3::None => self.get_attributes(handle)?,
             size => self.set_attributes(
                 handle,
                 &sattr3 {
-                    size,
+                    size: *size,
                     ..sattr3::default()
                 },
             )?,
@@ -968,17 +825,11 @@ impl NfsFileSystem for Tree {
         Ok((handle, attributes))
     }
 
-    async fn create_exclusive(
-        &self,
-        dir: &Handle,
-        name: &filename3<'_>,
-        verifier: createverf3,
-    ) -> Res<Handle> {
-        self.reached("create");
-        if let Some(handle) = self.make(*dir, &name.0, Some(verifier))? {
+    pub fn create_exclusive(&self, dir: Handle, name: &[u8], verifier: createverf3) -> Res<Handle> {
+        if let Some(handle) = self.make(dir, name, Some(verifier))? {
             return Ok(handle);
         }
-        let (handle, _) = self.look_up(*dir, &name.0)?;
+        let (handle, _) = self.look_up(dir, name)?;
         if lock(&self.verifiers).get(&handle) == Some(&verifier) {
             Ok(handle)
         } else {
@@ -986,63 +837,37 @@ impl NfsFileSystem for Tree {
         }
     }
 
-    async fn mkdir(
-        &self,
-        dir: &Handle,
-        name: &filename3<'_>,
-        new: sattr3,
-    ) -> Res<(Handle, fattr3)> {
-        self.reached("mkdir");
-        check_name(&name.0)?;
+    pub fn mkdir(&self, dir: Handle, name: &[u8], new: &sattr3) -> Res<(Handle, fattr3)> {
+        check_name(name)?;
         {
             let disk = self.read_disk();
-            let found = self.changing(&disk, *dir)?;
-            rustix::fs::mkdirat(&found.fd, &*name.0, Mode::RWXU).map_err(status)?;
+            let found = self.changing(&disk, dir)?;
+            rustix::fs::mkdirat(&found.fd, name, Mode::RWXU).map_err(status)?;
         }
-        let (handle, _) = self.look_up(*dir, &name.0)?;
-        Ok((handle, self.set_attributes(handle, &new)?))
+        let (handle, _) = self.look_up(dir, name)?;
+        Ok((handle, self.set_attributes(handle, new)?))
     }
 
-    async fn remove(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
-        self.reached("remove");
-        self.remove_name(*dir, &name.0, AtFlags::empty())
+    pub fn remove(&self, dir: Handle, name: &[u8], is_rmdir: bool) -> Res<()> {
+        let flags = if is_rmdir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        self.remove_name(dir, name, flags)
     }
 
-    async fn rmdir(&self, dir: &Handle, name: &filename3<'_>) -> Res<()> {
-        self.reached("rmdir");
-        self.remove_name(*dir, &name.0, AtFlags::REMOVEDIR)
+    pub fn rename(&self, from: (Handle, &[u8]), to: (Handle, &[u8])) -> Res<()> {
+        self.rename_name(from, to)
     }
 
-    async fn rename<'a>(
-        &self,
-        from: &Handle,
-        from_name: &filename3<'a>,
-        to: &Handle,
-        to_name: &filename3<'a>,
-    ) -> Res<()> {
-        self.reached("rename");
-        self.rename_name((*from, &from_name.0), (*to, &to_name.0))
-    }
-
-    async fn symlink<'a>(
-        &self,
-        dir: &Handle,
-        name: &filename3<'a>,
-        target: &nfspath3<'a>,
-        _: &sattr3,
-    ) -> Res<(Handle, fattr3)> {
-        self.reached("symlink");
-        check_name(&name.0)?;
+    pub fn symlink(&self, dir: Handle, name: &[u8], target: &[u8]) -> Res<(Handle, fattr3)> {
+        check_name(name)?;
         let disk = self.read_disk();
-        let found = self.changing(&disk, *dir)?;
-        rustix::fs::symlinkat(&*target.0, &found.fd, &*name.0).map_err(status)?;
-        let stat = stat_at(&found.fd, &name.0, AtFlags::empty()).map_err(status)?;
-        let handle = self.handle(*dir, &name.0, &stat)?;
+        let found = self.changing(&disk, dir)?;
+        rustix::fs::symlinkat(target, &found.fd, name).map_err(status)?;
+        let stat = stat_at(&found.fd, name, AtFlags::empty()).map_err(status)?;
+        let handle = self.handle(dir, name, &stat)?;
         Ok((handle, self.attributes(found.folder, &stat)))
-    }
-
-    /// Nothing to do: the writes were answered as written.
-    async fn commit(&self, handle: &Handle, _: u64, _: u32) -> Res<()> {
-        self.get_attributes(*handle).map(drop)
     }
 }

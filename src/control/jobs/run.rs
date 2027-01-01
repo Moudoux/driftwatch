@@ -558,7 +558,7 @@ impl Link {
         let port =
             port.ok_or_else(|| (Part::Machine, "every port of its agent is in use".into()))?;
         let here = |e: String| (Part::Driftwatch, e);
-        test.make_files(&self.app.jobs.shm).await.map_err(here)?;
+        test.make_files().await.map_err(here)?;
         let now = crate::control::db::now();
         let mut ports = self.app.jobs.tested_ports.lock().unwrap();
         ports.insert((self.machine.clone(), port), now);
