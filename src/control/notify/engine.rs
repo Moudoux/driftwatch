@@ -10,6 +10,10 @@
 //!   about a container once, until it has run (healthily) for
 //!   [`STABLE_SECS`] again. Stopping and starting with a machine that is
 //!   turned off and on from here is no news.
+//! - **Reboots**: a machine that booted since the last poll took its
+//!   containers down with it, which each container rule tells once for all
+//!   of them. One that fails after the boot, or isn't back
+//!   [`BOOT_SECS`] later, is told on its own.
 //! - **Updates**: a container recreated with another image, compared with
 //!   what [`Images`] stored, so also one made while this server was down.
 //! - **Log lines** are followed only for running containers that an enabled
@@ -46,6 +50,8 @@ use crate::model::{ContainerInfo, LogEvent, StreamKind};
 /// again, so a restart loop doesn't say "running again" between crashes.
 const STABLE_SECS: u64 = 60;
 const MAX_LINE: usize = 2000;
+/// How long containers have to start after their machine rebooted.
+const BOOT_SECS: i64 = 120;
 
 /// How long a match waits for the polls to show an upgrade.
 const HOLD_SECS: i64 = 90;
@@ -87,6 +93,12 @@ impl Snap {
 
     fn well(&self) -> bool {
         self.state == "running" && !self.unhealthy && self.uptime.unwrap_or(0) >= STABLE_SECS
+    }
+
+    /// Was running when its machine rebooted, and hasn't been seen up since:
+    /// without an uptime, a shorter one is no restart.
+    fn before_boot(&self) -> bool {
+        self.state == "running" && self.uptime.is_none()
     }
 }
 
@@ -136,6 +148,26 @@ fn container_event(kind: &Kind, prev: &Snap, now: &Snap) -> Option<ContainerEven
     None
 }
 
+/// Whether a container rule would have told about a container that went down
+/// with its machine.
+fn tells_of_reboot(
+    rule: &Rule,
+    before: &HashMap<String, Snap>,
+    containers: &[ContainerInfo],
+) -> bool {
+    containers
+        .iter()
+        .filter(|c| rule.covers_container(&c.name))
+        .any(|c| {
+            before.get(&c.name).is_some_and(|p| {
+                matches!(
+                    container_event(&rule.spec.kind, p, &Snap::of(c)),
+                    Some(ContainerEvent::Stopped(_) | ContainerEvent::Restarting(_))
+                )
+            })
+        })
+}
+
 struct MachineState {
     machine: Arc<Machine>,
     online: bool,
@@ -151,6 +183,8 @@ struct MachineState {
     listed: Vec<ContainerInfo>,
     /// When a poll last reached it.
     seen: i64,
+    /// When it was noticed that it had rebooted.
+    rebooted: i64,
     /// The id behind each name and when it was last listed. Kept a while
     /// after it is gone, for a poll between the old container and the new.
     ids: HashMap<String, (String, i64)>,
@@ -337,6 +371,7 @@ impl Engine {
                 containers: HashMap::new(),
                 listed: Vec::new(),
                 seen: 0,
+                rebooted: 0,
                 ids: HashMap::new(),
                 upgrades: Vec::new(),
             });
@@ -345,7 +380,9 @@ impl Engine {
         let name = o.machine.name.clone();
         let mut out = Vec::new();
 
+        let rebooted = o.online && st.seen > 0 && o.booted_at.is_some_and(|t| t > st.seen);
         if o.online {
+            let told_offline = !st.alerted.is_empty();
             if let Some(since) = st.offline_since.take() {
                 for rule_id in std::mem::take(&mut st.alerted) {
                     let Some(rule) = cur.rule(rule_id) else {
@@ -358,8 +395,9 @@ impl Engine {
                             rule_id: Some(rule.id),
                             title: format!("{name} is back online"),
                             body: format!(
-                                "Driftwatch can reach it again, after {}.",
-                                duration(now - since)
+                                "Driftwatch can reach it again, after {}.{}",
+                                duration(now - since),
+                                if rebooted { " It was restarted." } else { "" }
                             ),
                             priority: rule.spec.priority.min(2),
                             tags: vec!["driftwatch".into(), "machine-online".into()],
@@ -375,6 +413,29 @@ impl Engine {
                 // counts.
                 for c in st.containers.values_mut() {
                     c.state = "off".into();
+                }
+            } else if rebooted {
+                // "Offline" and "back online" said it already.
+                if !told_offline && !o.expected_away {
+                    out.extend(
+                        cur.rules
+                            .iter()
+                            .filter(|r| r.spec.enabled && r.covers_machine(&id))
+                            .filter(|r| tells_of_reboot(r, &st.containers, &o.containers))
+                            .map(|rule| Message {
+                                rule_id: Some(rule.id),
+                                title: format!("{name} was restarted"),
+                                body: "Its containers went down with it. You only hear about those that don't come back or fail again.".into(),
+                                priority: rule.spec.priority,
+                                tags: vec!["driftwatch".into(), "machine-restarted".into()],
+                                url: None,
+                                data: json!({ "kind": "machine_restarted", "machine": id, "rule": rule.spec.name }),
+                            }),
+                    );
+                }
+                st.rebooted = now;
+                for c in st.containers.values_mut() {
+                    c.uptime = None;
                 }
             }
         } else {
@@ -458,6 +519,16 @@ impl Engine {
             for c in &o.containers {
                 let snap = Snap::of(c);
                 let prev = st.containers.get(&c.name);
+                // Not started yet after a reboot: compared again later.
+                if let Some(p) = prev
+                    && p.before_boot()
+                    && p.id == snap.id
+                    && matches!(snap.state.as_str(), "exited" | "dead" | "created")
+                    && now - st.rebooted < BOOT_SECS
+                {
+                    next.insert(c.name.clone(), p.clone());
+                    continue;
+                }
                 for rule in cur.rules.iter().filter(|r| {
                     r.spec.enabled
                         && matches!(r.spec.kind, Kind::Container { .. })
@@ -1016,6 +1087,17 @@ mod tests {
         containers: Vec<ContainerInfo>,
         expected_away: bool,
     ) {
+        observe_booted(e, id, online, containers, expected_away, None).await;
+    }
+
+    async fn observe_booted(
+        e: &mut Engine,
+        id: &str,
+        online: bool,
+        containers: Vec<ContainerInfo>,
+        expected_away: bool,
+        booted_at: Option<i64>,
+    ) {
         let machine = e.app.registry.get(id).await.unwrap();
         e.observed(Observation {
             machine,
@@ -1024,7 +1106,99 @@ mod tests {
             containers,
             host: None,
             expected_away,
+            booted_at,
         });
+    }
+
+    /// A reboot between two polls is told once, not for each container. What
+    /// fails after it still counts.
+    #[tokio::test]
+    async fn containers_of_a_machine_that_reboots() {
+        let (t, inbox) = connected(&[rule(container(true), None, None)]).await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        let up = |n: &str, status: &str| info(n, "running", status);
+        let names = ["web", "db", "late", "gone"];
+        let before = || names.map(|n| up(n, "Up 2 hours")).to_vec();
+        observe(&mut e, "pi", true, before()).await;
+        // As if that poll was a minute ago, and the boot after it.
+        e.machines.get_mut("pi").unwrap().seen -= 60;
+        let down = |n: &str| info(n, "exited", "Exited (255) 1 minute ago");
+        let booting = || {
+            vec![
+                up("web", "Up 5 seconds"),
+                up("db", "Up 5 seconds"),
+                down("late"),
+                down("gone"),
+            ]
+        };
+        let booted = Some(now() - 20);
+        observe_booted(&mut e, "pi", true, booting(), false, booted).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "Raspberry Pi was restarted");
+        assert_eq!(got[0].1["data"]["kind"], "machine_restarted");
+        assert_eq!(got[0].1["url"], "http://localhost:8080/#/m/pi");
+
+        // The same boot again, and a container that took longer.
+        observe_booted(&mut e, "pi", true, booting(), false, booted).await;
+        let started = |web: &str| {
+            vec![
+                up("web", web),
+                up("db", "Up About a minute"),
+                up("late", "Up 5 seconds"),
+                down("gone"),
+            ]
+        };
+        observe(&mut e, "pi", true, started("Up About a minute")).await;
+        assert!(inbox.quiet().await);
+
+        // A restart after the boot is the container's own.
+        observe_booted(&mut e, "pi", true, started("Up 2 seconds"), false, booted).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "web is restarting on Raspberry Pi");
+
+        // One that never came back.
+        e.machines.get_mut("pi").unwrap().rebooted -= BOOT_SECS;
+        observe(&mut e, "pi", true, started("Up 5 seconds")).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "gone stopped on Raspberry Pi");
+    }
+
+    /// Away for long enough to be told, a reboot adds no message of its own.
+    /// Nor does one that was asked for here.
+    #[tokio::test]
+    async fn reboots_that_were_told_or_asked_for() {
+        let offline = Kind::MachineOffline {
+            after_secs: 0,
+            recovery: true,
+        };
+        let rules = [
+            rule(offline, Some(&["pi"]), None),
+            rule(container(true), None, None),
+        ];
+        let (t, inbox) = connected(&rules).await;
+        let (mut e, _hits) = Engine::new(t.app.clone());
+        for id in ["pi", "nas"] {
+            observe(&mut e, id, true, vec![info("web", "running", "Up 2 hours")]).await;
+            e.machines.get_mut(id).unwrap().seen -= 60;
+        }
+        let back = || vec![info("web", "running", "Up 5 seconds")];
+        let booted = Some(now() - 20);
+
+        observe(&mut e, "pi", false, vec![]).await;
+        assert_eq!(inbox.wait(1).await[0].1["title"], "Raspberry Pi is offline");
+        observe_booted(&mut e, "pi", true, back(), false, booted).await;
+        let got = inbox.wait(1).await;
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].1["title"], "Raspberry Pi is back online");
+        let body = got[0].1["body"].as_str().unwrap();
+        assert!(body.ends_with("It was restarted."), "{body}");
+
+        observe_as(&mut e, "nas", false, vec![], true).await;
+        observe_booted(&mut e, "nas", true, back(), false, booted).await;
+        assert!(inbox.quiet().await);
     }
 
     #[tokio::test]

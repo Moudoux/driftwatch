@@ -23,6 +23,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::db::{AgentRow, now};
+use super::notify::rules::uptime_secs;
 use super::power::{Phase, PowerView};
 use super::usage::{self, MachineStats};
 use crate::agent::{HEARTBEAT, RANGE_BUDGET};
@@ -49,6 +50,7 @@ const SIZES_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_HOST_BODY: usize = 2 << 20;
 const HOST_TIMEOUT: Duration = Duration::from_secs(10);
 const PRESENCE_TIMEOUT: Duration = Duration::from_secs(6);
+const BOOT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct AgentClient {
     pub id: String,
@@ -432,6 +434,14 @@ impl Machine {
         }
     }
 
+    /// When it booted, by this server's clock, which its own may differ from.
+    async fn booted_at(&self) -> Option<i64> {
+        let sample = tokio::time::timeout(BOOT_TIMEOUT, self.host_sample()).await;
+        let sample = sample.ok()?.ok()?;
+        let up = sample.at.div_euclid(1_000_000) - sample.host.booted_at?;
+        Some(now() - up)
+    }
+
     async fn sizes(&self) -> Result<ContainerSizes> {
         match &self.target {
             Target::Local(d) => d.sizes().await,
@@ -536,6 +546,18 @@ impl Machine {
     }
 }
 
+/// Whether a container went down since the last poll, which a reboot of the
+/// machine would explain.
+fn any_went_down(before: &[ContainerInfo], after: &[ContainerInfo]) -> bool {
+    before.iter().filter(|b| b.state == "running").any(|b| {
+        after.iter().any(|a| {
+            a.id == b.id
+                && (a.state != "running"
+                    || matches!((uptime_secs(&b.status), uptime_secs(&a.status)), (Some(b), Some(a)) if a < b))
+        })
+    })
+}
+
 /// The outcome of one poll of a machine, for the notifications.
 pub struct Observation {
     pub machine: Arc<Machine>,
@@ -547,6 +569,9 @@ pub struct Observation {
     pub host: Option<HostObservation>,
     /// Turned on or off from here, so it is expected to be away.
     pub expected_away: bool,
+    /// When it booted, by this server's clock. Only asked for when a
+    /// container went down since the last poll.
+    pub booted_at: Option<i64>,
 }
 
 /// An attempt to read a machine's host state.
@@ -900,6 +925,16 @@ impl Registry {
                 away.remove(&m.id);
             }
         }
+        let went_down = match &result {
+            Ok((_, containers)) => {
+                let status = self.status.read().await;
+                status
+                    .get(&m.id)
+                    .is_some_and(|s| any_went_down(&s.containers, containers))
+            }
+            Err(_) => false,
+        };
+        let booted_at = if went_down { m.booted_at().await } else { None };
         let mut status = self.status.write().await;
         let entry = status.entry(m.id.clone()).or_default();
         (entry.stats, entry.stats_error) = match stats {
@@ -947,6 +982,7 @@ impl Registry {
                 },
                 host: entry.online.then_some(host),
                 expected_away,
+                booted_at,
             });
         }
     }
@@ -973,5 +1009,46 @@ impl Registry {
                 _ = self.wake.notified() => {},
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn container(id: &str, state: &str, status: &str) -> ContainerInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "image": "img", "state": state, "status": status, "created": 0,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn containers_that_went_down() {
+        let one = |state, status| vec![container("a", state, status)];
+        let up = one("running", "Up 2 hours");
+        assert!(!any_went_down(&[], &up), "the first poll");
+        assert!(!any_went_down(&up, &up));
+        assert!(!any_went_down(&up, &one("running", "Up 3 hours")));
+        assert!(any_went_down(&up, &one("running", "Up 5 seconds")));
+        assert!(any_went_down(
+            &up,
+            &one("exited", "Exited (255) 1 minute ago")
+        ));
+        assert!(!any_went_down(&up, &[]), "removed");
+        assert!(!any_went_down(
+            &up,
+            &[container("b", "running", "Up 1 second")]
+        ));
+        let down = one("exited", "Exited (0) 2 hours ago");
+        assert!(!any_went_down(&down, &down));
+    }
+
+    #[tokio::test]
+    async fn boot_time_of_the_local_machine() {
+        let docker = Docker::new("unix:///nonexistent/docker.sock");
+        let m = Machine::local("here".into(), docker, None);
+        let own = crate::host::booted_at().unwrap();
+        assert!((m.booted_at().await.unwrap() - own).abs() <= 2);
     }
 }

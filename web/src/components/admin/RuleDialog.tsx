@@ -384,7 +384,7 @@ function ContainerConditions({ k, onChange }: { k: KindOf<"container">; onChange
           checked={k.restarting}
           onChange={(restarting) => onChange({ ...k, restarting })}
           label="It restarts"
-          hint="Docker is restarting it, or it restarted since the last check."
+          hint="Docker is restarting it, or it restarted since the last check. If the whole machine rebooted, you get one notification for all its containers."
         />
         <Checkbox
           checked={k.unhealthy}
