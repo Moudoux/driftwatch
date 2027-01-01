@@ -1,0 +1,22 @@
+#cloud-config
+# The worker's settings: rootful Docker 29.10.2, container ids from 200000. Root is only for the lab's own key.
+disable_root: false
+users:
+  - name: root
+    ssh_authorized_keys: ["@KEY@"]
+  - name: submitter
+    uid: 1000
+    shell: /bin/bash
+write_files:
+  - path: /etc/docker/daemon.json
+    content: |
+      {"dns": ["1.1.1.1", "1.0.0.1"], "live-restore": true, "log-driver": "local", "no-new-privileges": true, "userns-remap": "containers"}
+runcmd:
+  - useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin containers
+  - sh -c 'sed -i /^containers:/d /etc/subuid /etc/subgid; echo containers:200000:65536 | tee -a /etc/subuid /etc/subgid'
+  - curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  - sh -c 'echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable" > /etc/apt/sources.list.d/docker.list'
+  - apt-get update
+  - sh -c 'v=$(apt-cache madison docker-ce | grep -o "5:29\.10\.2-[^ ]*" | head -1); apt-get install -y docker-ce=$v docker-ce-cli=$v containerd.io jq strace openssl curl'
+  - docker pull debian:13-slim
+  - touch /root/ready

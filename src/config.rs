@@ -1,9 +1,11 @@
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::jobs::PortRange;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -12,7 +14,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     about = "Live Docker logs from every machine, over Tailscale and mutual TLS"
 )]
 pub struct Cli {
-    /// Run as a log agent or as the control server.
+    /// Run as a log agent, as the control server, or as the process that
+    /// starts job containers for the agent next to it.
     #[arg(
         long,
         env = "DRIFTWATCH_MODE",
@@ -43,6 +46,7 @@ pub struct Cli {
 pub enum Mode {
     Agent,
     Control,
+    DockerJobs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -58,6 +62,15 @@ pub enum Command {
     },
     /// Exit 0 if the server port accepts connections (used by the image HEALTHCHECK).
     Healthcheck,
+    /// Inside the container next to a job: watches over its mounts. Started by
+    /// docker-jobs.
+    #[command(hide = true)]
+    Keeper {
+        #[arg(long)]
+        mounts: usize,
+        #[arg(long)]
+        scratch: usize,
+    },
     /// Print the version.
     Version,
 }
@@ -114,6 +127,39 @@ pub struct AgentConfig {
         global = true
     )]
     pub docker: String,
+
+    /// The Unix socket between docker-jobs, which creates it, and the agent.
+    /// Unset: the agent can't run jobs.
+    #[arg(long = "jobs-docker", env = "DRIFTWATCH_JOBS_DOCKER", global = true)]
+    pub jobs_docker: Option<PathBuf>,
+
+    /// The agent's fixed IPv4 address on its own Docker network, where jobs
+    /// mount their files from. The same for the agent and docker-jobs.
+    #[arg(long = "jobs-address", env = "DRIFTWATCH_JOBS_ADDRESS", global = true)]
+    pub jobs_address: Option<Ipv4Addr>,
+
+    /// The agent's ports for these mounts. The same for both.
+    #[arg(
+        long = "jobs-ports",
+        env = "DRIFTWATCH_JOBS_PORTS",
+        default_value = "20490-20505",
+        global = true
+    )]
+    pub jobs_ports: PortRange,
+}
+
+impl AgentConfig {
+    /// The socket, address and ports for jobs, or `None` without a socket.
+    pub fn jobs(&self) -> Result<Option<(PathBuf, Ipv4Addr, PortRange)>> {
+        let socket = self.jobs_docker.as_ref();
+        let Some(socket) = socket.filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(None);
+        };
+        let address = self.jobs_address.filter(|a| !a.is_unspecified()).context(
+            "DRIFTWATCH_JOBS_DOCKER needs DRIFTWATCH_JOBS_ADDRESS, the agent's own fixed address",
+        )?;
+        Ok(Some((socket.clone(), address, self.jobs_ports)))
+    }
 }
 
 #[derive(Args, Debug, Clone)]

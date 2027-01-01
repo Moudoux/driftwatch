@@ -184,6 +184,16 @@ pub fn web_client_config(extra_ca_pem: Option<&str>) -> Result<Arc<rustls::Clien
     Ok(Arc::new(cfg))
 }
 
+/// TLS config for HTTPS to a server whose certificate comes from one private CA. No other is trusted.
+pub fn private_client_config(ca_pem: &str) -> Result<Arc<rustls::ClientConfig>> {
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots(ca_pem)?)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// TLS config the control server uses to connect to agents.
 pub fn client_config(
     ca_pem: &str,

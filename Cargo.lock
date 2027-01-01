@@ -768,6 +768,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
+ "driftwatch-proto",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -810,6 +811,19 @@ dependencies = [
  "rustix",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "driftwatch-lab"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "driftwatch-client",
+ "getrandom 0.4.4",
+ "rustix",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

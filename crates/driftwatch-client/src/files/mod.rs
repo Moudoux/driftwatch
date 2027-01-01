@@ -95,6 +95,15 @@ impl OpenFiles {
         self.serve_within(worker, Limits::default())
     }
 
+    /// With another number of stored answers. With 0, a repeated call runs again: tests have to show what that breaks.
+    pub fn serve_keeping(self, worker: &Worker, answers: usize) -> io::Result<FileServer> {
+        let limits = Limits {
+            answers,
+            ..Limits::default()
+        };
+        self.serve_within(worker, limits)
+    }
+
     fn serve_within(self, worker: &Worker, limits: Limits) -> io::Result<FileServer> {
         let tree = Arc::new(Tree::new(self.0, worker, limits)?);
         Ok(FileServer {

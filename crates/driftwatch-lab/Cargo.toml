@@ -1,0 +1,18 @@
+[package]
+name = "driftwatch-lab"
+version = "0.1.0"
+edition = "2024"
+description = "Test programs for jobs: a stand-in for Driftwatch that cuts streams, a submitter, and what the test jobs do"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://github.com/Moudoux/driftwatch"
+publish = false
+
+[dependencies]
+anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
+driftwatch-client = { path = "../driftwatch-client" }
+getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "mm"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

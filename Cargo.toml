@@ -20,6 +20,7 @@ axum = { version = "0.8.9", default-features = false, features = ["tokio", "http
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 clap = { version = "4.6.10", default-features = false, features = ["std", "color", "help", "usage", "error-context", "suggestions", "derive", "env"] }
+driftwatch-proto = { path = "crates/driftwatch-proto" }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1", "server"] }

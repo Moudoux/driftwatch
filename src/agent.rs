@@ -26,7 +26,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::{AgentConfig, decode_pem, read_secret};
 use crate::docker::{self, Docker};
 use crate::model::{LogEvent, RangeParams, RangeQuery, valid_container_ref};
-use crate::{hostwatch, pki};
+use crate::{hostwatch, jobs, pki};
 
 /// How often an idle log stream sends a keep-alive event.
 pub const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -56,7 +56,8 @@ pub async fn run(cfg: AgentConfig, host_state: Option<PathBuf>) -> Result<()> {
         Err(e) => tracing::warn!("Docker is not reachable yet: {e:#}"),
     }
 
-    let app = Router::new()
+    let jobs = cfg.jobs()?;
+    let mut app = Router::new()
         .route("/v1/info", get(info))
         .route("/v1/containers", get(containers))
         .route("/v1/logs", get(logs))
@@ -65,6 +66,14 @@ pub async fn run(cfg: AgentConfig, host_state: Option<PathBuf>) -> Result<()> {
         .route("/v1/sizes", get(sizes))
         .route("/v1/host", get(host))
         .with_state(AgentState { docker, host_state });
+    // Without it there are no such routes, as in an agent from before jobs.
+    if let Some((docker, address, ports)) = jobs {
+        app = app.merge(jobs::agent::routes(jobs::agent::Settings {
+            docker,
+            address,
+            ports,
+        }));
+    }
 
     let listener = TcpListener::bind(cfg.listen)
         .await

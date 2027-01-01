@@ -11,10 +11,11 @@ mod filter;
 mod host;
 mod hostwatch;
 mod http;
+mod jobs;
 mod model;
 mod pki;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use config::{Cli, Command, Mode};
 use tracing_subscriber::EnvFilter;
@@ -49,14 +50,33 @@ async fn run(mut cli: Cli) -> Result<()> {
         Command::Serve => match cli.mode {
             Mode::Agent => agent::run(cli.agent, host_state).await,
             Mode::Control => control::run(cli.control, host_state).await,
+            Mode::DockerJobs => docker_jobs(&cli.agent).await,
         },
         Command::Invite { minutes } => control::invite_cli(cli.control, minutes),
         Command::Healthcheck => healthcheck(&cli).await,
+        Command::Keeper { mounts, scratch } => {
+            std::process::exit(jobs::keeper::run(mounts, scratch).await?)
+        }
         Command::Version => {
             println!("driftwatch {VERSION}");
             Ok(())
         }
     }
+}
+
+async fn docker_jobs(cfg: &config::AgentConfig) -> Result<()> {
+    let (listen, address, ports) = cfg.jobs()?.context("DRIFTWATCH_JOBS_DOCKER is not set")?;
+    if cfg.docker.contains("://") && !cfg.docker.starts_with("unix://") {
+        anyhow::bail!("docker-jobs needs Docker's own socket in DRIFTWATCH_DOCKER");
+    }
+    let docker = cfg.docker.strip_prefix("unix://").unwrap_or(&cfg.docker);
+    jobs::docker_jobs::run(jobs::docker_jobs::Settings {
+        docker: docker.into(),
+        listen,
+        address,
+        ports,
+    })
+    .await
 }
 
 /// Keeps other processes of the same user from attaching to this one or
@@ -80,6 +100,14 @@ async fn healthcheck(cli: &Cli) -> Result<()> {
     let addr = match cli.mode {
         Mode::Agent => cli.agent.listen,
         Mode::Control => cli.control.http_listen,
+        Mode::DockerJobs => {
+            let (socket, ..) = cli
+                .agent
+                .jobs()?
+                .context("DRIFTWATCH_JOBS_DOCKER is not set")?;
+            tokio::net::UnixStream::connect(socket).await?;
+            return Ok(());
+        }
     };
     let target = if addr.ip().is_unspecified() {
         std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), addr.port())

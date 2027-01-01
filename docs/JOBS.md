@@ -1,10 +1,11 @@
 # Jobs: run a container on another machine, with the submitter's own files
 
-Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". The tests left
-open then have passed with four connections per mount. They also found that a late
-write could undo a newer one, which is fixed in the design ("Repeated calls"). Phase 1 has begun: the messages
-(`crates/driftwatch-proto`) and the file server (`crates/driftwatch-client`, on the NFS server in `crates/driftwatch-nfs`) are
-written and tested in memory. Nothing submits or runs a job yet.
+Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". The
+tests left open then have passed with four connections per mount. They also found that a late write could undo a newer
+one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written and tested: the messages
+(`crates/driftwatch-proto`), the file server (`crates/driftwatch-client`, on the NFS server in `crates/driftwatch-nfs`),
+and the worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), which ran real jobs in a
+virtual machine: see "The worker's side". The control server has no part in it yet, so nothing can submit a job.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -114,10 +115,11 @@ defaults" has the details.
 ### From the agent
 
 - Control stays as it is: Driftwatch connects to the agent over mutual TLS. New routes: `GET /v1/jobs` (whether it can
-  run jobs, and its running ones), `POST /v1/jobs/{id}`, `GET /v1/jobs/{id}/events`, `DELETE /v1/jobs/{id}`. An agent
-  that answers 404 to `GET /v1/jobs` can't run jobs.
+  run jobs, and its running ones), `PUT /v1/jobs` (which jobs exist), `POST /v1/jobs/{id}`, `GET /v1/jobs/{id}/events`,
+  `DELETE /v1/jobs/{id}`. "Messages and defaults" has the bodies. An agent that answers 404 to `GET /v1/jobs` can't run jobs.
 - **Data over the LAN**: the agent connects to `https://<LAN address>/api/v1/agent/jobs/{id}/data/{conn}`. Address,
-  server name, CA and a token for this job alone come over the mutual TLS link when the job starts.
+  server name, CA and a token for this job alone come over the mutual TLS link when the job starts. The agent makes up
+  `conn`, a random id for each stream. Driftwatch answers `101` once the submitter's stream is there, or `503` after 10 seconds.
 - **Data over Tailscale**: Driftwatch opens the same stream towards the agent, `GET /v1/jobs/{id}/data/{conn}`.
 
 One TCP connection from the worker's kernel is one data stream end to end. Each mount has four (`nconnect=4`), so that a reverse
@@ -153,7 +155,10 @@ o=addr=<agent>,port=<p>,mountport=<p>,nfsvers=3,proto=tcp,mountproto=tcp,hard,no
 ```
 
 - **`NoCopy` must be set** on the mount. Docker otherwise copies what the image has at that path into an empty volume,
-  which would write the image's files into the submitter's folder.
+  which would write the image's files into the submitter's folder. Scratch folders have it too: the copy would also set the owner
+  and mode of the image's folder, and undo what the keeper did.
+- **No mount or scratch folder inside another one.** Docker would make the inner one's mount point in the outer one, so in the
+  submitter's files. Such a job is refused.
 - `<agent>` is a **fixed** address on the agent's own Docker network, since it is part of the mount: if it changed, a running
   job would hang. The worker's kernel reaches it without a published port **[measured]**.
 - **The agent doesn't share another container's network**, such as that of a Tailscale container. When that one restarts, the
@@ -175,10 +180,10 @@ start**, on its fixed address only:
   kernel's connection and holds it, without reading.
 - **Any other port is dead**: it answers each call with `SYSTEM_ERR`, which becomes an I/O error in the kernel **[source: Linux
   6.12, `net/sunrpc/clnt.c`]**. That only takes the call's id.
-- After a start, the agent holds every connection until the control server has said which jobs exist. It needs no state
-  of its own.
+- After a start, the agent holds every connection until the control server has said which jobs exist (`PUT /v1/jobs`). Until then it
+  starts and removes nothing. It needs no state of its own.
 - Each job gets the port that was unused the longest: the kernel shares its client between mounts with the same address
-  and port.
+  and port. The control server picks it, since only it still knows that after the agent restarts.
 
 ### The keeper
 
@@ -190,6 +195,8 @@ volumes, starts before the job's container and ends after it.
 - It opens each mount before the job starts, and calls `syncfs` on it after the job has ended.
 - It keeps the volumes mounted in between. Docker unmounts a container's volumes when it exits **[source: moby 29.10.2,
   `daemon/start.go`, `Cleanup`]**, and a mount made afterwards wouldn't know about earlier write errors.
+- It exits with 0 only if every mount confirmed its writes, with 3 if one didn't, and with 4 if it was told to stop. So its result is
+  still there when the agent restarts in between.
 
 ### Users
 
@@ -269,20 +276,24 @@ The end of a job, in this order:
 4. The job's port goes dead.
 5. The containers and volumes are removed, and the job is `done`.
 
+The agent does steps 1 and 2 by itself and then reports `ended`. Steps 4 and 5 are its answer to `DELETE /v1/jobs/{id}`, which
+the control server sends after the library has confirmed step 3. Until then the containers stay, so their logs can be read.
+
 The port goes dead before the volumes are removed: Docker deletes a volume's folder with everything in it, which must never
 reach the submitter's files through a mount that is still there.
 
-A job that is `cancelled` or `lost` starts with step 4. Otherwise a killed process can hang while it writes.
+A job that is `cancelled` or `lost` starts with step 4. Otherwise a killed process can hang while it writes. At its `timeout` the
+agent makes the port dead and kills the containers by itself, and they too stay until the `DELETE`.
 
 ## When something breaks
 
 | What | Then |
 |---|---|
-| A data stream breaks | The agent closes the kernel's connection once. The kernel connects again at once, or 3 seconds after its last attempt if that is later. The agent holds that connection until there is a new stream, and the kernel repeats its calls. |
+| A data stream breaks | The agent closes the kernel's connection once. The kernel connects again at once. It only waits, from 3 seconds on, after an attempt that failed. The agent holds that connection until there is a new stream, and the kernel repeats its calls. |
 | Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. |
 | The submitter is away | The job waits on its files. After 2 minutes it is `lost`. The clock starts again when Driftwatch itself restarts. |
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
-| The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, export path and deadline. |
+| The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, its `timeout` and a new token. `timeout` counts from the container's start, which Docker knows, so no deadline is stored. A job whose container wasn't started yet fails with `internal`. |
 | The worker loses power | `failed`, `machineLost`. Never run again by itself: a job may not be repeatable. |
 
 The container isn't paused while it waits. The cgroup freezer can't freeze processes that wait on a dead mount, and they
@@ -303,7 +314,9 @@ Docker's requests itself**:
 - Always: `no-new-privileges`, all capabilities dropped, memory, CPU and pids limits, no host namespaces, devices or bind paths,
   no restart policy, rotating logs.
 - It removes containers together with their anonymous volumes, which an image's `VOLUME` makes.
-- It pulls images, and refuses one for another architecture with a clear reason.
+- It pulls images, and refuses one for another architecture with a clear reason. Docker itself only warns. If a tag can't be
+  pulled but the image is there, the job uses that one and says so in `detail`. A digest that is there isn't pulled.
+- It refuses fields that it doesn't know, since the job would otherwise run differently from what was asked for.
 
 `DRIFTWATCH_JOBS_DOCKER` points the agent at its socket. Without it, an agent can't run jobs, and the switch in the web UI says
 why. Workers need rootful Docker: a rootless one can't mount NFS.
@@ -316,13 +329,15 @@ worker and reach the LAN from there.
 
 Job containers use a Docker network of their own, `driftwatch-jobs`, where containers can't reach each other. The worker's
 firewall refuses what it sends to private, link-local and tailnet addresses, and to the worker itself. `docker-jobs`
-refuses to start jobs if that network doesn't exist. It can't check the firewall.
+refuses to start jobs if that network doesn't exist, isn't a bridge, or lets containers reach each other
+(`com.docker.network.bridge.enable_icc` has to be `false`). It can't check the firewall.
 
 ### Setting up a worker
 
 Once per machine, together with the agent's update:
 
-1. `docker-jobs`, and its socket for the agent.
+1. `docker-jobs`, and its socket for the agent. The socket has mode 0600, so both run as the same user. `docker-jobs` needs the
+   group of Docker's socket, no network, and its default host name, by which it finds the image for the keeper.
 2. A Docker network of its own for the agent, with a fixed address.
 3. The network `driftwatch-jobs` and its firewall rules.
 
@@ -397,7 +412,7 @@ New tables (the schema only grows):
 - `job_keys`: like `mcp_keys`.
 - `job_machines`: machine, accepts jobs, `lan` or `tailscale`, limits, power off afterwards, and whether a job turned it on.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
-  container only), agent port, export path, deadline, and the hashes of the resume and agent tokens. Kept 30 days with the
+  container only), agent port, export path, `timeout`, and the hashes of the resume and agent tokens. Kept 30 days with the
   last 1 MiB of logs.
 
 Environment variables can hold secrets: they stay in the submitter, which sends them when the job starts. Driftwatch
@@ -509,8 +524,8 @@ What was wrong or missing in the design, which is changed since:
    with modes 444 and 000, also without any descriptor cache, and their modes were unchanged.
 2. **`proxy_buffer_size 128k` alone stops nginx from starting**: `proxy_buffers` has to grow with it, for example to `4 128k`.
    So it is two lines.
-3. **The kernel connects again at once**, not after 3 seconds, unless the broken connection was younger than that
-   **[source: Linux 6.12, `xprt_reconnect_delay`]**. The longest stall with frequent cuts was 3.1 s.
+3. **The kernel connects again at once**, not after 3 seconds. The longest stall with frequent cuts was 3.1 s. (This said that a
+   connection younger than 3 seconds is the exception. It isn't: see "The worker's side".)
 4. **`nfs3_server` needs more changes than two**: it grants every `ACCESS` request, reports 1 TiB of free space whatever there is,
    and sends `RMDIR` and `REMOVE` to the same function **[source]**.
 5. **Hard links and FIFOs fail with "Unknown error 524"**, which programs don't know. The library should answer with `EPERM`.
@@ -556,6 +571,38 @@ The worker's agent network reaches the control machine's port 443 over the LAN, 
 One more finding, from the worker: **an agent that shares another container's network loses it when that container restarts**. It
 keeps running and looks healthy, but nothing reaches it until it is restarted as well. For jobs this would also take away the
 fixed address that running mounts depend on.
+
+### The worker's side (phase 1, 2027-01-01)
+
+The same kind of virtual machine, now with the product's agent, keeper, `docker-jobs` and file server. Small programs stand in for
+Driftwatch and the submitter (`scripts/e2e/jobs/`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| Two mounts in one job, one of them read-only, and a scratch folder that the image has too | Holds: ids, modes and owners as under "Users", scratch empty with mode 1777, no capabilities, nothing left afterwards |
+| Late `mmap` writes, and writes that a full disk refused | Holds: all 256 MiB arrived, and the full disk was `writesUnconfirmed` although the program ended with 0 |
+| No false errors while streams are cut | Holds: none in 128 cut streams (all at once) and 25 (single ones). Control, repeats run again: errors in each of the 12 workers |
+| A late write never replaces a newer one | Holds: in two runs with 128 and 125 cuts, each of the 1,000 writes ran once and in order. Control: 30 and 28 ran again, and 22 and 21 of those landed over newer data |
+| 400 files with mode 444 or 000 open at once | Holds, all right |
+| The submitter killed during a large write | Holds: the job waits, and is gone 0.4 s after the `DELETE` |
+| The agent restarted during a job | Holds: all 3 GiB right, compared page by page |
+| The agent down while a job is killed | Holds: gone 3.4 s after the agent knew which jobs exist, nothing left |
+
+- **The kernel connects again at once, also if the broken connection was young.** It waited under 1 ms for connections that had lasted
+  0.25 to 0.67 s, and no call took longer than 50 ms. The back-off of 3 seconds is set when the server closes, but closing the
+  socket clears it again **[source: Linux 6.12, `xs_close`, `xs_connect`]**. It applies while the kernel still holds a socket, as after
+  an attempt that failed.
+- **Speed**, by turns with the prototype behind the same TLS, five runs each, medians. This isn't comparable with the 1,421 and
+  1,440 MB/s above, which were measured without TLS.
+
+| | Product | Prototype |
+|---|---|---|
+| Write 2 GiB | 1,064 MB/s (917 to 1,098) | 1,086 MB/s (1,010 to 1,112) |
+| Write 2,000 files of 4 KiB, one at a time | 2,175/s (1,396 to 2,305) | 2,461/s (2,251 to 2,561) |
+| Read them | 3,944/s (3,610 to 4,092) | 4,634/s (4,367 to 4,821) |
+
+  Small files are 12 to 15% slower. The likely reason is that each call now runs on tokio's pool for blocking work, which lets apps with a
+  single-threaded runtime use the library (not checked). Over a real network the round trip counts for far more.
 
 ### Recommendation
 
@@ -605,9 +652,40 @@ Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`
 `imageArchitecture`, `lanUnreachable`, `mountFailed`, `containerFailed`, `timeout`, `writesUnconfirmed`, `submitterAway`,
 `machineLost`, `keyRevoked`, `internal`.
 
-`docker-jobs`, on its Unix socket: `POST /images/pull`, `PUT /jobs/{id}` (volumes, keeper, container), `POST
-/jobs/{id}/start`, `GET /jobs/{id}/wait`, `POST /jobs/{id}/sync` (the keeper's result), `POST /jobs/{id}/kill`,
-`DELETE /jobs/{id}`, `GET /jobs`.
+### The agent's routes
+
+A job's id is 16 to 64 lowercase letters and digits. A failure is `{"reason": …, "message": …}`. The agent and `docker-jobs`
+refuse unknown fields in what they are sent, so a new field has to be left out while it has its default.
+
+| Request | Body, answer |
+|---|---|
+| `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `jobs` (each with `id`, `port` and the fields of an event) |
+| `PUT /v1/jobs` | `{"jobs": {"<id>": {"port", "timeout", "data"}}}`: every job that exists on this machine. The agent goes on with these from what Docker has, takes the new `data` for those it runs already, and removes all others. Needed while `holding` is true. Answers like `GET` |
+| `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
+| `GET /v1/jobs/{id}/events` | NDJSON. Each line is the whole state, the first one at once: `phase`, `detail`, `startedAt` (Unix microseconds), `exitCode`, `oomKilled`, `reason`, `message`. In between, `{"type": "ping"}` every 15 s. 410 for a job that the agent doesn't have |
+| `DELETE /v1/jobs/{id}` | Port dead, containers killed and removed, then the volumes. 204 when all of it is gone, also if there was nothing. 409 while `holding` |
+
+- `data` is where the job's streams go: `address` (an IP address and port), `serverName`, `ca` (PEM, left out for a public one),
+  `token`.
+- `exportPath` is `/` and 22 to 64 letters, digits, `-` or `_`. The control server makes it up.
+- `phase` is `preparing`, `running`, `finishing`, `ended` or `removing`. `ended` without a `reason` means that the container ended by
+  itself and all writes arrived, whatever its `exitCode` is.
+
+### The routes of `docker-jobs`
+
+On its Unix socket, for the agent only:
+
+| Request | Body, answer |
+|---|---|
+| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
+| `POST /images/pull` | `image`. Answers `imageId` and `note` |
+| `PUT /jobs/{id}` | As `POST /v1/jobs/{id}`, without `timeout` and `data`, with `imageId`. Makes the volumes, the keeper and the container. 409 if something with the job's names exists |
+| `POST /jobs/{id}/start` | |
+| `GET /jobs/{id}/wait` | Answers when the container has ended |
+| `POST /jobs/{id}/sync` | `confirmed` and `message`: the keeper's result |
+| `POST /jobs/{id}/kill`, `DELETE /jobs/{id}` | |
+
+### Defaults
 
 | Default | Value |
 |---|---|
@@ -618,6 +696,10 @@ Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`
 | Ports of an agent | 16, from 20490 |
 | Network | Internet |
 | Submitter runs as root | The job is container root, without capabilities |
+| Mounts, scratch folders | At most 32 each |
+
+The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOBS_DOCKER` (the socket of `docker-jobs`),
+`DRIFTWATCH_JOBS_ADDRESS` (the agent's fixed address) and `DRIFTWATCH_JOBS_PORTS` (`20490-20505`).
 
 ## Open questions
 

@@ -628,7 +628,7 @@ fn to_event(id: &str, kind: StreamKind, raw: &[u8]) -> LogEvent {
     }
 }
 
-fn parse_ts(b: &[u8]) -> Option<i64> {
+pub fn parse_ts(b: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(b).ok()?;
     let t = time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
     Some((t.unix_timestamp_nanos() / 1000) as i64)
@@ -641,7 +641,7 @@ pub fn now_micros() -> i64 {
 /// Turns Docker's log byte stream into lines. Non-TTY containers use the
 /// multiplexed format: an 8 byte header `[stream, 0, 0, 0, len(u32 BE)]`
 /// followed by `len` bytes of payload.
-struct Decoder {
+pub struct Decoder {
     tty: bool,
     pending: Vec<u8>,
     out: Vec<u8>,
@@ -649,7 +649,7 @@ struct Decoder {
 }
 
 impl Decoder {
-    fn new(tty: bool) -> Self {
+    pub fn new(tty: bool) -> Self {
         Decoder {
             tty,
             pending: Vec::new(),
@@ -658,7 +658,7 @@ impl Decoder {
         }
     }
 
-    fn push(&mut self, data: &Bytes) -> Vec<(StreamKind, Vec<u8>)> {
+    pub fn push(&mut self, data: &Bytes) -> Vec<(StreamKind, Vec<u8>)> {
         let mut lines = Vec::new();
         if self.tty {
             split_lines(&mut self.out, data, StreamKind::Stdout, &mut lines);
@@ -684,7 +684,7 @@ impl Decoder {
         lines
     }
 
-    fn finish(&mut self) -> Vec<(StreamKind, Vec<u8>)> {
+    pub fn finish(&mut self) -> Vec<(StreamKind, Vec<u8>)> {
         let mut lines = Vec::new();
         if !self.out.is_empty() {
             lines.push((StreamKind::Stdout, std::mem::take(&mut self.out)));
