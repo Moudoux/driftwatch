@@ -138,7 +138,13 @@ async fn the_log_stays_when_the_job_is_gone() {
 
 /// A job with so many lines of so many characters, which are more than what is stored.
 async fn too_long(count: u32, width: usize) {
-    let rig = Rig::new().await;
+    // As long as in production. A slow computer needs more than the other tests' 5 seconds to read this many lines, and then
+    // the shorter log from the first try is stored.
+    let rig = Rig::with(Times {
+        answer: Times::default().answer,
+        ..times()
+    })
+    .await;
     let log: Vec<_> = (0..count)
         .map(|n| (n / 2000, leak(format!("{n:0width$}"))))
         .collect();

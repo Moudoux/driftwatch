@@ -1416,7 +1416,10 @@ mod tests {
     /// its history.
     #[test]
     fn rule_ids_are_not_reused() {
-        let dir = std::env::temp_dir().join(format!("driftwatch-db-ids-{}", now()));
+        let dir = std::env::temp_dir().join(format!(
+            "driftwatch-db-ids-{}",
+            crate::control::auth::random_token()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("driftwatch.db")).unwrap();
         let a = db.insert_notify_rule("{}", 10).unwrap().unwrap();
@@ -1441,7 +1444,10 @@ mod tests {
     #[test]
     fn usage_history() {
         use crate::model::MemUsage;
-        let dir = std::env::temp_dir().join(format!("driftwatch-db-usage-{}", now()));
+        let dir = std::env::temp_dir().join(format!(
+            "driftwatch-db-usage-{}",
+            crate::control::auth::random_token()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Db::open(&dir.join("driftwatch.db")).unwrap();
         let point = |at: i64, cpu: f64, used: u64| HistoryPoint {
@@ -1478,7 +1484,10 @@ mod tests {
     /// sessions when it is opened by this version.
     #[test]
     fn upgrade_keeps_existing_rows() {
-        let dir = std::env::temp_dir().join(format!("driftwatch-db-{}", now()));
+        let dir = std::env::temp_dir().join(format!(
+            "driftwatch-db-{}",
+            crate::control::auth::random_token()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("driftwatch.db");
         {
