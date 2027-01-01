@@ -45,15 +45,15 @@ pub async fn list(
 ) -> ApiResult<impl IntoResponse> {
     let before = q.before.as_deref().map(place).transpose()?;
     let limit = q.limit.unwrap_or(PAGE).clamp(1, MAX_PAGE);
-    let shown = |job: &ListedJob| show(job, app.jobs.get(&job.id).as_deref());
     let open = match before {
-        None => Some(
-            app.db
-                .listed_open_jobs()?
-                .iter()
-                .map(shown)
-                .collect::<Vec<_>>(),
-        ),
+        None => {
+            let open = app.db.listed_open_jobs()?;
+            Some(
+                open.iter()
+                    .map(|j| show(&app, j, &open))
+                    .collect::<Vec<_>>(),
+            )
+        }
         Some(_) => None,
     };
     // One more, to know whether there are more.
@@ -63,9 +63,34 @@ pub async fn list(
     let next = ended.last().filter(|_| more);
     Ok(Json(json!({
         "open": open,
-        "ended": ended.iter().map(shown).collect::<Vec<_>>(),
+        "ended": ended.iter().map(|j| show(&app, j, &[])).collect::<Vec<_>>(),
         "next": next.map(|ListedJob { place: Place(at, row), .. }| format!("{at}-{row}")),
     })))
+}
+
+/// `GET /api/jobs/{id}`: one job, as it is in the list.
+pub async fn one(State(app): State<App>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    let job = app.db.listed_job(&job_id(id)?)?;
+    let job = job.ok_or_else(|| ApiError::not_found("job"))?;
+    let open = match job.ended_at {
+        None => app.db.listed_open_jobs()?,
+        Some(_) => vec![],
+    };
+    Ok(Json(show(&app, &job, &open)))
+}
+
+/// How many jobs its machine has to finish before it can start one that waits. Those whose submitter is away are passed over.
+fn ahead(app: &App, job: &ListedJob, open: &[ListedJob]) -> usize {
+    let there = |j: &ListedJob| app.jobs.get(&j.id).is_some_and(|l| l.is_attached());
+    let at = open.iter().position(|j| j.id == job.id);
+    let others = open.iter().enumerate();
+    others
+        .filter(|(n, j)| {
+            j.machine == job.machine && j.id != job.id && {
+                j.state != JobState::Queued || (at.is_none_or(|at| *n < at) && there(j))
+            }
+        })
+        .count()
 }
 
 fn place(text: &str) -> ApiResult<Place> {
@@ -74,9 +99,12 @@ fn place(text: &str) -> ApiResult<Place> {
         .ok_or_else(|| ApiError::bad_request("invalid page"))
 }
 
-/// Without its arguments, which may hold secrets: they are only stored until the agent has the job.
-fn show(job: &ListedJob, live: Option<&Live>) -> Value {
+/// Without its arguments, which may hold secrets: they are only stored until the agent has the job. `open`: all jobs that
+/// aren't over, in their order.
+fn show(app: &App, job: &ListedJob, open: &[ListedJob]) -> Value {
     let (spec, outcome) = (&job.spec, job.outcome.as_ref());
+    let live = app.jobs.get(&job.id);
+    let waits = job.state == JobState::Queued && outcome.is_none();
     json!({
         "id": job.id,
         "keyName": job.key_name,
@@ -84,8 +112,10 @@ fn show(job: &ListedJob, live: Option<&Live>) -> Value {
         "image": spec.image,
         "imageId": job.image_id,
         "state": job.state,
-        // Such as why it waits.
-        "detail": live.and_then(|l| l.view.borrow().detail.clone()),
+        // Such as what is wrong with the machine that it waits for.
+        "detail": live.as_ref().and_then(|l| l.view.borrow().detail.clone()),
+        "ahead": waits.then(|| ahead(app, job, open)),
+        "submitterAway": live.as_ref().is_some_and(|l| !l.is_attached()),
         // It is decided how it ends, and it is about to be removed.
         "ending": outcome.is_some() && job.ended_at.is_none(),
         "outcome": outcome,

@@ -144,6 +144,7 @@ pub fn router(app: App) -> Router {
             get(jobs::settings::lan).put(jobs::settings::set_lan),
         )
         .route("/jobs", get(jobs::web::list))
+        .route("/jobs/{id}", get(jobs::web::one))
         .route("/jobs/{id}/log", get(jobs::web::log))
         .route("/jobs/{id}/cancel", post(jobs::web::cancel))
         .route(

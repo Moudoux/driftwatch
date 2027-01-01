@@ -1,4 +1,4 @@
-import { ChevronRight, LayoutGrid, LogOut, RefreshCw, Search, Settings } from "lucide-react";
+import { ChevronRight, Container, LayoutGrid, LogOut, RefreshCw, Search, Settings } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { health, stateColor } from "../lib/format";
 import { href, type Route } from "../lib/router";
@@ -304,6 +304,13 @@ export const Sidebar = memo(function Sidebar({
       <nav className="px-2.5 pb-4">
         <NavLink to="#/" active={route.name === "overview"} icon={<LayoutGrid className="size-4 text-fg-faint" />}>
           Overview
+        </NavLink>
+        <NavLink
+          to={href({ name: "jobs" })}
+          active={route.name === "jobs" || route.name === "job"}
+          icon={<Container className="size-4 text-fg-faint" />}
+        >
+          Jobs
         </NavLink>
       </nav>
 

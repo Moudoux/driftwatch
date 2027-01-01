@@ -2,6 +2,8 @@
 // Usage: node ui.mjs <outDir> <sessionFile> <state>
 //   state `ready`: after `ui.sh` in the VM.
 //   state `old`: after `ui.sh old`, with an agent from before jobs. Only the dialog of the machine is looked at.
+//   states `empty` and `jobs`: the Jobs page, after `ui.sh empty` and then `ui.sh jobs`.
+//   state `containers`: the log viewer with containers, right after `ui.sh containers`.
 // Chrome has to run already, with CHROME_PORT as its debugging port (see README.md). It never prints a key.
 import fs from "node:fs";
 
@@ -65,7 +67,8 @@ const HELPERS = `
 `;
 const at = async (find) => {
   const box = await js(`(() => { const e = ${find}; if (!e) return null; e.scrollIntoView({block: 'nearest'});
-    const r = e.getBoundingClientRect(); return {x: r.x + Math.min(r.width / 2, 200), y: r.y + r.height / 2}; })()`);
+    // Of a link over two lines, the first: the middle of both may be beside it.
+    const r = e.getClientRects()[0]; return {x: r.x + Math.min(r.width / 2, 200), y: r.y + r.height / 2}; })()`);
   if (!box) throw new Error(`nothing to click: ${find}`);
   return box;
 };
@@ -95,6 +98,12 @@ const clear = async () => {
   await send("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2 });
   await key("Backspace", 8);
 };
+async function done() {
+  check(`no errors on the page: ${problems.join("; ") || "none"}`, problems.length === 0);
+  ws.close();
+  await fetch(`${chrome}/close/${tab.id}`);
+  process.exit(failed ? 1 : 0);
+}
 const isOpen = () => js("!!document.querySelector('[role=dialog]')");
 const shows = (t) => js(`text().includes(${JSON.stringify(t)})`);
 const api = (path) => js(`fetch('/api${path}').then((r) => r.json())`);
@@ -107,7 +116,7 @@ const open = async (hash) => {
   await send("Page.navigate", { url: "about:blank" });
   await send("Page.navigate", { url: `${URL_}/#${hash}` });
   await sleep(300);
-  await until("the page is there", "document.readyState === 'complete' && document.querySelector('h1') !== null");
+  await until("the page is there", "document.readyState === 'complete' && document.querySelector('h1, h3') !== null");
   await js(HELPERS);
 };
 const row = (name) => `[...document.querySelectorAll('li')].find((l) => l.innerText.startsWith(${JSON.stringify(name)}))`;
@@ -120,6 +129,239 @@ const menu = async (name, item) => {
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 const [name, value] = fs.readFileSync(sessionFile, "utf8").trim().replace(/^Cookie: /, "").split("=");
 await send("Network.setCookie", { name, value, url: URL_, path: "/", secure: true, httpOnly: true });
+
+const phone = (on) =>
+  send("Emulation.setDeviceMetricsOverride", on
+    ? { width: 390, height: 844, deviceScaleFactor: 2, mobile: true }
+    : { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+const dark = (on) =>
+  send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: on ? "dark" : "light" }] });
+/** In every look: wide and narrow, light and dark. */
+const looks = async (name) => {
+  for (const [narrow, night] of [[false, false], [false, true], [true, true], [true, false]]) {
+    await phone(narrow);
+    await dark(night);
+    await sleep(200);
+    check(`${name}: no sideways scrolling${narrow ? " on a phone" : ""}`, await js("document.documentElement.scrollWidth <= innerWidth"));
+    await shot(`${name}${narrow ? "-phone" : ""}${night ? "-dark" : ""}`);
+  }
+  await phone(false);
+  await sleep(300);
+};
+// The log viewer: what it says it has, and the rows that are there.
+const total = () => js("Number(document.querySelector('footer').innerText.match(/^[\\d.,]+/)[0].replace(/\\D/g, ''))");
+const LOG = "document.querySelector('.font-mono.overflow-auto')";
+const rows = () => js(`[...${LOG}.querySelectorAll('[data-i]')].map((r) => r.innerText.replace(/\\s+/g, ' ').trim())`);
+const logShows = (t) => `(${LOG}?.innerText ?? '').includes(${JSON.stringify(t)})`;
+const scrollTo = async (where) => {
+  await js(`${LOG}.scrollTop = ${where}`);
+  await sleep(200);
+};
+// EventSource can't be read with fetch until it ends, which a stored log does.
+const storedLog = (id) =>
+  js(`fetch('/api/jobs/${id}/log').then((r) => r.text()).then((t) => t.split('\\n').filter((l) => l.startsWith('data: [')).flatMap((l) => JSON.parse(l.slice(6))))`);
+
+async function emptyPage() {
+  await open("/");
+  await click("Jobs", "a");
+  await until("it says that there are none", "text().includes('No jobs yet')");
+  check("the link in the sidebar leads there", (await js("location.hash")) === "#/jobs" && (await js("document.title")) === "Jobs · Driftwatch");
+  check("and is marked", await js("find('Jobs', 'nav a').ariaCurrent === 'page' || find('Jobs', 'nav a').getAttribute('aria-current') === 'page'"));
+  await looks("jobs-empty");
+  await click("job key", "a");
+  await until("it leads to the keys", "location.hash === '#/admin/jobs' && text().includes('Address on the LAN')");
+}
+
+async function jobsPage() {
+  const list = () => api("/jobs");
+  await open("/jobs");
+  const first = await list();
+  const [runs, waits, next, later] = first.open;
+  const of = (id) => `document.querySelector('a[href="#/jobs/${id}"]')?.closest('li')`;
+  const says = (id, ...texts) => js(`${JSON.stringify(texts)}.every((t) => (${of(id)}?.innerText ?? '').includes(t))`);
+  const count = () => js(`document.querySelectorAll('li a[href^="#/jobs/"]').length`);
+  const old = (n) => `old${String(n).padStart(29, "0")}`;
+  const ended = (is) => first.ended.find(is).id;
+  const silent = ended((j) => j.keyName === "lab" && j.outcome.code === 0);
+  const cut = ended((j) => j.log?.startCut);
+  const timedOut = ended((j) => j.outcome.reason === "timeout");
+  check("one runs and three wait", first.open.length === 4 && runs.state === "running" && first.open.slice(1).every((j) => j.state === "queued"));
+
+  // ---- the list ----
+
+  await until("the jobs are listed", `!!${of(runs.id)}`);
+  check("what runs", await says(runs.id, "Running", "Worker · lab · running for"));
+  check("what waits, and why", (await says(waits.id, "Waiting", "Waits for 1 job before it on Worker")) && (await says(later.id, "Waits for 3 jobs before it on Worker")));
+  check("an exit code", await says(cut, "Exit code 3"));
+  check("why one failed", await says(timedOut, "Failed", first.ended.find((j) => j.id === timedOut).outcome.message.slice(1)));
+  check("one that is done", await says(silent, "Done", "ended"));
+  check("only those that aren't over can be cancelled", (await js(`document.querySelectorAll('li button').length`)) === 4);
+  const all = JSON.stringify(first) + (await js("document.documentElement.innerHTML"));
+  check("no arguments, here or in the answer", !["sleep 900", "while :", "seq -f"].some((a) => all.includes(a)));
+  check("one page of those that ended", (await count()) === 54);
+  await looks("jobs");
+  await click("Show more", "button");
+  await until("the rest is there", `document.querySelectorAll('li a[href^="#/jobs/"]').length === 67`);
+  check("there is no more", !(await js("!!find('Show more', 'button')")));
+  await sleep(3500);
+  check("it stays when the list is loaded again", (await count()) === 67);
+  const asked = () => js("performance.getEntriesByType('resource').filter((r) => r.name.endsWith('/api/jobs')).length");
+  const hide = (hidden) => js(`Object.defineProperty(document, 'hidden', {value: ${hidden}, configurable: true}); document.dispatchEvent(new Event('visibilitychange'))`);
+  await hide(true);
+  await sleep(300);
+  const before = await asked();
+  await sleep(4000);
+  check("a hidden tab asks for nothing", (await asked()) === before);
+  await hide(false);
+  await sleep(500);
+  check("and at once when it is seen again", (await asked()) === before + 1);
+
+  // ---- a job that runs ----
+
+  await clickAt(`${of(runs.id)}.querySelector('a')`);
+  await until("its log comes", logShows("tick"));
+  const had = await total();
+  await until("and goes on", `Number(document.querySelector('footer').innerText.match(/^[\\d.,]+/)[0].replace(/\\D/g, '')) > ${had + 3}`);
+  check("it is live", (await shows("Live")) && (await shows("Running")) && (await shows("Following new lines")));
+  check("nothing in it but its lines", (await rows()).every((r) => /tick \d+$/.test(r)));
+  check("the settings are closed", !(await shows("Scratch folders")));
+  await click("Details", "button");
+  check("and can be opened", await js("['Scratch folders', '/scratch', '/data', 'None', '1d', 'localhost/lab:1'].every((t) => text().includes(t))"));
+  await looks("job-runs");
+  await click("Details", "button");
+  await click("Pause", "button");
+  const still = await total();
+  await sleep(1000);
+  check("Pause stops it", (await total()) === still);
+  await click("Resume", "button");
+
+  // ---- logs of jobs that are over ----
+
+  await open(`/jobs/${cut}`);
+  await until("the end is there", logShows("last"));
+  await sleep(500);
+  const stored = await storedLog(cut);
+  check(`all ${stored.length} events of a log that was cut`, stored[0].state === "startCut" && (await total()) === stored.length);
+  check("it is at its end", (await rows()).at(-1).endsWith(" last"));
+  check("nothing says that it is live or can be paused", !(await shows("Live")) && !(await js("!!find('Pause', 'button')")) && !(await shows("Load last")));
+  await shot("job-cut-end");
+  await scrollTo(0);
+  check("its first row says that the start is cut off", (await rows())[0].startsWith("The start is cut off, over 1 MiB"));
+  check("then its first line", (await rows())[1].endsWith(` ${stored[1].m}`));
+  await click("Details", "button");
+  check("the details say so too", await js("/1\\.0 MB, the start is cut off/.test(text())"));
+  await looks("job-cut");
+  await click("Details", "button");
+  await click("stderr", "button");
+  await until("only stderr", "text().includes(' shown')");
+  check("the notice stays with a filter", (await rows())[0].startsWith("The start is cut off"));
+
+  await open(`/jobs/${timedOut}`);
+  await until("the log of one that failed", logShows("something is wrong"));
+  check("with both streams, and why it failed", (await js(logShows("working"))) && (await shows("Failed")));
+  await shot("job-failed");
+  await open(`/jobs/${old(1)}`);
+  await until("one whose end is missing", logShows("The end of the log is missing"));
+  check("after its last line", (await rows()).length === 2 && (await rows())[0].endsWith("the only line"));
+  await shot("job-end-missing");
+  await open(`/jobs/${old(2)}`);
+  await until("one that had to make room", "text().includes('No log is stored: it had to make room for newer ones.')");
+  await open(`/jobs/${old(3)}`);
+  await until("one whose machine was away", "text().includes('No log is stored: its machine was away.')");
+  await click("Details", "button");
+  check("it may follow", (await shows("It follows if the machine comes back")) && (await shows("Something may be.")));
+  await shot("job-machine-lost");
+  await click("Details", "button");
+  await open(`/jobs/${silent}`);
+  await until("one that said nothing", "text().includes('It printed nothing.')");
+  await shot("job-silent");
+  await open("/jobs/0123456789abcdef");
+  await until("one that isn't there", "text().includes('Job not found')");
+
+  // ---- cancel ----
+
+  await open(`/jobs/${waits.id}`);
+  await until("one that waits has no log yet", "text().includes('There is no log until the job starts.')");
+  check("and isn't live", (await shows("Waits for 1 job before it on Worker")) && !(await shows("Live")));
+  await shot("job-waits");
+  await click("Cancel", "button");
+  check("it asks first", (await shows("Cancel this job?")) && (await shows("It hasn't started yet.")));
+  await click("Cancel this job?");
+  await shot("cancel");
+  await click("Keep it", "button");
+  const isOpenJob = async (id) => (await list()).open.some((j) => j.id === id && !j.ending);
+  check("Keep it keeps it", !(await isOpen()) && (await isOpenJob(waits.id)));
+  await click("Cancel", "button");
+  await key("Escape", 27);
+  check("so does Escape", !(await isOpen()) && (await isOpenJob(waits.id)));
+  await click("Cancel", "button");
+  await click("Cancel job", "button");
+  await until("it is cancelled", "text().includes('Cancelled in the web UI')");
+  await until("and has no log", "text().includes('No log is stored: the job never started.')");
+  check("the button is gone", !(await js("!!find('Cancel', 'button')")));
+  await shot("job-cancelled");
+
+  // The next one is looked at while the one before it is cancelled: it starts, speaks and ends.
+  await open(`/jobs/${next.id}`);
+  await until("the next one waits", "text().includes('Waits for 1 job before it on Worker')");
+  await js(`fetch('/api/jobs/${runs.id}/cancel', {method: 'POST'}).then((r) => r.status)`);
+  await until("it starts by itself", logShows("first"), 20_000);
+  await until("and is live", "text().includes('Live') && text().includes('Running')");
+  await until("its last line comes", logShows("last"), 15_000);
+  await until("then it is over", `${logShows("The job is over")} && text().includes('Done')`, 15_000);
+  check("in this order", (await rows()).map((r) => r.replace(/^[\d:.]+ | [\d:]+$/g, "")).join("|") === "first|last|The container has ended|The job is over");
+  await shot("job-ended");
+  await click("Load the stored log", "button");
+  await until("what is stored has only its lines", "document.querySelectorAll('[data-i]').length === 2");
+
+  // The last one runs now, and is cancelled from the list.
+  await open("/jobs");
+  await until("the last one runs", `(${of(later.id)}?.innerText ?? '').includes('Running')`, 20_000);
+  check("the one before is listed as cancelled", await says(runs.id, "Cancelled", "Cancelled in the web UI"));
+  await clickAt(`${of(later.id)}.querySelector('button')`);
+  check("a click on Cancel doesn't open the job", (await js("location.hash")) === "#/jobs" && (await shows("It is stopped at once.")));
+  await phone(true);
+  await shot("cancel-phone");
+  await phone(false);
+  await click("Cancel job", "button");
+  await until("it has ended", "text().includes('No job waits or runs.')", 15_000);
+  check("nothing is left", (await list()).open.length === 0 && (await says(later.id, "Cancelled")));
+}
+
+async function containerLogs() {
+  await open("/m/worker/c/lab-brief");
+  await until("a container's log", logShows("hello"), 20_000);
+  check("live, without its first state", (await shows("Live")) && (await rows()).length === 1);
+  // The viewer says so, unless the list of machines was faster: then the page says that there is no such container.
+  const gone = "Stream ended: the container no longer exists";
+  await until("it says when the container is gone", `${logShows(gone)} || text().includes('Container not found')`, 45_000);
+  if (await js(logShows(gone))) {
+    const end = (await rows()).map((r) => r.replace(/^[\d:.]+ | [\d:]+$/g, ""));
+    check(`the last rows: ${end.join("|")}`, end[0] === "hello" && end[1] === "bye" && end.at(-1) === gone);
+  } else console.log("       the list was faster");
+  await shot("container-gone");
+
+  await open("/m/worker/c/lab-ticks");
+  await until("one that goes on", logShows("ticks"));
+  await until("it stops", "/Container (stopped|restarting)/.test(text())", 20_000);
+  await until("and starts again", logShows("Container started"), 20_000);
+  check("nothing about jobs", !(await shows("The job")) && (await shows("Load last")) && (await js("!!find('Pause', 'button')")));
+  console.log(`       ${[...new Set((await rows()).filter((r) => r.startsWith("Container")).map((r) => r.replace(/ [\d:]+$/, "")))].join("|")}`);
+  await shot("container");
+  await open("/m/worker/p/lab-demo");
+  await until("two together", `${logShows("ticks")} && ${logShows("tocks")}`);
+  await until("with their names in the notices", "/(ticks|tocks): Container (stopped|restarting|started)/.test(text())", 20_000);
+  check("how many", await shows("2 containers"));
+  await click("tocks", "button");
+  await sleep(300);
+  check("one can be hidden", (await shows(" shown")) && !(await rows()).some((r) => / tocks \d+$/.test(r)));
+  await shot("project");
+}
+
+if (["empty", "jobs", "containers"].includes(state)) {
+  await { empty: emptyPage, jobs: jobsPage, containers: containerLogs }[state]();
+  await done();
+}
 
 // ---- the machine ----
 
@@ -290,7 +532,4 @@ if (state === "old") {
   await shot("phone-dark");
 }
 
-check(`no errors on the page: ${problems.join("; ") || "none"}`, problems.length === 0);
-ws.close();
-await fetch(`${chrome}/close/${tab.id}`);
-process.exit(failed ? 1 : 0);
+await done();

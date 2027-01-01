@@ -6,6 +6,7 @@ import type { AuthStatus, ContainerInfo, Machine } from "./lib/types";
 import { Admin } from "./components/admin/Admin";
 import { InviteRegister, Login } from "./components/Login";
 import { Logo } from "./components/Logo";
+import { JobPage, Jobs } from "./components/Jobs";
 import { LogViewer } from "./components/LogViewer";
 import { MachinePage } from "./components/MachinePage";
 import { Overview } from "./components/Overview";
@@ -173,7 +174,9 @@ function Shell({ onLogout }: { onLogout: () => void }) {
           ? m?.name
           : route.name === "admin"
             ? "Settings"
-            : undefined;
+            : route.name === "jobs" || route.name === "job"
+              ? "Jobs"
+              : undefined;
   useEffect(() => {
     document.title = place ? `${place} · Driftwatch` : "Driftwatch";
     return () => {
@@ -243,6 +246,10 @@ function Shell({ onLogout }: { onLogout: () => void }) {
         )}
       </div>
     );
+  } else if (route.name === "jobs") {
+    main = <Jobs machines={machines} />;
+  } else if (route.name === "job") {
+    main = <JobPage key={route.job} id={route.job} machines={machines} />;
   } else if (route.name === "admin") {
     main = <Admin tab={route.tab} onChanged={() => void refresh()} />;
   } else {

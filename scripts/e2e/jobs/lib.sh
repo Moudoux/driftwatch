@@ -9,6 +9,7 @@ CERTS=/root/certs
 NGINX=nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
 OUT=/home/submitter/log # what the submitter writes to stdout, and with .err what it writes to stderr
 HOME_DIR=/home/submitter/files
+UNIT=lab-submitter # with another one, and another OUT, a second job can be submitted while the first is there
 SAFE=(--read-only --cap-drop ALL --security-opt no-new-privileges)
 DOCKER_GROUP=$(getent group docker | cut -d: -f3)
 
@@ -93,8 +94,8 @@ up() { # options for the front, which is only there if there are some
 }
 start() { # the job's command; its mounts in M, other options in S. With LAB, driftwatch-lab is the submitter, with these options
 	local m by mounts=${M:-$HOME_DIR:/data}
-	systemctl stop lab-submitter 2>/dev/null
-	systemctl reset-failed lab-submitter 2>/dev/null
+	systemctl stop $UNIT 2>/dev/null
+	systemctl reset-failed $UNIT 2>/dev/null
 	: >$OUT && : >$OUT.err && chown submitter: $OUT $OUT.err
 	if [ -n "${LAB:-}" ]; then
 		by=(driftwatch-lab submit key=/home/submitter/key on=worker image=localhost/lab:1 "mounts=$mounts" scratch=/scratch $LAB --)
@@ -103,7 +104,7 @@ start() { # the job's command; its mounts in M, other options in S. With LAB, dr
 		for m in ${mounts//,/ }; do by+=(-v "$m"); done
 		by+=(localhost/lab:1)
 	fi
-	systemd-run -q --remain-after-exit --expand-environment=no --unit=lab-submitter --uid=1000 --gid=1000 -p LimitNOFILE=1024 \
+	systemd-run -q --remain-after-exit --expand-environment=no --unit=$UNIT --uid=1000 --gid=1000 -p LimitNOFILE=1024 \
 		-p StandardOutput=append:$OUT -p StandardError=append:$OUT.err --setenv=DRIFTWATCH_JOB_KEY_FILE=/home/submitter/key \
 		--setenv="LAB=a value with spaces" ${WRAP:-} "/usr/local/bin/${by[0]}" "${by[@]:1}" "$@"
 	eventually 30 accepted || fail "the job wasn't accepted: $(tail -1 $OUT.err)"
@@ -147,7 +148,7 @@ is_clean() { [ "$(stuck)" = "$NOTHING" ]; }
 cuts() { say "$(docker logs lab-front 2>/dev/null | tail -1)"; }
 clean() {
 	local old
-	systemctl stop lab-submitter 2>/dev/null
+	systemctl stop 'lab-submitter*' 2>/dev/null
 	# While the agent is there, so that no mount waits for a port that is gone.
 	if docker ps -q --filter name=lab-agent | grep -q . && ! is_clean; then
 		web PUT /machines/worker/jobs '{"accepts": false}' >/dev/null 2>&1

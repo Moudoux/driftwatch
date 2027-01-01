@@ -254,8 +254,9 @@ Going back to an agent without jobs: Tailscale remembers the port it passes on. 
 `dw run --help` has the options: read-only folders (`:ro`), `--scratch` for temporary files on the machine's own disk, `-e`, `--network none`, `--cpus`, `--memory`, `--timeout` (24 hours unless set). What the exit codes mean is in [docs/JOBS.md](docs/JOBS.md#the-command-line).
 
 - **Revoking a key ends its jobs.** One that expires only can't submit new ones.
-- **Job containers don't show up** in the web UI, notifications or MCP. Their output goes to whoever submitted them.
-- **The end of a job's output is kept** on the control server: the last 1 MiB, for 30 days, and 100 MiB for all jobs together. Everybody who is signed in to the web UI may read it, so a job shouldn't print secrets. There is no page for it yet, only the [API](docs/JOBS.md#the-web-uis-routes).
+- **The *Jobs* page in the web UI** has what waits and why, what runs, and what ended in the last 30 days, each with its settings and its log. Jobs can be cancelled there. It doesn't show their commands, which could have secrets in them.
+- **Job containers don't show up** anywhere else: not among a machine's containers, in notifications or in MCP.
+- **The end of a job's output is kept** on the control server: the last 1 MiB, for 30 days, and 100 MiB for all jobs together. Everybody who is signed in to the web UI may read it, so a job shouldn't print secrets.
 - **While a job can't reach its files**, because the control server or the submitter is away, other programs on that machine write to disk slowly. It ends when the files are back, or after 2 minutes without the submitter.
 - **After an upgrade of Docker**, `docker-jobs` starts again by itself, since its socket is replaced, and running jobs go on. An agent or socket proxy that mounts `docker.sock` has to be restarted by hand.
 - **Don't submit from the machine that runs the job.** The two can end up waiting for each other.

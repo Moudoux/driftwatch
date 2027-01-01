@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
  *   #/m/<machine>               one machine: its usage and containers
  *   #/m/<machine>/c/<container> one container
  *   #/m/<machine>/p/<project>   every container in a compose project
+ *   #/jobs                      the jobs of all machines
+ *   #/jobs/<id>                 one job and its log
  *   #/admin/<tab>               admin
  *   #/invite/<token>            register a passkey from an invite link
  */
@@ -17,6 +19,8 @@ export type Route =
   | { name: "machine"; machine: string }
   | { name: "container"; machine: string; container: string }
   | { name: "project"; machine: string; project: string }
+  | { name: "jobs" }
+  | { name: "job"; job: string }
   | { name: "admin"; tab: AdminTab }
   | { name: "invite"; token: string };
 
@@ -27,6 +31,7 @@ export function parseRoute(hash: string): Route {
   if (parts[0] === "m" && parts[1] && parts[2] === "p" && parts[3])
     return { name: "project", machine: parts[1], project: parts[3] };
   if (parts[0] === "m" && parts[1] && !parts[2]) return { name: "machine", machine: parts[1] };
+  if (parts[0] === "jobs") return parts[1] ? { name: "job", job: parts[1] } : { name: "jobs" };
   if (parts[0] === "admin") {
     const tab = ADMIN_TABS.find((t) => t === parts[1]) ?? "agents";
     return { name: "admin", tab };
@@ -46,6 +51,10 @@ export function href(route: Route): string {
       return `#/m/${e(route.machine)}/c/${e(route.container)}`;
     case "project":
       return `#/m/${e(route.machine)}/p/${e(route.project)}`;
+    case "jobs":
+      return "#/jobs";
+    case "job":
+      return `#/jobs/${e(route.job)}`;
     case "admin":
       return `#/admin/${route.tab}`;
     case "invite":

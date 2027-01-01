@@ -1,5 +1,6 @@
 #!/bin/sh
-# The virtual machine for the jobs tests, in a rootless container with KVM. Its files are in target/e2e/jobs-vm.
+# The virtual machine for the jobs tests, in a rootless container with KVM. Its files are in target/e2e/jobs-vm, or in VM_DIR:
+# in a folder in memory, its disk of a few GB doesn't wear out an SSD.
 #   vm.sh up | down | ssh [command…] | put <file> <path in the guest> | open <port>
 # `open` runs until it is stopped, and has Driftwatch in the guest at that port of 127.0.0.1, for a browser.
 # With VM=<name> it is another one, so that tests can run at the same time. Each has 6 cores and 6 GB.
@@ -7,7 +8,7 @@
 set -eu
 [ "$1" != put ] || file=$(realpath "$2")
 cd "$(dirname "$0")"
-vm=$(realpath ../../..)/target/e2e/jobs-vm
+vm=${VM_DIR:-$(realpath ../../..)/target/e2e/jobs-vm}
 which=${VM:+-$VM}
 name=driftwatch-jobs-lab$which
 opts='-i /vm/key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5'

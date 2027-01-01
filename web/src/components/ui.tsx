@@ -347,6 +347,7 @@ export function ListItem({
   actions,
   muted,
   onOpen,
+  href,
 }: {
   icon?: ReactNode;
   title: ReactNode;
@@ -358,7 +359,10 @@ export function ListItem({
   muted?: boolean;
   /** Makes the text of the row a button. */
   onOpen?: () => void;
+  /** Makes the text of the row a link. */
+  href?: string;
 }) {
+  const content = "flex min-w-0 flex-1 gap-3.5 py-4 pl-5 pr-3";
   const text = (
     <>
       <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -369,18 +373,23 @@ export function ListItem({
     </>
   );
   return (
-    <li className={cx("flex items-stretch transition-colors duration-100", onOpen && "hover:bg-hover")}>
-      {onOpen ? (
+    <li className={cx("flex items-stretch transition-colors duration-100", (onOpen || href) && "hover:bg-hover")}>
+      {href ? (
+        <a href={href} className={cx(content, "-outline-offset-2", muted && "opacity-55")}>
+          {icon && <span className="mt-0.5 shrink-0 text-fg-faint">{icon}</span>}
+          <span className="min-w-0 flex-1">{text}</span>
+        </a>
+      ) : onOpen ? (
         <button
           type="button"
           onClick={onOpen}
-          className={cx("flex min-w-0 flex-1 gap-3.5 py-4 pl-5 pr-3 text-left -outline-offset-2", muted && "opacity-55")}
+          className={cx(content, "text-left -outline-offset-2", muted && "opacity-55")}
         >
           {icon && <span className="mt-0.5 shrink-0 text-fg-faint">{icon}</span>}
           <span className="min-w-0 flex-1">{text}</span>
         </button>
       ) : (
-        <div className={cx("flex min-w-0 flex-1 gap-3.5 py-4 pl-5 pr-3", muted && "opacity-55")}>
+        <div className={cx(content, muted && "opacity-55")}>
           {icon && <span className="mt-0.5 shrink-0 text-fg-faint">{icon}</span>}
           <span className="min-w-0 flex-1">{text}</span>
         </div>
@@ -705,6 +714,7 @@ export function ConfirmDialog({
   title,
   description,
   action,
+  keep = "Cancel",
   danger = true,
   onConfirm,
   onClose,
@@ -713,6 +723,8 @@ export function ConfirmDialog({
   description: ReactNode;
   /** What the button says. */
   action: string;
+  /** What the other button says. */
+  keep?: string;
   danger?: boolean;
   onConfirm: () => Promise<unknown>;
   onClose: () => void;
@@ -724,7 +736,7 @@ export function ConfirmDialog({
       <ErrorNote error={error} />
       <ModalActions>
         <Button variant="ghost" onClick={onClose}>
-          Cancel
+          {keep}
         </Button>
         <Button
           variant={danger ? "danger" : "primary"}

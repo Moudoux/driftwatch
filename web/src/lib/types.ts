@@ -408,6 +408,60 @@ export interface NewJobKey {
   lanProblem: string | null;
 }
 
+export type JobState =
+  | "queued"
+  | "startingMachine"
+  | "preparing"
+  | "running"
+  | "finishing"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "lost"
+  | "unknown";
+
+/** A job in the web UI. What it was told to run isn't in it: arguments can hold secrets. */
+export interface JobInfo {
+  id: string;
+  keyName: string;
+  /** The machine's id. It may be gone. */
+  machine: string;
+  image: string;
+  imageId: string | null;
+  /** Where it is. How it ended is in `outcome`. */
+  state: JobState;
+  detail: string | null;
+  /** While it waits: how many jobs its machine runs before it. */
+  ahead: number | null;
+  submitterAway: boolean;
+  /** `outcome` is decided, and the job is being removed. */
+  ending: boolean;
+  outcome: { state: JobState; code?: number; reason?: string; message?: string } | null;
+  createdAt: number;
+  startedAt: number | null;
+  endedAt: number | null;
+  /** Nothing of it is left on its machine. */
+  removed: boolean;
+  mounts: { target: string; readOnly: boolean }[];
+  scratch: string[];
+  network: "internet" | "none";
+  cpus: number | null;
+  memoryMb: number | null;
+  /** Seconds. */
+  startWithin: number;
+  timeout: number;
+  /** Null: none is stored. */
+  log: { bytes: number; startCut: boolean; endMissing: boolean; dropped: boolean } | null;
+}
+
+export interface JobPage {
+  /** Null on the pages after the first. */
+  open: JobInfo[] | null;
+  ended: JobInfo[];
+  /** For `before` of the next page. */
+  next: string | null;
+}
+
 export interface MachineJobs {
   accepts: boolean;
   worker: { arch: string; cpus: number; memoryMb: number } | null;

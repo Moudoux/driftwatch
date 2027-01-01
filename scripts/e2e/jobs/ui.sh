@@ -1,6 +1,8 @@
 #!/bin/bash
 # What ui.mjs looks at from outside: everything is set up, and a job runs until its key is revoked. `ui.sh old` puts
 # an agent from before jobs in the place of this one: /usr/local/bin/driftwatch-old. `ui.sh down` checks how the job ended.
+# For the Jobs page: `ui.sh empty` has no job yet, then `ui.sh jobs` adds some in every state. `ui.sh containers` has containers
+# that say something, stop, start again and go away. `ui.sh clean` removes everything.
 # shellcheck source=scripts/e2e/jobs/lib.sh
 . /root/lib.sh
 case "${1:-}" in
@@ -16,6 +18,50 @@ old)
 	docker run -d --name lab-agent --network agent-net --ip $AGENT -u 1000:1000 "${SAFE[@]}" -e DRIFTWATCH_MODE=agent \
 		-e DRIFTWATCH_DOCKER=tcp://lab-docker-api:2375 -v /usr/local/bin/driftwatch-old:/usr/local/bin/driftwatch:ro --env-file /root/agent.env localhost/lab:1 driftwatch >/dev/null
 	;;
+empty)
+	up
+	say "no job yet"
+	;;
+jobs)
+	# shellcheck disable=SC2016
+	start sh -c 'seq -f "out %.0f" 1 60000; seq -f "err %.0f" 1 30000 >&2; echo last; exit 3'
+	ended
+	S="--timeout 2s --cpus 1.5 --memory 512m" start sh -c 'echo working; echo "something is wrong" >&2; sleep 60'
+	ended "failed (timeout)"
+	start true
+	ended
+	# 60 from earlier days, made from the last one. Its log has different faults in some of them.
+	sqlite3 /srv/control/driftwatch.db "PRAGMA busy_timeout = 5000;
+		WITH RECURSIVE n(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 60)
+			INSERT INTO jobs SELECT printf('old%029d', n), key_id, 'Earlier', machine, spec, image_id, state, outcome, port, export_path,
+				resume_hash, agent_hash, created_at - n * 7200, started_at - n * 7200, ended_at - n * 7200, 1 FROM jobs, n WHERE id = '$ID';
+		UPDATE jobs SET state = 'failed', removed = 0, machine = 'gone', outcome = '{\"state\":\"failed\",\"reason\":\"machineLost\",\"message\":\"the machine was away for too long\"}'
+			WHERE id = printf('old%029d', 3);
+		INSERT INTO job_logs VALUES (printf('old%029d', 1), 50, 0, 1, strftime('%s'), CAST('o1798761600000000 the only line' || char(10) AS BLOB)),
+			(printf('old%029d', 2), 50, 0, 0, strftime('%s'), NULL);" >/dev/null
+	# One that runs, and three that wait for it.
+	# shellcheck disable=SC2016
+	start sh -c 'i=0; while :; do i=$((i + 1)); echo "tick $i"; sleep 0.3; done'
+	running
+	n=2
+	for what in 'sleep 900' 'echo first; sleep 6; echo last' 'echo hello; sleep 900'; do
+		UNIT=lab-submitter-$n OUT=$OUT-$n start sh -c "$what"
+		n=$((n + 1))
+	done
+	[ -z "${FAILED:-}" ] || finish
+	say "one job runs and three wait"
+	;;
+containers)
+	docker rm -f -v lab-ticks lab-tocks lab-brief >/dev/null 2>&1
+	for name in ticks tocks; do
+		# shellcheck disable=SC2016
+		docker run -d --name lab-$name --network none --restart always --label com.docker.compose.project=lab-demo --label com.docker.compose.service=$name \
+			localhost/lab:1 sh -c 'for i in $(seq 50); do echo "'$name' $i"; echo "wrong $i" >&2; sleep 0.2; done' >/dev/null
+	done
+	docker run -d --rm --init --name lab-brief --network none localhost/lab:1 sh -c 'echo hello; sleep 25; echo bye' >/dev/null
+	say "containers that say something"
+	;;
+clean) finish ;;
 down)
 	ended "failed (keyRevoked)"
 	finish

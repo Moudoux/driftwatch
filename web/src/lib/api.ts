@@ -4,8 +4,10 @@ import type {
   AuthStatus,
   HostLogins,
   HostView,
+  JobInfo,
   JobKeys,
   JobLan,
+  JobPage,
   JobPermissions,
   Machine,
   MachineJobs,
@@ -156,6 +158,9 @@ export const api = {
     put<{ accepts: boolean }>(`/machines/${encodeURIComponent(id)}/jobs`, { accepts }),
   /** Checked now, which can take seconds. */
   jobLan: () => get<JobLan>("/jobs/lan"),
+  jobs: (before?: string) => get<JobPage>(`/jobs${before ? `?before=${encodeURIComponent(before)}` : ""}`),
+  job: (id: string) => get<JobInfo>(`/jobs/${encodeURIComponent(id)}`),
+  cancelJob: (id: string) => post<{ ok: true }>(`/jobs/${encodeURIComponent(id)}/cancel`),
   setJobLan: (address: string | null) => put<{ ok: true }>("/jobs/lan", { address }),
 };
 
@@ -163,6 +168,13 @@ export function logsUrl(machine: string, containers: string[], tail: number, sin
   const q = new URLSearchParams({ machine, containers: containers.join(","), tail: String(tail) });
   if (since !== undefined) q.set("since", String(since));
   return `/api/logs?${q}`;
+}
+
+/** Live while the job runs, and what is stored of it afterwards. */
+export function jobLogUrl(id: string, tail: number, since?: number) {
+  const q = new URLSearchParams({ tail: String(tail) });
+  if (since !== undefined) q.set("since", String(since));
+  return `/api/jobs/${encodeURIComponent(id)}/log?${q}`;
 }
 
 /** The machine list, sent again whenever it changes. */

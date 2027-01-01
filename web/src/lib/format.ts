@@ -19,7 +19,8 @@ export function bytes(n: number | null | undefined): string {
   if (n === null || n === undefined) return "–";
   const units = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
-  while (n >= 1024 && i < units.length - 1) {
+  // What would be shown as 1024 is 1.0 of the next one.
+  while (n >= 1023.5 && i < units.length - 1) {
     n /= 1024;
     i++;
   }
@@ -36,8 +37,11 @@ export function percent(n: number | null | undefined): string {
 
 /** How long ago something started: "12d 4h", "3h 20m", "5m", "40s". */
 export function uptime(sinceUnixSeconds: number | null | undefined): string {
-  if (!sinceUnixSeconds) return "–";
-  const s = Math.max(0, Math.floor(Date.now() / 1000 - sinceUnixSeconds));
+  return sinceUnixSeconds ? duration(Date.now() / 1000 - sinceUnixSeconds) : "–";
+}
+
+export function duration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
   if (m < 60) return `${m}m`;

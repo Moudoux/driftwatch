@@ -55,4 +55,17 @@ scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh old' && node scripts/e2e/jobs/ui.mj
 scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh down'
 ```
 
+The Jobs page and the log viewer have runs of their own. In one Chrome, one at a time: a tab in the background doesn't draw.
+
+```sh
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh empty' && (umask 077; scripts/e2e/jobs/vm.sh ssh 'cat /root/session' >$out/session)
+node scripts/e2e/jobs/ui.mjs $out $out/session empty
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh jobs' && node scripts/e2e/jobs/ui.mjs $out $out/session jobs
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh containers' && node scripts/e2e/jobs/ui.mjs $out $out/session containers
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh clean'
+```
+
+`VM_DIR=<folder>` puts the VM's files there, such as in a folder in memory: its disk grows to a few GB. The Debian image and the key are
+taken from there too, or made.
+
 `AWS_LC_SYS_USE_SYSTEM=0` matters on Arch, whose own AWS-LC the guest doesn't have.

@@ -87,10 +87,11 @@ async fn task(app: App, machine: String, wake: Arc<Notify>) {
             }
             Err(e) => {
                 let e = format!("{e:#}");
+                // Also a job that came after the machine said so first.
+                link.waiting(Some(&e));
                 // A machine that is off says the same every time.
                 if e != said {
                     tracing::info!("jobs on '{machine}': {e}");
-                    link.waiting(&e);
                     said = e;
                 }
                 // Nothing of a job is at stake here, and the machine may be off for long.
@@ -136,8 +137,8 @@ impl Link {
         Ok(rows)
     }
 
-    /// Tells the jobs that wait why they do.
-    fn waiting(&self, why: &str) {
+    /// Tells the jobs that wait why they do, or that nothing is wrong with the machine any more.
+    fn waiting(&self, why: Option<&str>) {
         let all: Vec<Arc<Live>> = self
             .app
             .jobs
@@ -149,7 +150,7 @@ impl Link {
             .collect();
         for job in all.iter().filter(|j| j.machine == self.machine) {
             if !job.seat.lock().unwrap().taken {
-                job.detail(why);
+                job.change(|v| v.detail = why.map(Into::into));
             }
         }
     }
@@ -182,6 +183,7 @@ impl Link {
             let why = worker.problem.unwrap_or_else(|| "no reason given".into());
             return Err(anyhow!("the machine can't run jobs: {why}"));
         }
+        self.waiting(None);
         self.start(&live, &worker).await?;
         Ok(true)
     }

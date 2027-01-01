@@ -9,7 +9,7 @@ worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jo
 machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
 nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". The guide for setting it up is in the
 README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". **Phase 1 is done**: the first jobs ran on
-real machines, see "The first jobs on real machines". Phase 2 has begun: logs are stored, and there are routes for a Jobs page
+real machines, see "The first jobs on real machines". Phase 2 has begun: logs are stored, and the web UI has a Jobs page
 ("Stored logs", "The web UI's routes"). The page itself isn't there yet.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
@@ -536,7 +536,11 @@ removed.
 - **Settings → Job keys**: the keys, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
   command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
-- **Jobs** (the page is next, its routes are there): what waits and runs, logs, cancel, and the last 30 days.
+- **Jobs**: what waits and runs, and what ended in the last 30 days, in pages. The page asks again every 3 seconds while it is open and its tab
+  is visible. A job that waits says why: its machine can't be reached or isn't ready, how many jobs are before it, or its submitter is away. Each
+  job has a page of its own with how it ended, its settings and its log, which is live while it runs and the stored one afterwards. The log says
+  if its start is cut off or its end is missing, and if there is none, why. Cancelling asks first. The arguments are nowhere: they aren't
+  stored.
 
 ## Changes to existing rules
 
@@ -548,8 +552,8 @@ removed.
 - *MCP is read only* stays. There are no job tools.
 - **Job containers are left out of other features.** Agents mark them with their job's id, in the field `job` of `ContainerInfo`, and
   leave them out of usage and sizes. Driftwatch drops the marked ones where it reads a machine's list, so they aren't in the machine list, and
-  don't count for container rules, log rules, image updates and matches held for an upgrade. MCP doesn't show them or their logs. Until there is
-  the Jobs page, the web UI shows them only as a number beside their key.
+  don't count for container rules, log rules, image updates and matches held for an upgrade. MCP doesn't show them or their logs. In the
+  web UI they are on the Jobs page, and as a number beside their key.
   - A container is a job's if it has the label `driftwatch.job` and the name that goes with that id. An image can have any label, and with the
     label alone it could hide its container from every rule.
   - An agent from before jobs doesn't send the field, and has no such containers.
@@ -603,7 +607,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **Stored logs are done**, with the routes for the Jobs page.
+   `user = image`. **Stored logs and the Jobs page are done.**
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -836,6 +840,24 @@ The same kind of virtual machine and nginx, with `dw run` (`t11.sh`, `t10.sh`). 
 - **Missing lines could go unnoticed**: if Docker refused to give a log, or the container was gone when Driftwatch connected again, the
   submitter's log counted as complete. Found by the test for `logIncomplete`, and fixed.
 
+### The Jobs page (phase 2, 2027-01-01)
+
+The same kind of virtual machine and nginx. `ui.mjs` clicks through the page in Chrome, with jobs in every state. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| No jobs at all, then 4 that wait or run and 63 that have ended, in two pages | Shown, each with its state, and with why it waits or failed. No arguments in the answers or on the page |
+| A hidden tab | Asks for nothing, and at once when it is visible again |
+| A job's page that is open while the job waits, starts, prints and ends | Follows without a reload: its two lines, that the container has ended, and that the job is over |
+| A stored log of 37,449 lines whose start is cut off | All lines are there, with the notice before the first one |
+| An end that is missing, a log that had to make room, a machine that was away, a job that never started or printed nothing | Each says so |
+| Cancelling a job that waits, and one that runs | Asks first. "Keep it" and Escape change nothing |
+| The logs of containers and of a compose project in the same viewer | As in the version before, by the same test |
+| A phone, light and dark | No sideways scrolling |
+
+- **A job could wait without a reason**: one that was submitted to a machine that was known to be unreachable wasn't told, and neither was `dw`.
+  And the reason stayed once the machine was back and another job ran first. Found while reading the code for this page, and fixed.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -917,10 +939,12 @@ Signed in, as for all of the web UI's API:
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
 | `GET /api/jobs` | `open`: all that wait or run, oldest first. `ended`: a page of those that ended in the last 30 days, newest first. `next`: for `?before=` of the next page, whose `open` is `null`. `?limit=` is 50, at most 200 |
+| `GET /api/jobs/{id}` | One job, as it is in the list |
 | `GET /api/jobs/{id}/log` | Server-sent events as from `GET /api/logs`, with the job's id as `c`. See below |
 | `POST /api/jobs/{id}/cancel` | Answers at once. 409 if the job has ended already, or is about to for another reason |
 
-A job in the list has `id`, `keyName`, `machine`, `image`, `imageId`, `state`, `detail` (why it waits), `outcome` (`state`, `code`, `reason`,
+A job in the list has `id`, `keyName`, `machine`, `image`, `imageId`, `state`, `detail` (such as what is wrong with the machine it waits for), `ahead` (while it waits:
+how many jobs its machine finishes before it), `submitterAway`, `outcome` (`state`, `code`, `reason`,
 `message`), `ending` (`outcome` is decided, and the job is being removed), `createdAt`, `startedAt`, `endedAt`, `removed` (nothing is left on
 its machine), `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout`, and `log`: `bytes`, `startCut`, `endMissing` and
 `dropped` (it had to make room), or `null` if none is stored. It never has the arguments, which can hold secrets.

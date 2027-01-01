@@ -3,12 +3,13 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { parseAnsi, stripAnsi } from "../lib/ansi";
 import { logsUrl } from "../lib/api";
 import { isoTime, logTime, stateColor, tagColor } from "../lib/format";
-import { href } from "../lib/router";
+import { href, type Route } from "../lib/router";
 import { useAppendVirtualizer } from "../lib/virtual";
 import type { ContainerInfo, LogEvent } from "../lib/types";
 import { Button, cx, IconButton, Input, Kbd, Segmented, Select } from "./ui";
 
-const MAX_LINES = 50_000;
+/** More than a job's stored log can have: 1 MiB of empty lines is about 55,000. */
+const MAX_LINES = 60_000;
 /** Trim in chunks so the buffer isn't spliced on every batch once full. */
 const TRIM_SLACK = 5_000;
 const TAILS = [100, 500, 1000, 5000, 20000];
@@ -32,6 +33,34 @@ interface Line {
 }
 
 const plainOf = (l: Line) => (l.p ??= stripAnsi(l.m).toLowerCase());
+
+/** What the log says about a state that its stream reports. */
+export interface Notice {
+  text: string;
+  tone: Line["tone"];
+  /** It is about what comes before the first line. */
+  first?: boolean;
+  /** There are no lines, and this is why: shown in their place. */
+  instead?: boolean;
+}
+
+/** Where the lines come from. The view starts anew with another one, so it has to stay the same while the log does. */
+export interface LogSource {
+  url: (tail: number, since?: number) => string;
+  /** `first`: this is the state that it was in when the stream began. */
+  notice: (state: string, msg: string | undefined, first: boolean) => Notice | null;
+  /** What `end` means. */
+  ended: string;
+  /** After `end`, the same address has all of it. */
+  storedAfterwards?: boolean;
+}
+
+/** One of the programs whose lines are shown. */
+export interface LogPart {
+  id: string;
+  name: string;
+  state: string;
+}
 
 type Conn = "connecting" | "live" | "reconnecting" | "ended";
 type StreamFilter = "all" | "o" | "e";
@@ -59,7 +88,7 @@ function useStored<T>(key: string, initial: T): [T, (v: T) => void] {
   return [v, set];
 }
 
-function describeState(state: string, msg?: string): { text: string; tone: Line["tone"] } | null {
+export function describeState(state: string, msg?: string): Notice | null {
   switch (state) {
     case "running":
       return { text: "Container started", tone: "good" };
@@ -82,6 +111,12 @@ function describeState(state: string, msg?: string): { text: string; tone: Line[
     default:
       return null;
   }
+}
+
+/** The time of the first line among these events. */
+function earliest(events: LogEvent[]): number | undefined {
+  const times = events.flatMap((e) => (e.k === "l" ? [e.t] : []));
+  return times.length ? times.reduce((a, b) => Math.min(a, b)) : undefined;
 }
 
 function Highlight({ text, q }: { text: string; q: string }) {
@@ -178,6 +213,7 @@ const Row = memo(function Row({ line: l, q, wrap, showTs, showDate, name, nameWi
   );
 });
 
+/** The logs of containers. */
 export const LogViewer = memo(function LogViewer({
   machineId,
   machineName,
@@ -198,17 +234,108 @@ export const LogViewer = memo(function LogViewer({
   /** Current usage of these containers, shown in the header. */
   usage?: React.ReactNode;
 }) {
-  const ids = useMemo(() => containers.map((c) => c.id).sort(), [containers]);
-  const idsKey = ids.join(",");
-  const multi = ids.length > 1;
-  const names = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const c of containers) m.set(c.id, c.project && c.service ? c.service : c.name);
-    return m;
-  }, [containers]);
+  const ids = containers
+    .map((c) => c.id)
+    .sort()
+    .join(",");
+  const source = useMemo<LogSource>(
+    () => ({
+      url: (tail, since) => logsUrl(machineId, ids.split(","), tail, since),
+      // The first state per container is just its current state.
+      notice: (state, msg, first) => (first ? null : describeState(state, msg)),
+      ended: "Stream ended: the container no longer exists",
+    }),
+    [machineId, ids],
+  );
+  const parts = useMemo<LogPart[]>(
+    () => containers.map((c) => ({ id: c.id, name: c.project && c.service ? c.service : c.name, state: c.state })),
+    [containers],
+  );
+  const single = containers.length === 1 ? containers[0] : undefined;
+  return (
+    <LogView
+      source={source}
+      parts={parts}
+      title={title}
+      online={online}
+      above={
+        <>
+          <Crumb to={{ name: "machine", machine: machineId }}>{machineName}</Crumb>
+          {project && !isProject && (
+            <>
+              <span>/</span>
+              <Crumb to={{ name: "project", machine: machineId, project }}>{project}</Crumb>
+            </>
+          )}
+        </>
+      }
+      dot={single && stateColor(single.state)}
+      beside={
+        single ? (
+          <span className="hidden truncate font-mono text-xs text-fg-faint md:inline">{single.image}</span>
+        ) : (
+          <span className="text-xs text-fg-faint">{containers.length} containers</span>
+        )
+      }
+      below={usage}
+    />
+  );
+});
+
+/** Where a log belongs, above its title. */
+export function Crumb({ to, children }: { to: Route; children: React.ReactNode }) {
+  return (
+    <a href={href(to)} className="truncate rounded hover:text-fg hover:underline">
+      {children}
+    </a>
+  );
+}
+
+/** A log with its filters, whatever it comes from. */
+export function LogView({
+  source,
+  parts,
+  title,
+  above,
+  dot,
+  beside,
+  actions,
+  below,
+  online = true,
+  stored = false,
+  waiting = false,
+  empty = "No log output yet.",
+  onEnd,
+}: {
+  source: LogSource;
+  parts: LogPart[];
+  title: string;
+  above: React.ReactNode;
+  /** The colour of the dot in front of the title. */
+  dot?: string;
+  /** Next to the title. */
+  beside?: React.ReactNode;
+  actions?: React.ReactNode;
+  /** Between the title and the filters. */
+  below?: React.ReactNode;
+  online?: boolean;
+  /** Nothing more is added to it, and it always comes whole. */
+  stored?: boolean;
+  /** It hasn't begun yet. */
+  waiting?: boolean;
+  /** What to say while there are no lines. */
+  empty?: string;
+  onEnd?: () => void;
+}) {
+  const multi = parts.length > 1;
+  const names = useMemo(() => new Map(parts.map((p) => [p.id, p.name])), [parts]);
   const namesRef = useRef(names);
   namesRef.current = names;
   const nameWidth = useMemo(() => Math.min(22, Math.max(6, ...[...names.values()].map((n) => n.length))), [names]);
+  const onEndRef = useRef(onEnd);
+  onEndRef.current = onEnd;
+  const storedRef = useRef(stored);
+  storedRef.current = stored;
 
   const [tail, setTail] = useStored("dw:tail", 500);
   const [wrap, setWrap] = useStored("dw:wrap", true);
@@ -218,6 +345,12 @@ export const LogViewer = memo(function LogViewer({
   const [hidden, setHidden] = useState<Set<string>>(() => new Set());
   const [paused, setPaused] = useState(false);
   const [conn, setConn] = useState<Conn>("connecting");
+  /** Why there are no lines, if the stream said so. */
+  const [instead, setInstead] = useState<string | null>(null);
+  /** Goes up to load the log again. */
+  const [round, setRound] = useState(0);
+  /** What is shown was followed, from its last lines on, so there may be more of it. */
+  const [followed, setFollowed] = useState(false);
   const [version, setVersion] = useState(0);
   const [follow, setFollow] = useState(true);
   const [pendingCount, setPendingCount] = useState(0);
@@ -285,14 +418,18 @@ export const LogViewer = memo(function LogViewer({
     dirtyRef.current = true;
     setVersion((v) => v + 1);
     setConn("connecting");
+    setInstead(null);
     setFollow(true);
+    setFollowed(!storedRef.current);
     let es: EventSource | null = null;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let closed = false;
-    const isMulti = idsKey.includes(",");
+    /** The stream has said anything at all. */
+    let heard = false;
+    let again = false;
 
-    const meta = (text: string, tone: Line["tone"], c = "") => {
-      const t = lastTRef.current ?? Date.now() * 1000;
+    const meta = (text: string, tone: Line["tone"], c = "", at?: number) => {
+      const t = at ?? lastTRef.current ?? Date.now() * 1000;
       pendingRef.current.push({ seq: seqRef.current++, c, s: "m", t, m: text, tone });
     };
 
@@ -300,19 +437,24 @@ export const LogViewer = memo(function LogViewer({
       const pending = pendingRef.current;
       for (const ev of events) {
         if (ev.k === "l") {
+          heard = true;
           if (lastTRef.current === undefined || ev.t > lastTRef.current) lastTRef.current = ev.t;
           pending.push({ seq: seqRef.current++, c: ev.c, s: ev.s, t: ev.t, m: ev.m });
         } else {
           const prev = statesRef.current.get(ev.c);
           statesRef.current.set(ev.c, ev.state);
-          // The first state per container is just its current state.
-          if (prev === undefined && ev.c !== "*") continue;
           if (prev === ev.state) continue;
-          const d = describeState(ev.state, ev.msg);
-          if (d) {
-            const who = namesRef.current.get(ev.c) ?? ev.c;
-            meta(isMulti && ev.c !== "*" ? `${who}: ${d.text}` : d.text, d.tone, ev.c === "*" ? "" : ev.c);
+          const d = source.notice(ev.state, ev.msg, prev === undefined && ev.c !== "*");
+          if (!d) continue;
+          heard = true;
+          if (d.instead) {
+            setInstead(d.text);
+            continue;
           }
+          // Lines are in the order of their times.
+          const at = d.first ? earliest(events) : undefined;
+          const who = namesRef.current.get(ev.c) ?? ev.c;
+          meta(multi && ev.c !== "*" ? `${who}: ${d.text}` : d.text, d.tone, ev.c === "*" ? "" : ev.c, at);
         }
       }
       if (pending.length > MAX_LINES) pending.splice(0, pending.length - MAX_LINES);
@@ -320,13 +462,23 @@ export const LogViewer = memo(function LogViewer({
     };
 
     const open = (since?: number) => {
-      es = new EventSource(logsUrl(machineId, idsKey.split(","), tail, since));
+      const live = !storedRef.current;
+      es = new EventSource(source.url(tail, since));
       es.onopen = () => setConn("live");
       es.addEventListener("logs", (e) => ingest(JSON.parse((e as MessageEvent).data)));
       es.addEventListener("end", () => {
         es?.close();
+        onEndRef.current?.();
+        if (source.storedAfterwards && live && !heard && !again) {
+          // It was over before it said anything. What is stored says why, or that there was nothing.
+          again = true;
+          setFollowed(false);
+          open();
+          return;
+        }
         setConn("ended");
-        meta("Stream ended: the container no longer exists", "info");
+        // A stored log has an end anyway.
+        if (live && !again) meta(source.ended, "info");
         schedule();
       });
       es.onerror = () => {
@@ -344,7 +496,7 @@ export const LogViewer = memo(function LogViewer({
       if (timerRef.current !== null) clearTimeout(timerRef.current);
       timerRef.current = null;
     };
-  }, [machineId, idsKey, tail, schedule]);
+  }, [source, multi, round, tail, schedule]);
 
   // Filtered view, maintained incrementally: only lines added since the last
   // render are tested unless the filter changed or the buffer was reordered.
@@ -469,7 +621,6 @@ export const LogViewer = memo(function LogViewer({
       return n;
     });
 
-  const single = !multi ? containers[0] : undefined;
   const total = linesRef.current.length;
   const rows: React.ReactNode[] = [];
   for (let i = start; i < end; i++) {
@@ -499,29 +650,19 @@ export const LogViewer = memo(function LogViewer({
       <header className="shrink-0 border-b border-line">
         <div className="flex items-start gap-4 px-5 pb-2 pt-4">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 text-xs text-fg-faint">
-              <a href={href({ name: "machine", machine: machineId })} className="truncate rounded hover:text-fg hover:underline">
-                {machineName}
-              </a>
-              {project && !isProject && (
-                <>
-                  <span>/</span>
-                  <a href={href({ name: "project", machine: machineId, project })} className="truncate rounded hover:text-fg hover:underline">
-                    {project}
-                  </a>
-                </>
-              )}
-            </div>
+            <div className="flex items-center gap-1.5 text-xs text-fg-faint">{above}</div>
             <div className="mt-1 flex min-w-0 items-center gap-2">
-              {single && <span className={cx("size-1.5 shrink-0 rounded-full", stateColor(single.state))} />}
+              {dot && <span className={cx("size-1.5 shrink-0 rounded-full", dot)} />}
               <h1 className="truncate text-base font-semibold tracking-tight text-fg">{title}</h1>
-              {single && <span className="hidden truncate font-mono text-xs text-fg-faint md:inline">{single.image}</span>}
-              {multi && <span className="text-xs text-fg-faint">{containers.length} containers</span>}
+              {beside}
             </div>
           </div>
-          <ConnStatus conn={conn} paused={paused} online={online} />
+          <div className="flex shrink-0 items-center gap-2">
+            {((!stored && !waiting) || paused || conn === "reconnecting") && <ConnStatus conn={conn} paused={paused} online={online} />}
+            {actions}
+          </div>
         </div>
-        {usage}
+        {below}
 
         <div className="flex flex-wrap items-center gap-2 px-5 pb-3">
           <Input
@@ -546,14 +687,16 @@ export const LogViewer = memo(function LogViewer({
               { value: "e", label: "stderr" },
             ]}
           />
-          <Button
-            size="sm"
-            title={paused ? "Show new lines again" : "Stop adding new lines, to read in peace"}
-            icon={paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-            onClick={() => setPaused(!paused)}
-          >
-            {paused ? "Resume" : "Pause"}
-          </Button>
+          {(!stored || paused) && (
+            <Button
+              size="sm"
+              title={paused ? "Show new lines again" : "Stop adding new lines, to read in peace"}
+              icon={paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+              onClick={() => setPaused(!paused)}
+            >
+              {paused ? "Resume" : "Pause"}
+            </Button>
+          )}
           <div className="flex items-center gap-0.5">
             <IconButton label={showTs ? "Hide timestamps" : "Show timestamps"} active={showTs} onClick={() => setShowTs(!showTs)}>
               <Clock className="size-4" />
@@ -568,23 +711,32 @@ export const LogViewer = memo(function LogViewer({
               <Download className="size-4" />
             </IconButton>
           </div>
-          <label className="ml-auto flex items-center gap-2 text-xs text-fg-muted" title="How many past lines to load">
-            Load last
-            <Select value={tail} onChange={(e) => setTail(Number(e.target.value))} className="h-8">
-              {TAILS.map((t) => (
-                <option key={t} value={t}>
-                  {t.toLocaleString()} lines
-                </option>
-              ))}
-            </Select>
-          </label>
+          {/* A stored log comes whole. */}
+          {!stored ? (
+            <label className="ml-auto flex items-center gap-2 text-xs text-fg-muted" title="How many past lines to load">
+              Load last
+              <Select value={tail} onChange={(e) => setTail(Number(e.target.value))} className="h-8">
+                {TAILS.map((t) => (
+                  <option key={t} value={t}>
+                    {t.toLocaleString()} lines
+                  </option>
+                ))}
+              </Select>
+            </label>
+          ) : (
+            followed && (
+              <Button size="sm" className="ml-auto" onClick={() => setRound((n) => n + 1)}>
+                Load the stored log
+              </Button>
+            )
+          )}
         </div>
 
         {multi && (
           <div className="flex flex-wrap gap-1.5 px-5 pb-3">
-            {containers.map((c) => {
+            {parts.map((c) => {
               const off = hidden.has(c.id);
-              const name = names.get(c.id) ?? c.id;
+              const { name } = c;
               return (
                 <button
                   key={c.id}
@@ -615,8 +767,8 @@ export const LogViewer = memo(function LogViewer({
           style={{ contain: "strict" }}
         >
           {count === 0 ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 font-sans text-[13px] text-fg-muted">
-              {conn === "connecting" ? "Connecting…" : filtering && total > 0 ? "No lines match your filters." : "No log output yet."}
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center font-sans text-[13px] text-fg-muted">
+              {conn === "connecting" ? "Connecting…" : filtering && total > 0 ? "No lines match your filters." : (instead ?? empty)}
               {conn !== "connecting" && filtering && total > 0 && (
                 <Button
                   size="sm"
@@ -659,11 +811,11 @@ export const LogViewer = memo(function LogViewer({
         <span>{total.toLocaleString()} lines</span>
         {filtering && <span className="text-fg-muted">{count.toLocaleString()} shown</span>}
         {total >= MAX_LINES && <span>only the latest {MAX_LINES.toLocaleString()} are kept</span>}
-        <span className="ml-auto">{follow ? "Following new lines" : "Not following"}</span>
+        {!stored && <span className="ml-auto">{follow ? "Following new lines" : "Not following"}</span>}
       </footer>
     </div>
   );
-});
+}
 
 function ConnStatus({ conn, paused, online }: { conn: Conn; paused: boolean; online: boolean }) {
   let dot = "bg-fg-faint";

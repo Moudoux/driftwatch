@@ -28,6 +28,12 @@ impl Rig {
         ended.find(|j| j["id"] == job).expect("not listed").clone()
     }
 
+    /// One job by its own address.
+    async fn one(&self, job: &str) -> Value {
+        let job = web::one(Extract(self.app().clone()), Path(job.to_string())).await;
+        body(job.expect("no such job")).await
+    }
+
     async fn cancel(&self, job: &str) -> u16 {
         let job = job.to_string();
         self.there(async |app| {
@@ -261,6 +267,76 @@ async fn cancelled_in_the_web_ui() {
     assert_eq!(rig.cancel(&id).await, 409);
     assert_eq!(rig.cancel("0123456789abcdef").await, 404);
     assert_eq!(rig.cancel("../keys").await, 404);
+}
+
+#[tokio::test]
+async fn why_a_job_waits() {
+    let mut rig = Rig::new().await;
+    let first = rig.submit().await;
+    let first_id = first.id().to_string();
+    rig.until(&first_id, State::Running).await;
+    // Its submitter goes away at once, so nobody waits for it.
+    let mut away = ByHand::attach(&rig, None, by_hand()).await;
+    let accepted = away.hear("accepted").await.unwrap();
+    let away_id = accepted["job"].as_str().unwrap().to_string();
+    drop(away);
+    eventually("its submitter is still there", async || {
+        rig.one(&away_id).await["submitterAway"] == true
+    })
+    .await;
+    let second = rig.submit().await;
+    let third = rig.submit().await;
+    let (second_id, third_id) = (second.id().to_string(), third.id().to_string());
+    for (id, ahead) in [
+        (&first_id, Value::Null),
+        (&second_id, json!(1)),
+        (&third_id, json!(2)),
+    ] {
+        let job = rig.one(id).await;
+        assert_eq!(job["ahead"], ahead, "{job}");
+        assert_eq!(
+            (&job["submitterAway"], &job["detail"]),
+            (&json!(false), &Value::Null)
+        );
+        assert!(job.get("args").is_none() && !job.to_string().contains("argument-1"));
+        let list = rig.list(None, 50).await;
+        let mut open = list["open"].as_array().unwrap().iter();
+        assert_eq!(
+            open.find(|j| j["id"] == **id),
+            Some(&job),
+            "the list says the same"
+        );
+    }
+    rig.docker.end(&container(&first_id), 0);
+    assert!(finish(first).await.1.success());
+    assert_eq!(rig.one(&first_id).await, rig.ended(&first_id).await);
+    rig.until(&second_id, State::Running).await;
+    assert_eq!(rig.one(&third_id).await["ahead"], 1);
+    assert_eq!(rig.cancel(&third_id).await, 200);
+    assert_eq!(rig.cancel(&second_id).await, 200);
+    assert_eq!(finish(third).await.1.state, State::Cancelled);
+    assert_eq!(finish(second).await.1.state, State::Cancelled);
+
+    // The machine is away. Also the job that comes later is told so, and neither once it is back.
+    rig.kill_agent().await;
+    let fourth = rig.submit().await;
+    let fourth_id = fourth.id().to_string();
+    let says_why = async |id: &str| rig.one(id).await["detail"].is_string();
+    eventually("the first isn't told", async || says_why(&fourth_id).await).await;
+    let fifth = rig.submit().await;
+    let fifth_id = fifth.id().to_string();
+    eventually("the one after it isn't told", async || {
+        says_why(&fifth_id).await
+    })
+    .await;
+    rig.start_agent().await;
+    rig.until(&fourth_id, State::Running).await;
+    let job = rig.one(&fifth_id).await;
+    assert_eq!((&job["ahead"], &job["detail"]), (&json!(1), &Value::Null));
+    for (job, id) in [(fifth, &fifth_id), (fourth, &fourth_id)] {
+        assert_eq!(rig.cancel(id).await, 200);
+        finish(job).await;
+    }
 }
 
 /// Docker doesn't give the log of a job that is cancelled. It is gone soon all the same.
@@ -509,7 +585,8 @@ async fn pages_of_jobs_for_people_who_are_signed_in() {
     let cookie = ("Cookie", cookie.split(';').next().unwrap());
     let key = format!("Bearer {}", rig.key);
     let log = format!("/api/jobs/{}/log", seen[0]);
-    for path in ["/api/jobs", &log] {
+    let one = format!("/api/jobs/{}", seen[0]);
+    for path in ["/api/jobs", &one, &log] {
         assert_eq!(status(&rig, path, &[]).await, 401, "{path}");
         assert_eq!(
             status(&rig, path, &[("Authorization", &key)]).await,
@@ -519,8 +596,12 @@ async fn pages_of_jobs_for_people_who_are_signed_in() {
         assert_eq!(status(&rig, path, &[cookie]).await, 200, "{path}");
     }
     assert_eq!(status(&rig, "/api/jobs?before=x", &[cookie]).await, 400);
-    let nobody = "/api/jobs/0123456789abcdef/log";
-    assert_eq!(status(&rig, nobody, &[cookie]).await, 404);
+    for nobody in ["0123456789abcdef", "0123456789abcdef/log", "x"] {
+        let nobody = format!("/api/jobs/{nobody}");
+        assert_eq!(status(&rig, &nobody, &[cookie]).await, 404, "{nobody}");
+    }
+    // These aren't jobs.
+    assert_eq!(status(&rig, "/api/jobs/keys", &[cookie]).await, 200);
     // Only the page itself may cancel, and not with a link.
     let cancel = format!("/api/jobs/{}/cancel", seen[0]);
     assert_eq!(status(&rig, &cancel, &[cookie]).await, 405);
