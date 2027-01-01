@@ -61,6 +61,18 @@ pub struct AgentClient {
     pub search_domain: Option<String>,
 }
 
+/// The machine itself didn't answer: it took no connection, and refused none.
+#[derive(Debug)]
+struct Silent(String);
+
+impl std::fmt::Display for Silent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Silent {}
+
 impl AgentClient {
     fn dial_host(&self) -> String {
         match &self.search_domain {
@@ -143,11 +155,19 @@ impl AgentClient {
 
     async fn connect(&self) -> Result<TlsStream<TcpStream>> {
         let host = self.dial_host();
-        let addr = dns::resolve(&host, self.port, self.dns).await?;
+        let addr = dns::resolve(&host, self.port, self.dns)
+            .await
+            .map_err(|e| Silent(format!("{e:#}")))?;
         let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
             .await
-            .with_context(|| format!("connecting to {host} ({addr}) timed out"))?
-            .with_context(|| format!("connect to {host} ({addr})"))?;
+            .map_err(|_| Silent(format!("connecting to {host} ({addr}) timed out")))?;
+        let tcp = tcp.map_err(|e| {
+            let what = format!("connect to {host} ({addr})");
+            match e.kind() {
+                std::io::ErrorKind::ConnectionRefused => anyhow::Error::new(e).context(what),
+                _ => Silent(format!("{what}: {e}")).into(),
+            }
+        })?;
         let _ = tcp.set_nodelay(true);
         // The TLS server name is the agent's certificate identity, independent
         // of how we reached it.
@@ -292,6 +312,13 @@ impl Machine {
                 search_domain,
             }),
             host_state: None,
+        }
+    }
+
+    fn address(&self) -> Option<String> {
+        match &self.target {
+            Target::Local(_) => None,
+            Target::Remote(c) => Some(format!("{}:{}", c.address, c.port)),
         }
     }
 
@@ -547,6 +574,9 @@ pub struct Registry {
     host_positions: Mutex<HashMap<String, (String, u64)>>,
     /// The machines with power control.
     power: Mutex<HashMap<String, PowerView>>,
+    /// Since when each machine has been away, without a break while this
+    /// process watched it. One that refuses connections isn't.
+    away: Mutex<HashMap<String, Instant>>,
     pub wake: Notify,
     /// Counts finished polls, for the UI's live machine list.
     updates: tokio::sync::watch::Sender<u64>,
@@ -557,7 +587,15 @@ impl Registry {
     pub async fn set_machines(&self, machines: Vec<Machine>) {
         let machines: Vec<Arc<Machine>> = machines.into_iter().map(Arc::new).collect();
         let ids: Vec<String> = machines.iter().map(|m| m.id.clone()).collect();
-        *self.machines.write().await = machines;
+        let before = std::mem::replace(&mut *self.machines.write().await, machines.clone());
+        // At another address, it starts over.
+        self.away.lock().unwrap().retain(|id, _| {
+            let at = |all: &[Arc<Machine>]| {
+                let m = all.iter().find(|m| m.id == *id)?;
+                m.address()
+            };
+            at(&machines).is_some_and(|a| at(&before) == Some(a))
+        });
         self.status.write().await.retain(|id, _| ids.contains(id));
         self.samples
             .lock()
@@ -615,17 +653,30 @@ impl Registry {
             .collect()
     }
 
-    /// After an action: shows it at once and polls soon.
-    pub fn set_phase(&self, id: &str, phase: Phase, since: i64) {
+    /// How long a machine has been away without a break.
+    pub fn away_for(&self, id: &str) -> Option<Duration> {
+        let since = self.away.lock().unwrap().get(id).copied();
+        since.map(|t| t.elapsed())
+    }
+
+    /// As if it had been away for so long.
+    #[cfg(test)]
+    pub fn set_away(&self, id: &str, time: Duration) {
+        let since = Instant::now().checked_sub(time).unwrap();
+        self.away.lock().unwrap().insert(id.into(), since);
+    }
+
+    /// For an action: shows it at once and polls soon.
+    pub fn set_phase(&self, id: &str, phase: Option<(Phase, i64)>) {
         if let Some(v) = self.power.lock().unwrap().get_mut(id) {
-            (v.phase, v.since) = (Some(phase), Some(since));
+            (v.phase, v.since) = phase.unzip();
         }
         self.updates.send_modify(|n| *n += 1);
         self.wake.notify_one();
     }
 
     /// Moves the phase on after a poll; true while one is left.
-    fn phase_polled(&self, id: &str, online: bool) -> bool {
+    fn phase_polled(&self, id: &str, seen: Presence) -> bool {
         let mut all = self.power.lock().unwrap();
         let Some(v) = all.get_mut(id) else {
             return false;
@@ -633,7 +684,7 @@ impl Registry {
         let next = v
             .phase
             .zip(v.since)
-            .and_then(|(p, since)| p.after_poll(since, online, now()));
+            .and_then(|(p, since)| p.after_poll(since, seen, now()));
         (v.phase, v.since) = next.unzip();
         next.is_some()
     }
@@ -721,10 +772,7 @@ impl Registry {
                     Target::Local(_) => "local",
                     Target::Remote(_) => "agent",
                 },
-                address: match &m.target {
-                    Target::Local(_) => None,
-                    Target::Remote(c) => Some(format!("{}:{}", c.address, c.port)),
-                },
+                address: m.address(),
                 power: self.power(&m.id),
                 status: status.get(&m.id).cloned().unwrap_or_default(),
             })
@@ -806,6 +854,19 @@ impl Registry {
         if result.is_ok() && stats.is_some() {
             self.refresh_sizes(&m);
         }
+        let seen = match &result {
+            Ok(_) => Presence::Online,
+            Err(e) if e.is::<Silent>() => Presence::Away,
+            Err(_) => Presence::AgentAway,
+        };
+        {
+            let mut away = self.away.lock().unwrap();
+            if seen == Presence::Away {
+                away.entry(m.id.clone()).or_insert_with(Instant::now);
+            } else {
+                away.remove(&m.id);
+            }
+        }
         let mut status = self.status.write().await;
         let entry = status.entry(m.id.clone()).or_default();
         (entry.stats, entry.stats_error) = match stats {
@@ -840,7 +901,7 @@ impl Registry {
                 entry.latency_ms = None;
             }
         }
-        let expected_away = self.phase_polled(&m.id, entry.online);
+        let expected_away = self.phase_polled(&m.id, seen);
         if let Some(tx) = self.observer.get() {
             let _ = tx.send(Observation {
                 machine: m.clone(),

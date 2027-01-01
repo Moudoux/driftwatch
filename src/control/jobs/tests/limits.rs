@@ -14,7 +14,7 @@ fn with(fields: &Value) -> Value {
 }
 
 impl Rig {
-    async fn save(&self, body: Value) -> u16 {
+    pub(super) async fn save(&self, body: Value) -> u16 {
         self.there(async |app| {
             let body = Json(serde_json::from_value(body).unwrap());
             let saved = settings::save(Extract(app), Path(MACHINE.into()), body).await;

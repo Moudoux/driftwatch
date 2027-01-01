@@ -446,16 +446,25 @@ or run at the same time, 20 unless it is changed. A limit that isn't set is none
 A power button does the same for on and off, and "away" only means that the machine doesn't answer over the network. A
 person can judge that before pressing. The queue can't, so it is stricter than the UI:
 
+- **It is off until it is switched on** for a machine ("Turn on for jobs"), which needs power control. Removing power control switches it off.
+- Only a job whose submitter is there turns its machine on.
 - It presses only if Driftwatch turned the machine off itself (phase `Off`), or the machine has been away for 10 minutes
-  without a break while Driftwatch was running. Until then the job waits and says why.
+  without a break while Driftwatch was running. Until then the job waits and says why. A machine that refuses a connection isn't away: it is on,
+  and only its agent isn't there.
 - One press per job at most. If the machine isn't there within the 10 minutes that `power` allows, the job fails with
-  `machineDidNotStart`.
+  `machineDidNotStart`. `startWithin` goes on counting meanwhile.
+- **After a failed start nothing is pressed** until the machine was seen online, or somebody presses in the UI. The other jobs wait until their
+  `startWithin`. Otherwise each of them could press after another 10 minutes, and shut down a machine that is on but unreachable.
+- **A press is stored before it is made**: with the job, as the time when a job turned the machine on, and as a start that isn't confirmed. So a
+  restart at any moment doesn't lead to a second press, neither by this job nor by another one. At worst nothing was pressed, and the job fails.
+- **Without an answer from the button, it counts as pressed.** Only if surely nothing was pressed, such as with a wrong password, does the job try
+  again. If a press in the UI gets no answer, no job presses either until the machine was seen online or a press in the UI got one.
 - `power` gives its refusals as types, not only text: wait for "still shutting down" and "already starting"; never press for
-  "its agent doesn't answer".
+  "its agent doesn't answer". The queue and the UI share one lock, and both ask the machine right before the press.
 - A machine that is on but unreachable for over 10 minutes would still be shut down by the press. Only a control that can
   read the power state rules that out. None can yet, so this risk is accepted for now. Once one can, its answer replaces
   the 10 minutes.
-- It turns the machine off only if **a job turned it on**, no job is running or waiting, 10 minutes have passed, and nobody
+- **Later:** it turns the machine off only if **a job turned it on**, no job is running or waiting, 10 minutes have passed, and nobody
   has logged in since (host data, if there is any). Whoever presses a power button in the UI takes over: the queue then
   leaves the machine alone. Who turned it on is stored, so a deploy doesn't forget it.
 - Without power control, a job for a machine that is off waits for it until `start_within`.
@@ -530,7 +539,8 @@ before it says that, also with `-q`.
 New tables (the schema only grows):
 
 - `job_keys`: like `mcp_keys`.
-- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, power off afterwards, and whether a job turned it on.
+- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, whether jobs turn it on, later power off afterwards, and when a job turned it on.
+- `job_starts`: machines that were turned on for a job and not seen online since.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
   container only), agent port, export path, what it asked for and what it got of CPUs, memory and run time, and the hashes of the resume and agent tokens. Kept 30 days.
 - `job_logs`: the end of each job's log, at most 1 MiB, kept 30 days and at most 100 MiB in total. Over that the oldest logs go first, and
@@ -548,13 +558,13 @@ removed.
 
 ## Web UI
 
-- **Settings → Agents → a machine → Jobs**: accept jobs, limits, and why the machine can't run any. Later: LAN or Tailscale, turn off
+- **Settings → Agents → a machine → Jobs**: accept jobs, turn on for jobs (only with power control), limits, and why the machine can't run any. Later: LAN or Tailscale, turn off
   afterwards, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
 - **Settings → Job keys**: the keys with their limits, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
   command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
 - **Jobs**: what waits and runs, and what ended in the last 30 days, in pages. The page asks again every 3 seconds while it is open and its tab
-  is visible. A job that waits says why: its machine can't be reached or isn't ready, how many jobs are before it, or its submitter is away. Each
+  is visible. A job that waits says why: its machine is starting, can't be reached or isn't ready, or why it isn't turned on, how many jobs are before it, or its submitter is away. Each
   job has a page of its own with how it ended, its settings, the CPUs, memory and run time that it got, and its log, which is live while it runs and the stored one afterwards. The log says
   if its start is cut off or its end is missing, and if there is none, why. Cancelling asks first. The arguments are nowhere: they aren't
   stored.
@@ -624,7 +634,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **Stored logs, the Jobs page and limits are done.**
+   `user = image`. **Stored logs, the Jobs page, limits and turning on are done.**
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -887,6 +897,21 @@ The same kind of virtual machine, with 6 CPUs and 5.8 GB (`t12.sh`, `ui.mjs`). A
 | `dw run` with 1.6 CPUs, 513 MB or 13 seconds | Refused, with the limit in the message. At the limit it runs |
 | The fields in both dialogs, in Chrome | Saved and shown again. The switch keeps them, also what is only typed. What isn't a number is refused |
 
+### Turning machines on (phase 2, 2027-01-01)
+
+Two of these virtual machines: one with Driftwatch and `dw`, and the worker. A stand-in button switches the worker as a mainboard would, so a press
+while it runs shuts it down (`power.sh`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| Turned off in the web UI, then a job is submitted. Driftwatch restarts while the machine starts | Pressed once, about 50 s after the shutdown began. The job ends well |
+| Only the agent is stopped | Nothing is pressed. The job starts when the agent is back |
+| The machine shuts down by itself, then a job is submitted | Pressed once, 632 s after that. The job ends well |
+| The switch in the dialog, and the Jobs page while the machine shuts down and starts, in Chrome | Works, and says what the job waits for |
+
+The other rules are tested with a fake button, which counts presses: a restart at each point, a press without an answer, a start that fails, two jobs
+for one machine, and a job that is cancelled, lost or out of time while the machine starts.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -963,8 +988,8 @@ Signed in, as for all of the web UI's API:
 | `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`, `defaultOpen`, `maxOpen`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
 | `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
-| `GET /api/machines/{id}/jobs` | `accepts`, `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
-| `PUT /api/machines/{id}/jobs` | `accepts`, `limits`, or both: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
+| `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
+| `PUT /api/machines/{id}/jobs` | `accepts`, `turnOn` (400 without power control), `limits`: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
 | `GET /api/jobs` | `open`: all that wait or run, oldest first. `ended`: a page of those that ended in the last 30 days, newest first. `next`: for `?before=` of the next page, whose `open` is `null`. `?limit=` is 50, at most 200 |
@@ -978,6 +1003,9 @@ how many jobs its machine finishes before it), `submitterAway`, `outcome` (`stat
 its machine), `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout`, and `log`: `bytes`, `startCut`, `endMissing` and
 `dropped` (it had to make room), or `null` if none is stored. `cpus`, `memoryMb` and `timeout` are what the job got. Before its start they are what it
 asked for, or `null`. It never has the arguments, which can hold secrets.
+
+`state` is `startingMachine` for the first job that waits for a machine that is starting. That is only shown: in the database such a job is `queued`,
+since every other state means that the agent may have it.
 
 The log of a job that isn't over comes from the worker, from its last `tail` lines (500) or from `since` on. Before the container starts,
 the stream waits. Its event `end` comes once the job is over, so from then on the stored log can be had from the same address. That one is
@@ -1003,6 +1031,8 @@ On its Unix socket, for the agent only:
 |---|---|
 | `timeout` | 24 hours, or the limit if that is lower |
 | `startWithin` | 1 hour |
+| Turn on for jobs | Off |
+| A machine that is away before a job turns it on, and that starts | 10 minutes each |
 | CPU, memory | All cores and 80% of the machine's memory, or the limit if that is lower |
 | Pids | 4,096 |
 | Jobs at once on a machine | 1, the oldest first |

@@ -1,10 +1,10 @@
 #!/bin/sh
 # The virtual machine for the jobs tests, in a rootless container with KVM. Its files are in target/e2e/jobs-vm, or in VM_DIR:
 # in a folder in memory, its disk of a few GB doesn't wear out an SSD.
-#   vm.sh up | down | ssh [command…] | put <file> <path in the guest> | open <port>
+#   vm.sh up | down | on | ssh [command…] | put <file> <path in the guest> | open <port>
 # `open` runs until it is stopped, and has Driftwatch in the guest at that port of 127.0.0.1, for a browser.
 # With VM=<name> it is another one, so that tests can run at the same time. Each has 6 cores and 6 GB.
-# Driftwatch in one VM can be reached from another, at port 9443 of its container. Nothing is published on this machine.
+# Driftwatch in one VM can be reached from another, at port 9443 of its container, and an agent at 7443. Nothing is published on this machine.
 set -eu
 [ "$1" != put ] || file=$(realpath "$2")
 cd "$(dirname "$0")"
@@ -28,12 +28,13 @@ up)
 	mcopy -i "seed$which.img" user-data meta-data ::
 	docker rm -f "$name" >/dev/null 2>&1 || true
 	docker run -d --name "$name" --device /dev/kvm -v "$vm:/vm" driftwatch-jobs-lab sh -c "
-		qemu-img create -q -f qcow2 -b $image -F qcow2 /vm/disk$which.qcow2 24G &&
+		{ [ -f /vm/disk$which.qcow2 ] || qemu-img create -q -f qcow2 -b $image -F qcow2 /vm/disk$which.qcow2 24G; } &&
 		exec qemu-system-x86_64 -enable-kvm -cpu host -smp 6 -m 6G -display none -monitor none -serial file:/vm/console$which.log \
 			-drive file=/vm/disk$which.qcow2,if=virtio,cache=unsafe -drive file=/vm/seed$which.img,if=virtio,format=raw \
-			-nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp::9443-:9443" >/dev/null
+			-nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp::9443-:9443,hostfwd=tcp::7443-:7443" >/dev/null
 	;;
 down) docker rm -f "$name" ;;
+on) docker start "$name" >/dev/null ;; # again, with the disk as it was. The guest turns itself off with `poweroff`
 open) exec socat "TCP-LISTEN:$2,bind=127.0.0.1,fork,reuseaddr" EXEC:'./vm.sh pipe' ;;
 pipe)
 	# From inside the guest: through its own port, the answers to this machine's address would go to the guest's docker0.

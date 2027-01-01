@@ -105,6 +105,12 @@ fn show(app: &App, job: &ListedJob, open: &[ListedJob]) -> Value {
     let (spec, outcome) = (&job.spec, job.outcome.as_ref());
     let live = app.jobs.get(&job.id);
     let waits = job.state == JobState::Queued && outcome.is_none();
+    // Only shown: in the database it waits.
+    let starts = |l: &Arc<Live>| l.view.borrow().state == JobState::StartingMachine;
+    let state = match live.as_ref().is_some_and(starts) {
+        true if waits => JobState::StartingMachine,
+        _ => job.state,
+    };
     // What it got. Before its start, and for jobs from before limits, only what it asked for is known.
     let got = job.got.as_ref();
     // The latter had this, if they asked for nothing.
@@ -115,7 +121,7 @@ fn show(app: &App, job: &ListedJob, open: &[ListedJob]) -> Value {
         "machine": job.machine,
         "image": spec.image,
         "imageId": job.image_id,
-        "state": job.state,
+        "state": state,
         // Such as what is wrong with the machine that it waits for.
         "detail": live.as_ref().and_then(|l| l.view.borrow().detail.clone()),
         "ahead": waits.then(|| ahead(app, job, open)),

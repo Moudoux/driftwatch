@@ -156,8 +156,8 @@ export const api = {
   /** Asks the agent now. */
   machineJobs: (id: string) => get<MachineJobs>(`/machines/${encodeURIComponent(id)}/jobs`),
   /** Changes only what is given. */
-  setMachineJobs: (id: string, change: { accepts: boolean } | { limits: JobLimits }) =>
-    put<{ accepts: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
+  setMachineJobs: (id: string, change: { accepts: boolean } | { turnOn: boolean } | { limits: JobLimits }) =>
+    put<{ accepts: boolean; turnOn: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
   /** Checked now, which can take seconds. */
   jobLan: () => get<JobLan>("/jobs/lan"),
   jobs: (before?: string) => get<JobPage>(`/jobs${before ? `?before=${encodeURIComponent(before)}` : ""}`),

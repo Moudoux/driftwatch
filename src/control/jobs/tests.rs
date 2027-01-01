@@ -4,6 +4,7 @@
 
 mod history;
 mod limits;
+mod turn_on;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -221,6 +222,7 @@ async fn start_control(
                 .unwrap();
         }
         app.app.reload_machines().await.unwrap();
+        crate::control::power::spawn(app.app.clone());
         super::spawn(&app.app).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = listener.local_addr().unwrap();
@@ -301,7 +303,7 @@ impl Rig {
         self.there(async move |app| {
             let body = Json(settings::SaveBody {
                 accepts: Some(accepts),
-                limits: None,
+                ..settings::SaveBody::default()
             });
             let saved = settings::save(Extract(app), Path(MACHINE.into()), body).await;
             assert!(saved.is_ok());

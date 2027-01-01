@@ -8,6 +8,9 @@
 case "${1:-}" in
 '')
 	up
+	# A power button at an address where there is none. Driftwatch reads it at the next change to the machine.
+	sqlite3 /srv/control/driftwatch.db "PRAGMA busy_timeout = 5000;
+		INSERT INTO machine_power (machine, control) VALUES ('worker', '{\"kind\":\"powerButton\",\"address\":\"192.0.2.1\",\"username\":\"power\",\"password\":\"none\"}');" >/dev/null
 	start sleep 900
 	running
 	[ -z "${FAILED:-}" ] || finish

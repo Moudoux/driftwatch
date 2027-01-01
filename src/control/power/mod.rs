@@ -11,6 +11,10 @@
 //! action the machine is in a [`Phase`] until a poll shows it worked, or for
 //! [`LIMIT`]; a machine in a phase is expected to be away, so nothing alerts.
 //!
+//! Jobs turn machines on too (`for_job`), by stricter rules: nobody looks at
+//! the machine before such a press. What a job does is stored before the press,
+//! so that a restart can't lead to a second one.
+//!
 //! MCP has none of this: it is read only.
 
 mod button;
@@ -30,12 +34,19 @@ use super::api::ApiError;
 use super::db::now;
 use super::machines::{LOCAL_ID, Presence};
 use super::outbound::HttpClient;
+use crate::jobs::JobId;
+
+#[cfg(test)]
+pub use button::tests as fake_button;
 
 type ApiResult<T> = Result<T, ApiError>;
 
 /// How long a machine may take to start or shut down before it counts as
 /// failed. Servers can spend minutes in their firmware.
-const LIMIT: i64 = 10 * 60;
+pub const LIMIT: i64 = 10 * 60;
+/// How long a machine that wasn't turned off from here has to be away before a
+/// job turns it on: it may be on, without its network.
+const AWAY: Duration = Duration::from_secs(10 * 60);
 /// The agent is gone before the power is: a press in between would be lost.
 const SETTLE: i64 = 30;
 
@@ -75,14 +86,16 @@ impl Phase {
     }
 
     /// The phase, and since when, after a poll at `now`.
-    pub fn after_poll(self, since: i64, online: bool, now: i64) -> Option<(Phase, i64)> {
-        match (self, online) {
-            (Phase::Starting | Phase::Off, true) => None,
-            (Phase::Off, false) => Some((self, since)),
-            (Phase::Stopping, false) => Some((Phase::Off, now)),
-            (Phase::Starting, false) | (Phase::Stopping, true) => {
-                (now - since < LIMIT).then_some((self, since))
-            }
+    pub fn after_poll(self, since: i64, seen: Presence, now: i64) -> Option<(Phase, i64)> {
+        let recent = (now - since < LIMIT).then_some((self, since));
+        match (self, seen) {
+            (Phase::Starting | Phase::Off, Presence::Online) => None,
+            (Phase::Off, Presence::Away) => Some((self, since)),
+            // While it shuts down, its agent is gone first. Later, somebody
+            // has turned it on by hand.
+            (Phase::Off, Presence::AgentAway) => recent,
+            (Phase::Stopping, Presence::AgentAway | Presence::Away) => Some((Phase::Off, now)),
+            (Phase::Starting, _) | (Phase::Stopping, Presence::Online) => recent,
         }
     }
 }
@@ -147,10 +160,26 @@ impl Control {
         }
     }
 
-    async fn run(&self, http: &HttpClient, action: Action) -> anyhow::Result<()> {
+    async fn run(&self, http: &HttpClient, action: Action) -> Result<(), NotDone> {
         match self {
             Control::PowerButton(b) => b.run(http, action).await,
         }
+    }
+}
+
+/// Why an action failed, and whether it can be tried again.
+#[derive(Debug)]
+pub enum NotDone {
+    /// Surely nothing happened.
+    Nothing(anyhow::Error),
+    /// It may have happened. Doing it again could do the opposite.
+    Unknown(anyhow::Error),
+}
+
+impl NotDone {
+    fn error(self) -> anyhow::Error {
+        let (NotDone::Nothing(e) | NotDone::Unknown(e)) = self;
+        e
     }
 }
 
@@ -181,6 +210,9 @@ pub fn spawn(app: App) {
                     tracing::error!("couldn't store the power state of {id}: {e:#}");
                 }
             }
+            if let Err(e) = starts_that_worked(&app).await {
+                tracing::error!("couldn't store that a machine has started: {e:#}");
+            }
             if updates.changed().await.is_err() {
                 return;
             }
@@ -188,34 +220,70 @@ pub fn spawn(app: App) {
     });
 }
 
-/// Why `action` shouldn't be done now, if so.
+/// Jobs may turn a machine on again once it has been seen online.
+async fn starts_that_worked(app: &App) -> anyhow::Result<()> {
+    for id in app.db.job_starts()? {
+        if app.registry.status(&id).await.online {
+            app.db.end_job_start(&id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Why an action shouldn't be done now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    AlreadyOn,
+    /// Its agent doesn't answer, but it does.
+    AgentAway,
+    AlreadyStarting,
+    StillStopping,
+    MaybeOff,
+    AlreadyStopping,
+    StillStarting,
+}
+
+impl Refusal {
+    fn text(self) -> &'static str {
+        match self {
+            Refusal::AlreadyOn => "it is already on",
+            Refusal::AgentAway => {
+                "it answers on the network, but its agent doesn't. It is on or still starting, so this could shut it down"
+            }
+            Refusal::AlreadyStarting => "it is already starting",
+            Refusal::StillStopping => "it is still shutting down; try again in half a minute",
+            Refusal::MaybeOff => {
+                "it doesn't answer, so it may be off already, and this could turn it on"
+            }
+            Refusal::AlreadyStopping => "it is already shutting down",
+            Refusal::StillStarting => "it is still starting",
+        }
+    }
+}
+
 fn refusal(
     action: Action,
     presence: Presence,
     phase: Option<(Phase, i64)>,
     now: i64,
-) -> Option<&'static str> {
+) -> Option<Refusal> {
     use Presence::*;
     let phase_is = |p: Phase| phase.is_some_and(|(q, _)| q == p);
     match (action, presence) {
         (Action::ForceOff, _) => None,
-        (Action::On, Online) => Some("it is already on"),
-        (Action::On, AgentAway) => Some(
-            "it answers on the network, but its agent doesn't. It is on or still starting, so this could shut it down",
-        ),
-        (Action::On, Away) if phase_is(Phase::Starting) => Some("it is already starting"),
+        (Action::On, Online) => Some(Refusal::AlreadyOn),
+        (Action::On, AgentAway) => Some(Refusal::AgentAway),
+        (Action::On, Away) if phase_is(Phase::Starting) => Some(Refusal::AlreadyStarting),
         (Action::On, Away)
             if phase_is(Phase::Stopping)
                 || phase.is_some_and(|(p, at)| p == Phase::Off && now - at < SETTLE) =>
         {
-            Some("it is still shutting down; try again in half a minute")
+            Some(Refusal::StillStopping)
         }
         (Action::On, Away) => None,
-        (Action::Off, Away) => {
-            Some("it doesn't answer, so it may be off already, and this could turn it on")
-        }
-        (Action::Off, _) if phase_is(Phase::Stopping) => Some("it is already shutting down"),
-        (Action::Off, AgentAway) if phase_is(Phase::Starting) => Some("it is still starting"),
+        (Action::Off, Away) => Some(Refusal::MaybeOff),
+        (Action::Off, _) if phase_is(Phase::Stopping) => Some(Refusal::AlreadyStopping),
+        (Action::Off, AgentAway) if phase_is(Phase::Starting) => Some(Refusal::StillStarting),
         (Action::Off, _) => None,
     }
 }
@@ -304,19 +372,137 @@ async fn run(app: &App, id: &str, action: Action) -> ApiResult<()> {
     if let Some(why) = refusal(action, presence, app.registry.phase(id), now()) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            format!("{}: {why}", machine.name),
+            format!("{}: {}", machine.name, why.text()),
         ));
     }
-    control
-        .run(&app.power.http, action)
-        .await
-        .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+    let done = control.run(&app.power.http, action).await;
     let phase = match action {
         Action::On => Phase::Starting,
         Action::Off | Action::ForceOff => Phase::Stopping,
     };
-    app.registry.set_phase(id, phase, now());
+    let at = now();
+    // Whoever presses here takes over from jobs.
+    let stored = match &done {
+        Ok(()) => {
+            app.registry.set_phase(id, Some((phase, at)));
+            app.db.turned_by_hand(id, Some((phase, at)), at)
+        }
+        Err(NotDone::Unknown(_)) => app.db.turned_by_hand(id, None, at),
+        Err(NotDone::Nothing(_)) => Ok(()),
+    };
+    if let Err(e) = stored {
+        tracing::error!("couldn't store the power state of {id}: {e:#}");
+    }
+    done.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{:#}", e.error())))?;
     tracing::info!("power: {action:?} for {id}");
+    Ok(())
+}
+
+/// Why a job doesn't turn its machine on now.
+#[derive(Debug)]
+pub enum Wait {
+    /// It answers after all.
+    Online,
+    AgentAway,
+    Starting,
+    Stopping,
+    /// It wasn't there in time after the last press.
+    DidNotStart,
+    /// It may be on: Driftwatch didn't turn it off, and it isn't away for long.
+    MaybeOn,
+    /// Nobody waits for it any more, or it was switched off.
+    NotWanted,
+    /// Surely nothing was pressed.
+    Failed(anyhow::Error),
+}
+
+/// What a job has to wait for before it may turn its machine on, if anything.
+/// `away`: how long it has been without a break. `start`: when a job pressed,
+/// if the machine wasn't seen since.
+fn wait(
+    presence: Presence,
+    phase: Option<(Phase, i64)>,
+    away: Option<Duration>,
+    start: Option<i64>,
+    now: i64,
+) -> Option<Wait> {
+    if let Some(at) = start {
+        let recent = now - at < LIMIT;
+        return Some(if recent {
+            Wait::Starting
+        } else {
+            Wait::DidNotStart
+        });
+    }
+    match refusal(Action::On, presence, phase, now) {
+        None => {}
+        Some(Refusal::AlreadyOn) => return Some(Wait::Online),
+        Some(Refusal::AlreadyStarting) => return Some(Wait::Starting),
+        Some(Refusal::StillStopping) => return Some(Wait::Stopping),
+        // The others aren't about turning on.
+        Some(_) => return Some(Wait::AgentAway),
+    }
+    let ours = phase.is_some_and(|(p, _)| p == Phase::Off);
+    (!ours && away.is_none_or(|a| a < AWAY)).then_some(Wait::MaybeOn)
+}
+
+/// Whether somebody has turned it on a moment ago, and it isn't there yet.
+pub fn is_starting(app: &App, id: &str) -> anyhow::Result<bool> {
+    let start = app.db.job_start(id)?.map(|s| s.at);
+    let why = wait(Presence::Away, app.registry.phase(id), None, start, now());
+    Ok(matches!(why, Some(Wait::Starting)))
+}
+
+/// Turns a machine on for a job that waits for it, or says why not. `wanted`:
+/// whether it still does, asked right before the press. Whatever happens, this
+/// job never presses again, unless this one surely did nothing.
+pub async fn for_job(
+    app: &App,
+    id: &str,
+    job: &JobId,
+    wanted: impl Fn() -> bool,
+) -> Result<(), Wait> {
+    let failed = Wait::Failed;
+    let look = |presence| {
+        let start = app.db.job_start(id).map_err(failed)?;
+        let (phase, away) = (app.registry.phase(id), app.registry.away_for(id));
+        match wait(presence, phase, away, start.map(|s| s.at), now()) {
+            Some(why) => Err(why),
+            None => Ok(phase),
+        }
+    };
+    // Asking the machine takes long while it is off, so first whatever else is in the way.
+    look(Presence::Away)?;
+    let _one = app.power.busy.lock().await;
+    let machine = app.registry.get(id).await.ok_or(Wait::NotWanted)?;
+    let phase = look(machine.presence().await)?;
+    let control = app.db.power_control(id).map_err(failed)?;
+    let control = control.ok_or(Wait::NotWanted)?;
+    if !wanted() || !app.db.job_machine(id).map_err(failed)?.turn_on {
+        return Err(Wait::NotWanted);
+    }
+
+    let at = now();
+    app.registry.set_phase(id, Some((Phase::Starting, at)));
+    let before = match app.db.begin_job_start(id, job, at) {
+        Ok(Some(before)) => before,
+        other => {
+            app.registry.set_phase(id, phase);
+            return Err(other.map_or_else(failed, |_| Wait::NotWanted));
+        }
+    };
+    match control.run(&app.power.http, Action::On).await {
+        Ok(()) => tracing::info!("power: turned on {id} for job {job}"),
+        // It counts as a press.
+        Err(NotDone::Unknown(e)) => tracing::warn!("power: turning on {id} for job {job}: {e:#}"),
+        Err(NotDone::Nothing(e)) => {
+            app.registry.set_phase(id, phase);
+            app.db
+                .undo_job_start(id, job, before, phase)
+                .map_err(failed)?;
+            return Err(Wait::Failed(e));
+        }
+    }
     Ok(())
 }
 
@@ -331,23 +517,29 @@ mod tests {
     #[test]
     fn phases() {
         use Phase::*;
-        for (phase, online, after, want) in [
-            (Starting, false, 60, Some((Starting, 1000))),
-            (Starting, true, 60, None),
+        use Presence::{AgentAway, Away, Online};
+        for (phase, seen, after, want) in [
+            (Starting, Away, 60, Some((Starting, 1000))),
+            (Starting, AgentAway, 60, Some((Starting, 1000))),
+            (Starting, Online, 60, None),
             // It never came: offline is news again.
-            (Starting, false, LIMIT, None),
-            (Stopping, true, 60, Some((Stopping, 1000))),
-            (Stopping, false, 60, Some((Off, 1060))),
+            (Starting, Away, LIMIT, None),
+            (Stopping, Online, 60, Some((Stopping, 1000))),
+            (Stopping, Away, 60, Some((Off, 1060))),
+            (Stopping, AgentAway, 60, Some((Off, 1060))),
             // It never went down.
-            (Stopping, true, LIMIT, None),
-            (Off, false, 90 * 86_400, Some((Off, 1000))),
+            (Stopping, Online, LIMIT, None),
+            (Off, Away, 90 * 86_400, Some((Off, 1000))),
+            // Its agent is gone before the rest is.
+            (Off, AgentAway, 60, Some((Off, 1000))),
             // Someone turned it on by hand.
-            (Off, true, 60, None),
+            (Off, AgentAway, LIMIT, None),
+            (Off, Online, 60, None),
         ] {
             assert_eq!(
-                phase.after_poll(1000, online, 1000 + after),
+                phase.after_poll(1000, seen, 1000 + after),
                 want,
-                "{phase:?} {online} {after}"
+                "{phase:?} {seen:?} {after}"
             );
             assert_eq!(Phase::parse(phase.name()), Some(phase));
         }
@@ -373,6 +565,53 @@ mod tests {
         assert!(no(Action::Off, AgentAway, Some((Phase::Starting, 900))));
         for p in [Online, AgentAway, Away] {
             assert!(!no(Action::ForceOff, p, Some((Phase::Stopping, 900))));
+        }
+    }
+
+    /// The same for jobs, which are stricter.
+    #[test]
+    fn what_jobs_wait_for() {
+        use Presence::*;
+        let long = Some(AWAY);
+        let short = Some(AWAY - Duration::from_secs(1));
+        let phase = |p, ago| Some((p, 10_000 - ago));
+        let says = |presence, phase, away, start: Option<i64>| {
+            let start = start.map(|ago| 10_000 - ago);
+            match wait(presence, phase, away, start, 10_000) {
+                None => "press".to_string(),
+                Some(w) => format!("{w:?}"),
+            }
+        };
+        for (presence, phase, away, start, want) in [
+            // Turned off from here: at once, but not before it is down.
+            (Away, phase(Phase::Off, SETTLE), None, None, "press"),
+            (Away, phase(Phase::Off, SETTLE - 1), long, None, "Stopping"),
+            (Away, phase(Phase::Stopping, 60), long, None, "Stopping"),
+            // By somebody else, or not at all: only after a while.
+            (Away, None, None, None, "MaybeOn"),
+            (Away, None, short, None, "MaybeOn"),
+            (Away, None, long, None, "press"),
+            // Somebody has pressed in the UI.
+            (Away, phase(Phase::Starting, 60), long, None, "Starting"),
+            // It is on, whatever else is known.
+            (Online, None, long, None, "Online"),
+            (Online, phase(Phase::Off, 900), long, None, "Online"),
+            (AgentAway, None, long, None, "AgentAway"),
+            (AgentAway, phase(Phase::Off, 900), long, None, "AgentAway"),
+            // A job has pressed. Nothing else counts until it is seen.
+            (Away, None, long, Some(0), "Starting"),
+            (Away, None, long, Some(LIMIT - 1), "Starting"),
+            (Away, None, long, Some(LIMIT), "DidNotStart"),
+            (
+                Away,
+                phase(Phase::Off, 900),
+                long,
+                Some(90 * 86_400),
+                "DidNotStart",
+            ),
+        ] {
+            let what = format!("{presence:?} {phase:?} {away:?} {start:?}");
+            assert_eq!(says(presence, phase, away, start), want, "{what}");
         }
     }
 
@@ -475,7 +714,7 @@ mod tests {
         let t = testing::app(None).await;
         let on = settings(&button.address, Some(PASSWORD));
         assert_eq!(put(&t.app, "nas", on).await.0, 200);
-        t.app.registry.set_phase("nas", Phase::Off, 1234);
+        t.app.registry.set_phase("nas", Some((Phase::Off, 1234)));
         // A reload of the list keeps what is newer than the database.
         t.app.reload_machines().await.unwrap();
         assert_eq!(t.app.registry.phase("nas"), Some((Phase::Off, 1234)));

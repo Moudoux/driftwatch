@@ -6,6 +6,7 @@
 //!   copied from one side to the other.
 //! - `run.rs`: one task for each machine. Only it changes something on the machine's agent, so requests can't overtake
 //!   each other.
+//! - `turn_on.rs`: turning a machine on for a job that waits for it. The rules are in `power`.
 //! - `logs.rs`: the end of each job's log, stored before its container is removed.
 //! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
 //! - `limits.rs`: how much a job may use, for each machine and each key.
@@ -24,6 +25,7 @@ pub mod settings;
 pub mod streams;
 #[cfg(test)]
 mod tests;
+mod turn_on;
 pub mod web;
 
 use std::collections::{HashMap, HashSet};
@@ -99,6 +101,9 @@ impl Default for Times {
 #[serde(rename_all = "camelCase")]
 pub struct MachineSettings {
     pub accepts: bool,
+    /// Jobs that wait may turn it on, if it has power control.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_on: bool,
     /// For each job.
     #[serde(default, skip_serializing_if = "limits::Limits::is_empty")]
     pub limits: limits::Limits,

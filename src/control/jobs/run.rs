@@ -2,7 +2,7 @@
 //!
 //! | State | Goes on when |
 //! |---|---|
-//! | `queued` | The submitter is there, the agent is ready and has no other job. Then it sends the variables, and the agent gets the job |
+//! | `queued` | The submitter is there, the agent is ready and has no other job. Then it sends the variables, and the agent gets the job. While the machine is off, the job may turn it on (`turn_on.rs`) |
 //! | `preparing`, `running`, `finishing` | The agent says so |
 //! | (ended well) | The submitter has synced its files |
 //! | (decided) | The agent has removed everything. How it ends is stored before that, and the first decision counts. So is the end of its log |
@@ -21,6 +21,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
+use super::turn_on::{self, Why};
 use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, until};
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
@@ -80,20 +81,26 @@ async fn task(app: App, machine: String, wake: Arc<Notify>) {
             app.jobs.workers.lock().unwrap().remove(&machine);
             return;
         }
-        let pause = match link.turn().await {
-            Ok(true) => continue,
-            Ok(false) => {
+        let turn = link.turn().await;
+        let why = match turn {
+            Ok(Turn::More) => continue,
+            Ok(Turn::Idle) => None,
+            Ok(Turn::Waits(why)) => Some(why),
+            Err(e) => Some(Why::new(format!("{e:#}"))),
+        };
+        let pause = match why {
+            None => {
                 said.clear();
                 app.jobs.times.idle
             }
-            Err(e) => {
-                let e = format!("{e:#}");
+            Some(why) => {
                 // Also a job that came after the machine said so first.
-                link.waiting(Some(&e));
+                link.waiting(&why);
                 // A machine that is off says the same every time.
-                if e != said {
-                    tracing::info!("jobs on '{machine}': {e}");
-                    said = e;
+                let why = why.detail.unwrap_or_default();
+                if why != said {
+                    tracing::info!("jobs on '{machine}': {why}");
+                    said = why;
                 }
                 // Nothing of a job is at stake here, and the machine may be off for long.
                 app.jobs.times.retry * 5
@@ -113,6 +120,14 @@ struct Link {
     introduced: bool,
     /// When the agent was last there.
     seen: Instant,
+}
+
+/// What came of one step.
+enum Turn {
+    /// There may be more to do at once.
+    More,
+    Idle,
+    Waits(Why),
 }
 
 /// How a job's stay with its agent ended.
@@ -139,28 +154,42 @@ impl Link {
     }
 
     /// Tells the jobs that wait why they do, or that nothing is wrong with the machine any more.
-    fn waiting(&self, why: Option<&str>) {
-        let all: Vec<Arc<Live>> = self
+    fn waiting(&self, why: &Why) {
+        let mut all: Vec<Arc<Live>> = self
             .app
             .jobs
             .live
             .lock()
             .unwrap()
             .values()
+            .filter(|j| j.machine == self.machine && !j.seat.lock().unwrap().taken)
             .cloned()
             .collect();
-        for job in all.iter().filter(|j| j.machine == self.machine) {
-            if !job.seat.lock().unwrap().taken {
-                job.change(|v| v.detail = why.map(Into::into));
+        // Jobs can come within one second, and then their rows have the order.
+        let order = self.rows().unwrap_or_default();
+        all.sort_by_key(|j| order.iter().position(|r| r.id == j.id));
+        let mut starting = why.starting;
+        for job in all {
+            let first = starting.filter(|_| job.is_attached());
+            if first.is_some() {
+                starting = None;
             }
+            job.change(|v| {
+                // Somebody has just ended it.
+                if v.exit.is_some() {
+                    return;
+                }
+                // Only shown. In the database it is `queued`: the agent doesn't have it.
+                v.state = first.map_or(State::Queued, |_| State::StartingMachine);
+                v.detail = first.map(Into::into).or_else(|| why.detail.clone());
+            });
         }
     }
 
-    /// One step: `true` if there may be more to do at once.
-    async fn turn(&mut self) -> Result<bool> {
+    async fn turn(&mut self) -> Result<Turn> {
         let rows = self.rows()?;
         if rows.is_empty() && !self.app.db.job_machine(&self.machine)?.accepts {
-            return Ok(false);
+            return Ok(Turn::Idle);
         }
         // First what is there already, so that only one job runs at a time.
         if let Some(row) = rows.iter().find(|r| r.state != State::Queued) {
@@ -172,21 +201,33 @@ impl Link {
                     self.app.db.end_job(&row.id, row.state, true)?;
                 }
             }
-            return Ok(true);
+            return Ok(Turn::More);
         }
-        let worker = self.hello(None).await?;
-        let next = rows.iter().find_map(|r| {
-            let live = self.app.jobs.get(&r.id)?;
-            (live.is_attached() && live.outcome().is_none()).then_some(live)
-        });
-        let Some(live) = next else { return Ok(false) };
+        let waiting: Vec<(Arc<Live>, bool)> = rows
+            .iter()
+            .filter_map(|r| Some((self.app.jobs.get(&r.id)?, r.pressed)))
+            .collect();
+        let worker = match self.hello(None).await {
+            Ok(worker) => worker,
+            Err(e) => {
+                let e = format!("{e:#}");
+                let why = turn_on::try_it(&self.app, &self.machine, &waiting, &e).await?;
+                return Ok(why.map_or(Turn::More, Turn::Waits));
+            }
+        };
+        self.app.db.end_job_start(&self.machine)?;
+        let mut waiting = waiting.into_iter().map(|(live, _)| live);
+        let next = waiting.find(|j| j.is_attached() && j.outcome().is_none());
+        let Some(live) = next else {
+            return Ok(Turn::Idle);
+        };
         if !worker.ready {
             let why = worker.problem.unwrap_or_else(|| "no reason given".into());
             return Err(anyhow!("the machine can't run jobs: {why}"));
         }
-        self.waiting(None);
+        self.waiting(&Why::default());
         self.start(&live, &worker).await?;
-        Ok(true)
+        Ok(Turn::More)
     }
 
     /// Asks the agent how it is, and tells it which jobs exist if it doesn't know that from this process.

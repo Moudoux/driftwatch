@@ -480,6 +480,10 @@ export interface JobPage {
 
 export interface MachineJobs {
   accepts: boolean;
+  /** It has power control. Without it, `turnOn` does nothing. */
+  power: boolean;
+  /** Jobs that wait turn it on. */
+  turnOn: boolean;
   limits: JobLimits;
   worker: { arch: string; cpus: number; memoryMb: number } | null;
   /** Why it can't run jobs. */

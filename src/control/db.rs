@@ -284,17 +284,26 @@ CREATE TABLE IF NOT EXISTS job_keys (
     expires_at   INTEGER NOT NULL,
     last_used_at INTEGER
 );
--- settings: jobs::MachineSettings as JSON. turned_on_at: a job turned the
--- machine on (not used yet).
+-- settings: jobs::MachineSettings as JSON. turned_on_at: when a job turned the
+-- machine on, unless somebody has pressed in the UI since. It may be off again.
 CREATE TABLE IF NOT EXISTS job_machines (
     machine      TEXT PRIMARY KEY,
     settings     TEXT NOT NULL,
     turned_on_at INTEGER
 );
+-- Machines that a job turned on and that weren't seen online since. As long as
+-- there is a row, no job turns the machine on. job: NULL if it was a press in
+-- the UI that may not have worked.
+CREATE TABLE IF NOT EXISTS job_starts (
+    machine TEXT PRIMARY KEY,
+    job     TEXT,
+    at      INTEGER NOT NULL
+);
 -- Jobs, kept 30 days. spec: what the submitter asked for, with the names of
 -- its variables but never their values, and without the arguments once the
 -- agent has them. outcome: how it ends, stored before anything is removed.
 -- spec.got: the CPUs, memory and run time that it got when it started.
+-- spec.pressedAt: when it turned its machine on.
 -- removed: nothing of it is left on the worker.
 CREATE TABLE IF NOT EXISTS jobs (
     id          TEXT PRIMARY KEY,
@@ -512,6 +521,7 @@ impl Db {
             "container_images",
             "machine_power",
             "job_machines",
+            "job_starts",
             "jobs",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
@@ -573,11 +583,18 @@ impl Db {
         Ok(())
     }
 
+    /// Jobs don't turn it on either, until that is switched on again.
     pub fn delete_power_control(&self, machine: &str) -> Result<bool> {
-        Ok(self
-            .conn()
-            .execute("DELETE FROM machine_power WHERE machine = ?1", [machine])?
-            > 0)
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE job_machines SET settings = json_remove(settings, '$.turnOn')
+             WHERE machine = ?1 AND json_valid(settings)",
+            [machine],
+        )?;
+        let n = tx.execute("DELETE FROM machine_power WHERE machine = ?1", [machine])?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// Writes only a change.

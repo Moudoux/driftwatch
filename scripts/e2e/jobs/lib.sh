@@ -52,12 +52,12 @@ docker_jobs() {
 		-e DRIFTWATCH_JOBS_ADDRESS=$AGENT localhost/lab:1 driftwatch >/dev/null
 }
 docker_api() {
-	docker run -d --name lab-docker-api --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
+	docker run -d --init --name lab-docker-api --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /var/run/docker.sock:/var/run/docker.sock:ro localhost/lab:1 \
 		driftwatch-lab docker-api listen=0.0.0.0:2375 socket=/var/run/docker.sock >/dev/null
 }
-agent() { # Not with `--userns host`: it has to have the ids that jobs have.
-	docker run -d --name lab-agent --network agent-net --ip $AGENT -u 1000:1000 "${SAFE[@]}" -v /srv/docker-jobs:/run/docker-jobs \
+agent() { # with PUBLISH, also at that port of the guest. Not with `--userns host`: it has to have the ids that jobs have.
+	docker run -d --name lab-agent --network agent-net --ip $AGENT ${PUBLISH:+-p $PUBLISH:7443} -u 1000:1000 "${SAFE[@]}" -v /srv/docker-jobs:/run/docker-jobs \
 		-e DRIFTWATCH_MODE=agent -e DRIFTWATCH_DOCKER=tcp://lab-docker-api:2375 -e DRIFTWATCH_JOBS_DOCKER=/run/docker-jobs/jobs.sock -e DRIFTWATCH_JOBS_ADDRESS=$AGENT \
 		-e DRIFTWATCH_LOG=info,driftwatch=debug --env-file /root/agent.env localhost/lab:1 driftwatch >/dev/null
 }

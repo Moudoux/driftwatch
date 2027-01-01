@@ -11,6 +11,7 @@ use super::{Db, now};
 use crate::control::jobs::limits::Got;
 use crate::control::jobs::logs::JobLog;
 use crate::control::jobs::{MachineSettings, Outcome, Spec};
+use crate::control::power::Phase;
 use crate::jobs::JobId;
 use driftwatch_proto::State;
 
@@ -45,9 +46,19 @@ pub struct JobRow {
     pub export_path: Option<String>,
     /// Also since then, but not if an older version gave it to the agent.
     pub got: Option<Got>,
+    /// It has turned its machine on, which a job does once at most.
+    pub pressed: bool,
     pub resume_hash: Vec<u8>,
     pub created_at: i64,
     pub started_at: Option<i64>,
+}
+
+/// A machine that was turned on for a job, and wasn't seen since.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobStart {
+    /// `None`: in the UI, and it isn't known whether that worked.
+    pub job: Option<String>,
+    pub at: i64,
 }
 
 /// A job for the web UI.
@@ -97,9 +108,12 @@ pub struct Given<'a> {
 
 /// What `jobs.spec` has next to the `Spec`, which ignores it.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Extra {
     #[serde(default)]
     got: Option<Got>,
+    #[serde(default)]
+    pressed_at: Option<i64>,
 }
 
 const KEY: &str =
@@ -168,11 +182,13 @@ fn listed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedJob> {
 fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
     let outcome: Option<String> = r.get(5)?;
     let spec: String = r.get(3)?;
+    let extra: Extra = json(3, &spec)?;
     Ok(JobRow {
         id: json(0, &format!("{:?}", r.get::<_, String>(0)?))?,
         key_id: r.get(1)?,
         machine: r.get(2)?,
-        got: json::<Extra>(3, &spec)?.got,
+        got: extra.got,
+        pressed: extra.pressed_at.is_some(),
         spec: json(3, &spec)?,
         state: json(4, &format!("{:?}", r.get::<_, String>(4)?))?,
         outcome: outcome.map(|o| json(5, &o)).transpose()?,
@@ -314,6 +330,137 @@ impl Db {
         )?;
         let rows = q.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // ---- turning machines on ----
+
+    pub fn job_start(&self, machine: &str) -> Result<Option<JobStart>> {
+        let sql = "SELECT job, at FROM job_starts WHERE machine = ?1";
+        let row = |r: &rusqlite::Row<'_>| {
+            Ok(JobStart {
+                job: r.get(0)?,
+                at: r.get(1)?,
+            })
+        };
+        Ok(self.conn().query_row(sql, [machine], row).optional()?)
+    }
+
+    /// The machines with one.
+    pub fn job_starts(&self) -> Result<Vec<String>> {
+        let c = self.conn();
+        let mut q = c.prepare("SELECT machine FROM job_starts")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The machine was seen online.
+    pub fn end_job_start(&self, machine: &str) -> Result<()> {
+        self.conn()
+            .execute("DELETE FROM job_starts WHERE machine = ?1", [machine])?;
+        Ok(())
+    }
+
+    /// Right before a job turns its machine on: all that has to be known after a crash. `None` if the job may not, since it is
+    /// over or has done it before. Otherwise the `turned_on_at` until now.
+    pub fn begin_job_start(
+        &self,
+        machine: &str,
+        job: &JobId,
+        at: i64,
+    ) -> Result<Option<Option<i64>>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let job = job.to_string();
+        let changed = tx.execute(
+            "UPDATE jobs SET spec = json_set(spec, '$.pressedAt', ?2)
+             WHERE id = ?1 AND state = ?3 AND outcome IS NULL AND json_extract(spec, '$.pressedAt') IS NULL",
+            params![job, at, name(State::Queued)],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let before = tx.query_row(
+            "SELECT turned_on_at FROM job_machines WHERE machine = ?1",
+            [machine],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE job_machines SET turned_on_at = ?2 WHERE machine = ?1",
+            params![machine, at],
+        )?;
+        // Not if there is one.
+        tx.execute(
+            "INSERT INTO job_starts (machine, job, at) VALUES (?1, ?2, ?3)",
+            params![machine, job, at],
+        )?;
+        store_phase(&tx, machine, Some((Phase::Starting, at)))?;
+        tx.commit()?;
+        Ok(Some(before))
+    }
+
+    /// Surely nothing was pressed.
+    pub fn undo_job_start(
+        &self,
+        machine: &str,
+        job: &JobId,
+        turned_on_at: Option<i64>,
+        phase: Option<(Phase, i64)>,
+    ) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE jobs SET spec = json_remove(spec, '$.pressedAt') WHERE id = ?1",
+            [job.to_string()],
+        )?;
+        tx.execute(
+            "UPDATE job_machines SET turned_on_at = ?2 WHERE machine = ?1",
+            params![machine, turned_on_at],
+        )?;
+        tx.execute("DELETE FROM job_starts WHERE machine = ?1", [machine])?;
+        store_phase(&tx, machine, phase)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Somebody has pressed in the UI, so the machine isn't the jobs' any more. Without a `phase` it isn't known whether that
+    /// worked: then no job presses until the machine is seen.
+    pub fn turned_by_hand(
+        &self,
+        machine: &str,
+        phase: Option<(Phase, i64)>,
+        at: i64,
+    ) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE job_machines SET turned_on_at = NULL WHERE machine = ?1",
+            [machine],
+        )?;
+        tx.execute("DELETE FROM job_starts WHERE machine = ?1", [machine])?;
+        if phase.is_some() {
+            store_phase(&tx, machine, phase)?;
+        } else {
+            tx.execute(
+                "INSERT INTO job_starts (machine, job, at) VALUES (?1, NULL, ?2)",
+                params![machine, at],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn turned_on_at(&self, machine: &str) -> Option<i64> {
+        let sql = "SELECT turned_on_at FROM job_machines WHERE machine = ?1";
+        self.conn().query_row(sql, [machine], |r| r.get(0)).unwrap()
+    }
+
+    /// As if the press had been so many seconds earlier.
+    #[cfg(test)]
+    pub fn age_job_start(&self, machine: &str, seconds: i64) {
+        let sql = "UPDATE job_starts SET at = at - ?2 WHERE machine = ?1";
+        let changed = self.conn().execute(sql, params![machine, seconds]);
+        assert_eq!(changed.unwrap(), 1);
     }
 
     // ---- jobs ----
@@ -584,6 +731,17 @@ impl Db {
         let rows = q.query_map([machine], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+fn store_phase(
+    c: &rusqlite::Connection,
+    machine: &str,
+    phase: Option<(Phase, i64)>,
+) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE machine_power SET phase = ?2, phase_at = ?3 WHERE machine = ?1",
+        params![machine, phase.map(|p| p.0.name()), phase.map(|p| p.1)],
+    )
 }
 
 /// For lists that people look at: one bad row mustn't hide the others.

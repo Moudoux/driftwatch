@@ -213,7 +213,7 @@ dw run --on desktop -v ./videos:/data ghcr.io/example/worker process /data
 
 - Reads and writes go to your folder as they happen. Nothing is copied over and back, and new files belong to you.
 - The output goes to your terminal, and `dw` ends with the container's exit code, once every write has arrived. Ctrl-C cancels the job and removes everything of it.
-- One job at a time runs on a machine, the oldest first. The machine has to be on: jobs don't press a power button yet.
+- One job at a time runs on a machine, the oldest first. A machine with [power control](#power-control) can be [turned on for jobs](#turning-the-machine-on). Driftwatch doesn't turn it off again yet.
 - Files go over the LAN only, never over Tailscale, and they are encrypted on the way. Through a Raspberry Pi 4 as the control machine, that is 40 to 60 MB/s. It suits jobs that compute a lot for each byte, and less so ones that open many small files.
 - Images have to be public, or already on the machine.
 
@@ -256,6 +256,13 @@ Going back to an agent without jobs: Tailscale remembers the port it passes on. 
 #### Limits
 
 A machine and a key can each have limits for the CPUs, memory and run time of a job, and the lower one counts. A job that asks for more is refused. One that asks for nothing gets all CPUs, 80% of the machine's memory and 24 hours, or the limit if that is lower. A key can have 20 jobs that wait or run, unless you change that; all keys together 200. Jobs that wait keep what they asked for when a limit changes.
+
+#### Turning the machine on
+
+With [power control](#power-control), *Settings → Agents → ⋯ → Jobs* has the switch *Turn on for jobs*. It is off at first. A job that waits then turns the machine on, and the *Jobs* page and `dw` say so.
+
+- **At once if you turned it off in Driftwatch.** Otherwise only after it hasn't answered for 10 minutes, since a power button does the same for on and off. **A machine that is on but can't be reached for that long is shut down by this**, such as when Tailscale is down. Leave the switch off if that would be bad.
+- **Once for each job.** If the machine isn't there after 10 minutes, the job fails, and no other job tries until the machine was online or you turn it on in the web UI.
 
 #### Good to know
 

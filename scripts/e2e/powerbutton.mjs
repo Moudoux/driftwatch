@@ -1,10 +1,10 @@
 // A stand-in for the ESP8266 power button (src/control/power/button.rs): the
 // same digest login (user "power") and routes. Prints each press.
-// Usage: node powerbutton.mjs <port> <password>
+// Usage: node powerbutton.mjs <port> <password> [address, 127.0.0.1 without it]
 import { createHash, randomBytes } from "node:crypto";
 import http from "node:http";
 
-const [port, password] = process.argv.slice(2);
+const [port, password, address = "127.0.0.1"] = process.argv.slice(2);
 const REALM = "PC power button";
 const md5 = (s) => createHash("md5").update(s).digest("hex");
 const hex = () => randomBytes(16).toString("hex");
@@ -35,4 +35,4 @@ http
     }
     res.writeHead(404).end();
   })
-  .listen(Number(port), "127.0.0.1");
+  .listen(Number(port), address);

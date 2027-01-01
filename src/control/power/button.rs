@@ -20,7 +20,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::Action;
+use super::{Action, NotDone};
 use crate::control::outbound::HttpClient;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -169,10 +169,12 @@ fn authorization(
 
 impl PowerButton {
     pub async fn check(&self, http: &HttpClient) -> Result<()> {
-        self.request(http, Method::GET, "/").await
+        self.request(http, Method::GET, "/")
+            .await
+            .map_err(NotDone::error)
     }
 
-    pub async fn run(&self, http: &HttpClient, action: Action) -> Result<()> {
+    pub async fn run(&self, http: &HttpClient, action: Action) -> Result<(), NotDone> {
         let path = match action {
             Action::On | Action::Off => "/press",
             Action::ForceOff => "/force-off",
@@ -180,9 +182,42 @@ impl PowerButton {
         self.request(http, Method::POST, path).await
     }
 
-    async fn request(&self, http: &HttpClient, method: Method, path: &str) -> Result<()> {
-        // Always the page first: it presses nothing, and says what to log in to.
-        let mut res = http
+    async fn request(&self, http: &HttpClient, method: Method, path: &str) -> Result<(), NotDone> {
+        let mut res = self.ask(http).await.map_err(NotDone::Nothing)?;
+        for _ in 0..2 {
+            let request = self
+                .challenge(&res)
+                .and_then(|c| self.build(&method, path, Some(&c)))
+                .map_err(NotDone::Nothing)?;
+            res = http.fetch(request).await.map_err(|e| {
+                if method == Method::POST {
+                    NotDone::Unknown(anyhow!("no answer from the power button ({e:#}). It may have pressed anyway: see what the machine does before you try again"))
+                } else {
+                    NotDone::Nothing(self.unreachable(e))
+                }
+            })?;
+            if res.status() != StatusCode::UNAUTHORIZED {
+                break;
+            }
+        }
+        match res.status() {
+            s if s.is_success() => Ok(()),
+            StatusCode::UNAUTHORIZED => Err(NotDone::Nothing(anyhow!(
+                "the power button doesn't take this user name and password"
+            ))),
+            // By somebody else, so what comes of it isn't known here.
+            StatusCode::CONFLICT => Err(NotDone::Unknown(anyhow!(
+                "the button is being pressed right now"
+            ))),
+            s => Err(NotDone::Unknown(anyhow!(
+                "the power button answered with HTTP {s}"
+            ))),
+        }
+    }
+
+    /// The page first, always: it presses nothing, and says what to log in to.
+    async fn ask(&self, http: &HttpClient) -> Result<Response<Bytes>> {
+        let res = http
             .fetch(self.build(&Method::GET, "/", None)?)
             .await
             .map_err(|e| self.unreachable(e))?;
@@ -195,30 +230,7 @@ impl PowerButton {
                 self.address
             );
         }
-        for _ in 0..2 {
-            let challenge = self.challenge(&res)?;
-            res = http
-                .fetch(self.build(&method, path, Some(&challenge))?)
-                .await
-                .map_err(|e| {
-                    if method == Method::POST {
-                        anyhow!("no answer from the power button ({e:#}). It may have pressed anyway: see what the machine does before you try again")
-                    } else {
-                        self.unreachable(e)
-                    }
-                })?;
-            if res.status() != StatusCode::UNAUTHORIZED {
-                break;
-            }
-        }
-        match res.status() {
-            s if s.is_success() => Ok(()),
-            StatusCode::UNAUTHORIZED => {
-                bail!("the power button doesn't take this user name and password")
-            }
-            StatusCode::CONFLICT => bail!("the button is being pressed right now"),
-            s => bail!("the power button answered with HTTP {s}"),
-        }
+        Ok(res)
     }
 
     fn unreachable(&self, e: anyhow::Error) -> anyhow::Error {
@@ -373,6 +385,11 @@ pub mod tests {
             self.inner.lock().unwrap().presses.clone()
         }
 
+        /// Presses, but never answers.
+        pub fn hang(&self, hang: bool) {
+            self.inner.lock().unwrap().hang = hang;
+        }
+
         fn client(&self, password: &str) -> PowerButton {
             PowerButton {
                 address: self.address.clone(),
@@ -460,6 +477,8 @@ pub mod tests {
             .run(&http(), Action::On)
             .await
             .unwrap_err();
+        assert!(matches!(e, NotDone::Nothing(_)), "it may be tried again");
+        let e = e.error();
         assert!(e.to_string().contains("user name and password"), "{e}");
         assert_eq!(b.presses().len(), 2);
 
@@ -479,6 +498,8 @@ pub mod tests {
             .run(&http(), Action::On)
             .await
             .unwrap_err();
+        assert!(matches!(e, NotDone::Unknown(_)), "it would press again");
+        let e = e.error();
         assert!(e.to_string().contains("may have pressed"), "{e}");
         assert_eq!(b.presses(), ["/press"]);
     }

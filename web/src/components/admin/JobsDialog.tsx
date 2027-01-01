@@ -7,7 +7,7 @@ import { LimitFields, useLimits } from "./Limits";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
 
-/** Whether a machine accepts jobs, how much one may use, and what its agent says about that. The switch works at once. */
+/** Whether a machine accepts jobs, how much one may use, and what its agent says about that. The switches work at once. */
 export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClose: () => void; onSaved: () => void }) {
   const [jobs, setJobs] = useState<MachineJobs | null>(null);
   const [busy, setBusy] = useState(false);
@@ -31,7 +31,7 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
     try {
       const saved = await api.setMachineJobs(agent.id, change);
       setJobs((j) => j && { ...j, ...saved });
-      // The switch leaves alone what is being typed.
+      // A switch leaves alone what is being typed.
       if ("limits" in change) limits.reset(saved.limits);
       toast(says);
       onSaved();
@@ -80,6 +80,17 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
                 void save({ accepts }, accepts ? `${agent.name} accepts jobs` : `${agent.name} no longer accepts jobs`)
               }
             />
+            {jobs.power && (
+              <SettingRow
+                title="Turn on for jobs"
+                description="A job that waits turns the machine on. If it wasn't turned off here, only after 10 minutes without an answer: if it is on and just can't be reached, this shuts it down."
+                checked={jobs.turnOn}
+                disabled={busy}
+                onChange={(turnOn) =>
+                  void save({ turnOn }, turnOn ? `Jobs can turn on ${agent.name}` : `Jobs no longer turn on ${agent.name}`)
+                }
+              />
+            )}
           </Card>
           <LimitFields
             of={limits}

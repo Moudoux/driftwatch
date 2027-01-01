@@ -40,9 +40,16 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
             Err(e) => (None, Some(e.to_string())),
         },
     };
-    let MachineSettings { accepts, limits } = app.db.job_machine(&id)?;
+    let MachineSettings {
+        accepts,
+        turn_on,
+        limits,
+    } = app.db.job_machine(&id)?;
     Ok(Json(json!({
         "accepts": accepts,
+        // Only means something with power control.
+        "power": app.registry.power(&id).is_some(),
+        "turnOn": turn_on,
         "limits": limits,
         "worker": worker,
         "problem": problem,
@@ -51,9 +58,10 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
 
 /// What is left out stays as it is.
 #[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct SaveBody {
     pub accepts: Option<bool>,
+    pub turn_on: Option<bool>,
     /// All of them: one that isn't there is no limit.
     pub limits: Option<Limits>,
 }
@@ -75,6 +83,12 @@ pub async fn save(
         settings.limits = limits;
     }
     settings.accepts = b.accepts.unwrap_or(settings.accepts);
+    if b.turn_on == Some(true) && app.registry.power(&id).is_none() {
+        return Err(ApiError::bad_request(
+            "set up power control for this machine first",
+        ));
+    }
+    settings.turn_on = b.turn_on.unwrap_or(settings.turn_on);
     app.db.set_job_machine(&id, &settings)?;
     run::ensure(&app, &id);
     if let Some(accepts) = b.accepts {
@@ -85,11 +99,21 @@ pub async fn save(
         };
         tracing::info!("'{id}' {does} jobs");
     }
+    if let Some(turn_on) = b.turn_on {
+        let may = if turn_on { "may" } else { "may not" };
+        tracing::info!("jobs {may} turn on '{id}'");
+    }
     if b.limits.is_some() {
         tracing::info!("changed the limits for jobs on '{id}'");
     }
-    let MachineSettings { accepts, limits } = settings;
-    Ok(Json(json!({ "accepts": accepts, "limits": limits })))
+    let MachineSettings {
+        accepts,
+        turn_on,
+        limits,
+    } = settings;
+    Ok(Json(
+        json!({ "accepts": accepts, "turnOn": turn_on, "limits": limits }),
+    ))
 }
 
 /// `GET /api/jobs/lan`: where agents reach Driftwatch on the LAN, checked now.

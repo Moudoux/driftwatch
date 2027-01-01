@@ -470,6 +470,7 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
             port: None,
             export_path: None,
             got: None,
+            pressed: false,
             resume_hash,
             created_at: now(),
             started_at: None,

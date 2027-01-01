@@ -3,6 +3,7 @@
 //   state `ready`: after `ui.sh` in the VM.
 //   state `old`: after `ui.sh old`, with an agent from before jobs. Only the dialog of the machine is looked at.
 //   states `empty` and `jobs`: the Jobs page, after `ui.sh empty` and then `ui.sh jobs`.
+//   state `starts`: the Jobs page while a job turns its machine on, together with `power.sh off`.
 //   state `containers`: the log viewer with containers, right after `ui.sh containers`.
 // Chrome has to run already, with this debugging port, 9377 or CHROME_PORT without it (see README.md). A sandboxed node may not get the variable. It never prints a key.
 import fs from "node:fs";
@@ -352,6 +353,28 @@ async function jobsPage() {
   check("nothing is left", (await list()).open.length === 0 && (await says(later.id, "Cancelled")));
 }
 
+async function startingMachine() {
+  await open("/jobs");
+  await until("a job waits until the machine is off", "text().includes('The machine is shutting down, and is turned on after that')", 90_000);
+  const [job] = (await api("/jobs")).open;
+  check("it waits", job.state === "queued" && (await shows("Waiting")));
+  await looks("jobs-stopping");
+  await until("the machine starts", "text().includes('Starting the machine')", 90_000);
+  check("and who started it", await shows("Turned on for a job"));
+  await shot("jobs-starting");
+  // Not loaded again: Driftwatch restarts about now.
+  await clickAt(`document.querySelector('a[href="#/jobs/${job.id}"]')`);
+  await until("so does the job's page", "text().includes('Starting the machine') && text().includes('Turned on for a job')");
+  await shot("job-starting");
+  await phone(true);
+  await dark(true);
+  await shot("job-starting-phone-dark");
+  await phone(false);
+  await dark(false);
+  await until("it runs and ends", logShows("it works"), 90_000);
+  await until("well", "text().includes('Done')", 20_000);
+}
+
 async function containerLogs() {
   await open("/m/worker/c/lab-brief");
   await until("a container's log", logShows("hello"), 20_000);
@@ -382,8 +405,8 @@ async function containerLogs() {
   await shot("project");
 }
 
-if (["empty", "jobs", "containers"].includes(state)) {
-  await { empty: emptyPage, jobs: jobsPage, containers: containerLogs }[state]();
+if (["empty", "jobs", "starts", "containers"].includes(state)) {
+  await { empty: emptyPage, jobs: jobsPage, starts: startingMachine, containers: containerLogs }[state]();
   await done();
 }
 
@@ -410,6 +433,7 @@ if (state === "old") {
   await until("the switch is there", "!!document.querySelector('[role=dialog] [role=switch]')");
   const on = () => js("document.querySelector('[role=dialog] [role=switch]').getAttribute('aria-checked') === 'true'");
   check("it is on, and there is no problem", (await on()) && !(await shows("Not ready")));
+  check("nothing about turning it on, without power control", !(await shows("Turn on for jobs")));
   await shot("machine");
   await click("Jobs on Worker");
   check("a click on the title changes nothing", (await on()) && (await accepts()));
@@ -470,6 +494,34 @@ if (state === "old") {
   check("as they were", (await limitFields()) === " 1.5 GB 2 hours");
   await key("Escape", 27);
   check("Escape closes it", !(await isOpen()));
+
+  // ---- turning it on ----
+
+  // `ui.sh` has put a power button into the database. A change to the machine makes Driftwatch read it.
+  const settings = () => api("/machines/worker/jobs");
+  check("refused without power control", !(await settings()).power && (await js("fetch('/api/machines/worker/jobs', {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: '{\"turnOn\": true}'}).then((r) => r.status)")) === 400);
+  const { agent } = (await api("/agents")).find((a) => a.agent.id === "worker");
+  await js(`fetch('/api/agents/worker', {method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: ${JSON.stringify(JSON.stringify({ name: agent.name, address: agent.address, port: agent.port }))}}).then((r) => r.ok)`);
+  await menu("Worker", "Jobs");
+  await until("there is a second switch", "top_().querySelectorAll('[role=switch]').length === 2");
+  const switches = () => js("[...top_().querySelectorAll('[role=switch]')].map((s) => s.getAttribute('aria-checked')).join()");
+  check("it is off at first", (await shows("Turn on for jobs")) && (await switches()) === "true,false" && (await settings()).turnOn === false);
+  await fill("CPUs", "3");
+  await click("Turn on for jobs", "span");
+  await sleep(400);
+  check("a click on its text turns it on, and only it", (await switches()) === "true,true" && (await settings()).turnOn === true && (await settings()).accepts);
+  check("what is typed stays", (await limitFields()) === "3 1.5 GB 2 hours" && (await limits()) === '{"memoryMb":1536,"timeout":7200}');
+  await click("Discard", "button");
+  await looks("machine-power");
+  await clickAt("top_().querySelectorAll('[role=switch]')[0]");
+  await sleep(400);
+  check("the other switch leaves it alone", (await switches()) === "false,true" && (await settings()).turnOn === true);
+  await clickAt("top_().querySelectorAll('[role=switch]')[0]");
+  await sleep(400);
+  await clickAt("top_().querySelectorAll('[role=switch]')[1]");
+  await sleep(400);
+  check("and off again", (await switches()) === "true,false" && (await settings()).turnOn === false);
+  await click("Done", "button");
 
   // ---- keys ----
 
