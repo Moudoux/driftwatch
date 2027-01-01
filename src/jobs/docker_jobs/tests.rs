@@ -3,7 +3,7 @@
 use driftwatch_proto::Secret;
 
 use super::*;
-use crate::jobs::fake_docker::{FakeDocker, OWN_ID, image_id};
+use crate::jobs::fake_docker::{FakeDocker, NO_PROGRAM, OWN_ID, image_id};
 use crate::jobs::tests::{PORTS, job};
 
 const ID: &str = "4f0123456789abcdef";
@@ -174,6 +174,29 @@ async fn what_a_job_asks_for_itself() {
         (&host["Memory"], &host["MemorySwap"]),
         (&json!(512 << 20), &json!(512 << 20))
     );
+}
+
+#[tokio::test]
+async fn an_image_with_a_user_that_cant_exist() {
+    let (docker, jobs) = ready().await;
+    let mut wanted = job();
+    wanted.user = User::Image;
+    put(&jobs, &wanted).await.unwrap();
+    // Docker 29.10.2 with userns-remap and `USER 70000`.
+    docker.with(|w| {
+        w.start_fails = Some(
+            "failed to create task for container: failed to create shim task: OCI runtime create failed: runc create failed: unable \
+             to start container process: error during container init: unable to setup user: chown /dev/stdout: invalid argument",
+        );
+    });
+    let refused = call(&jobs, Method::POST, "/start").await.unwrap_err();
+    assert_eq!(refused.reason, Some(Reason::ContainerFailed));
+    assert!(
+        refused
+            .message
+            .contains("the image's user or group has an id")
+    );
+    assert!(!refused.message.contains("chown"), "{refused}");
 }
 
 #[tokio::test]
@@ -422,12 +445,12 @@ async fn a_mount_that_fails_says_so() {
 async fn a_container_that_does_not_start_says_so() {
     let (docker, jobs) = ready().await;
     put(&jobs, &job()).await.unwrap();
-    docker.with(|w| w.start_fails = true);
+    docker.with(|w| w.start_fails = Some(NO_PROGRAM));
     let refused = call(&jobs, Method::POST, "/start").await.unwrap_err();
     assert_eq!(refused.reason, Some(Reason::ContainerFailed));
     assert!(refused.message.contains("not found"));
     // Nor does one whose keeper has died.
-    docker.with(|w| w.start_fails = false);
+    docker.with(|w| w.start_fails = None);
     docker.end(&format!("driftwatch-job-{ID}-keeper"), 137);
     let refused = call(&jobs, Method::POST, "/start").await.unwrap_err();
     assert_eq!(refused.reason, Some(Reason::MountFailed));

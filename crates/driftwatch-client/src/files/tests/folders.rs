@@ -314,6 +314,7 @@ fn says_what_is_wrong_with_a_folder() {
     let worker = |export_path: &str| Worker {
         id_shift: 0,
         export_path: export_path.into(),
+        image_user: false,
     };
     for path in ["", "/"] {
         let files = OpenFiles::open(&[Files::dir("/")]).unwrap();

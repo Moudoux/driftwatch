@@ -68,7 +68,7 @@ up)
 	on "$WORKER" <<<'clean; docker_jobs; docker_api; docker update --restart unless-stopped lab-docker-jobs lab-docker-api >/dev/null'
 	on "$CONTROL" "$C:9443" "$W" "$B:9500" "$password" <<'G' || fail "Driftwatch didn't start"
 clean
-install -d -o 201000 -g 201000 -m 700 /srv/control
+install -d -o "$U" -g "$U" -m 700 /srv/control
 mkdir -p $HOME_DIR && chown submitter: $HOME_DIR
 control
 nginx lab-control

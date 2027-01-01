@@ -5,7 +5,7 @@ use std::pin::pin;
 
 use driftwatch_client::{Error, Event, Exit, Files, Job, JobBuilder, LogStream, State};
 
-use crate::args::{Network, Run, variable};
+use crate::args::{Network, Run, User, variable};
 use crate::output::{Line, Output, say, say_now};
 use crate::signals::Signals;
 use crate::{FAILED, UNKNOWN, key};
@@ -86,6 +86,9 @@ fn prepare(args: Run) -> Result<(JobBuilder, Signals), String> {
     }
     for path in args.scratch {
         job = job.scratch(path);
+    }
+    if let Some(User::Image) = args.user {
+        job = job.image_user();
     }
     if let Some(path) = args.workdir {
         job = job.workdir(path);

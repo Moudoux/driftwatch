@@ -62,6 +62,8 @@ pub struct Worker {
     pub id_shift: u32,
     /// Folder `n` is exported at `<export_path>/<n>`. A secret of the job.
     pub export_path: String,
+    /// The job runs as the image's own user, which nobody knows before its first call. Otherwise it has this process's ids.
+    pub image_user: bool,
 }
 
 #[derive(Clone, Copy)]

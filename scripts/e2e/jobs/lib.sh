@@ -11,6 +11,9 @@ OUT=/home/submitter/log # what the submitter writes to stdout, and with .err wha
 HOME_DIR=/home/submitter/files
 UNIT=lab-submitter # with another one, and another OUT, a second job can be submitted while the first is there
 SAFE=(--read-only --cap-drop ALL --security-opt no-new-privileges)
+# What `userns-remap` adds to the ids in containers, and the host's id of their user 1000.
+SHIFT=$(docker info -f '{{.SecurityOptions}}' | grep -q name=userns && echo 200000 || echo 0)
+U=$((SHIFT + 1000))
 DOCKER_GROUP=$(getent group docker | cut -d: -f3)
 
 say() { echo "[$(basename "$0" .sh)] $*"; }
@@ -39,20 +42,20 @@ front() { # cuts streams between nginx and the control server
 		driftwatch-lab front listen=0.0.0.0:8080 to=lab-control:8080 "$@" >/dev/null
 }
 control() { # more options for Docker
-	docker run -d --name lab-control --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
+	docker run -d --name lab-control --network agent-net --userns host -u "$U:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /srv/control:/data -v /var/run/docker.sock:/var/run/docker.sock:ro -v $CERTS/ca.pem:/ca.pem:ro \
 		-e DRIFTWATCH_MODE=control -e DRIFTWATCH_PUBLIC_URL=$URL -e DRIFTWATCH_DATA_DIR=/data -e DRIFTWATCH_HTTP_LISTEN=0.0.0.0:8080 \
 		-e DRIFTWATCH_LOCAL=true -e DRIFTWATCH_LOCAL_DOCKER=unix:///var/run/docker.sock -e DRIFTWATCH_OIDC_CA_FILE=/ca.pem \
 		-e DRIFTWATCH_LOG=info,driftwatch=debug "$@" localhost/lab:1 driftwatch >/dev/null
 }
 docker_jobs() { # more options for Docker
-	docker run -d --name lab-docker-jobs --network none --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
+	docker run -d --name lab-docker-jobs --network none --userns host -u "$U:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /var/run/docker.sock:/var/run/docker.sock -v /srv/docker-jobs:/run/docker-jobs \
 		-e DRIFTWATCH_MODE=docker-jobs -e DRIFTWATCH_JOBS_DOCKER=/run/docker-jobs/jobs.sock \
 		-e DRIFTWATCH_JOBS_ADDRESS=$AGENT "$@" localhost/lab:1 driftwatch >/dev/null
 }
 docker_api() {
-	docker run -d --init --name lab-docker-api --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
+	docker run -d --init --name lab-docker-api --network agent-net --userns host -u "$U:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /var/run/docker.sock:/var/run/docker.sock:ro localhost/lab:1 \
 		driftwatch-lab docker-api listen=0.0.0.0:2375 socket=/var/run/docker.sock >/dev/null
 }
@@ -72,7 +75,7 @@ sign_in() { # a session in the database, instead of a passkey
 accepts() { [ "$(web GET /machines/worker/jobs | jq -r '.problem // "none"')" = none ]; }
 up() { # options for the front, which is only there if there are some
 	clean
-	install -d -o 201000 -g 201000 -m 700 /srv/control
+	install -d -o $U -g $U -m 700 /srv/control
 	mkdir -p $HOME_DIR && chown submitter: $HOME_DIR
 	docker_jobs
 	docker_api
@@ -92,7 +95,7 @@ up() { # options for the front, which is only there if there are some
 	chown submitter: /home/submitter/key
 	[ -z "${FAILED:-}" ] || finish
 }
-start() { # the job's command; its mounts in M, other options in S. With LAB, driftwatch-lab is the submitter, with these options
+start() { # the job's command; its mounts in M, other options in S, another image in IMAGE. With LAB, driftwatch-lab is the submitter, with these options
 	local m by mounts=${M:-$HOME_DIR:/data}
 	systemctl stop $UNIT 2>/dev/null
 	systemctl reset-failed $UNIT 2>/dev/null
@@ -102,7 +105,7 @@ start() { # the job's command; its mounts in M, other options in S. With LAB, dr
 	else
 		by=(dw run --on worker --network none --scratch /scratch -e LAB ${S:-})
 		for m in ${mounts//,/ }; do by+=(-v "$m"); done
-		by+=(localhost/lab:1)
+		by+=("${IMAGE:-localhost/lab:1}")
 	fi
 	systemd-run -q --remain-after-exit --expand-environment=no --unit=$UNIT --uid=1000 --gid=1000 -p LimitNOFILE=1024 \
 		-p StandardOutput=append:$OUT -p StandardError=append:$OUT.err --setenv=DRIFTWATCH_JOB_KEY_FILE=/home/submitter/key \

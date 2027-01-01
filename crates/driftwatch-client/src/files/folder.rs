@@ -7,7 +7,9 @@ use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
 
 use bytes::Bytes;
 use driftwatch_nfs::nfs3_types::nfs3::{
@@ -36,6 +38,9 @@ type Res<T> = Result<T, nfsstat3>;
 
 /// `nobody`, for files that aren't the submitter's.
 const NOBODY: u32 = 65_534;
+
+/// How many ids containers have if Docker shifts them.
+const CONTAINER_IDS: u32 = 65_536;
 
 /// With more changed files than this, whole file systems are synced instead of each file.
 const SYNC_EACH: usize = 256;
@@ -111,8 +116,8 @@ pub(super) struct Tree {
     export_path: Vec<u8>,
     /// The submitter's user and group.
     me: (u32, u32),
-    /// The same as the worker's kernel sees them.
-    job: (u32, u32),
+    /// The job's, as the worker's kernel sees them. With the image's own user, they are known from its first call on.
+    job: OnceLock<(u32, u32)>,
     id_shift: u32,
     /// Held for writing while the table and the folders disagree (a rename), or while a file's mode isn't its own. Not
     /// held while data is read or written.
@@ -228,7 +233,11 @@ impl Tree {
             roots,
             export_path: format!("/{export_path}").into_bytes(),
             me,
-            job: (shifted(me.0), shifted(me.1)),
+            job: if worker.image_user {
+                OnceLock::new()
+            } else {
+                (shifted(me.0), shifted(me.1)).into()
+            },
             id_shift: worker.id_shift,
             disk: RwLock::default(),
             table: Mutex::new(table),
@@ -240,6 +249,25 @@ impl Tree {
             #[cfg(test)]
             gate: super::tests::Gate::default(),
         })
+    }
+
+    /// Who the submitter's files belong to in the job. Container root, until another user is known.
+    fn job(&self) -> (u32, u32) {
+        let root = (self.id_shift, self.id_shift);
+        self.job.get().copied().unwrap_or(root)
+    }
+
+    /// Whether this is the job's user. All processes of a job have the same one, since they have no capabilities and gain no
+    /// privileges. With the image's own user, it is the first one that calls: before the job starts, only root uses its mounts.
+    fn is_job(&self, auth: &auth_unix) -> bool {
+        let in_container = self.id_shift == 0
+            || (self.id_shift..self.id_shift.saturating_add(CONTAINER_IDS)).contains(&auth.uid);
+        let job = match self.job.get() {
+            Some(job) => job,
+            None if in_container => self.job.get_or_init(|| (auth.uid, auth.gid)),
+            None => return false,
+        };
+        job.0 == auth.uid
     }
 
     #[cfg(test)]
@@ -343,12 +371,12 @@ impl Tree {
             mode: u32::from(stat.stx_mode) & 0o7777,
             nlink: stat.stx_nlink,
             uid: if stat.stx_uid == self.me.0 {
-                self.job.0
+                self.job().0
             } else {
                 nobody
             },
             gid: if stat.stx_gid == self.me.1 {
-                self.job.1
+                self.job().1
             } else {
                 nobody
             },
@@ -474,8 +502,8 @@ impl Tree {
             let found = self.changing(&disk, handle)?;
             // To anyone else, the submitter couldn't either.
             let is_mine = found.stat.stx_uid == self.me.0;
-            if matches!(new.uid, set_uid3::Some(uid) if uid != self.job.0 || !is_mine)
-                || matches!(new.gid, set_gid3::Some(gid) if gid != self.job.1)
+            if matches!(new.uid, set_uid3::Some(uid) if uid != self.job().0 || !is_mine)
+                || matches!(new.gid, set_gid3::Some(gid) if gid != self.job().1)
             {
                 return Err(nfsstat3::NFS3ERR_PERM);
             }
@@ -805,7 +833,7 @@ impl NfsReadFileSystem for Tree {
 
     /// The job's user, container root (the keeper), and the worker's own kernel, as root or without a user.
     fn authorize(&self, auth: Option<&auth_unix>) -> bool {
-        auth.is_none_or(|auth| [0, self.id_shift, self.job.0].contains(&auth.uid))
+        auth.is_none_or(|auth| [0, self.id_shift].contains(&auth.uid) || self.is_job(auth))
     }
 
     async fn lookup(&self, dir: &Handle, name: &filename3<'_>) -> Res<Handle> {

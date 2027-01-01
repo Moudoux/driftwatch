@@ -143,7 +143,8 @@ impl Client {
         self.0.key().await
     }
 
-    /// A job from this image, with its tag or digest. It runs as this process's user.
+    /// A job from this image, with its tag or digest. It runs as this process's user, unless it is told to
+    /// [use the image's](JobBuilder::image_user).
     pub fn job(&self, image: impl Into<String>) -> JobBuilder {
         JobBuilder {
             server: Arc::clone(&self.0),
@@ -199,6 +200,16 @@ impl JobBuilder {
     /// Driftwatch stores only its name.
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(name.into(), Secret(value.into()));
+        self
+    }
+
+    /// Runs as the user that the image names, or as root if it names none, instead of this process's uid and gid. It can use
+    /// the same files as otherwise: they look like its own, and new ones belong to this process's user.
+    ///
+    /// Jobs have no capabilities, so an image that starts as root and then switches to another user doesn't work with this. Many
+    /// don't switch if they aren't started as root.
+    pub fn image_user(mut self) -> Self {
+        self.submit.user = User::Image;
         self
     }
 

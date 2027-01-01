@@ -173,7 +173,7 @@ pub struct Jobs {
     address: Ipv4Addr,
     range: PortRange,
     ports: Ports,
-    id_shift: Result<u32, String>,
+    ids: Result<Ids, String>,
     /// When the machine started, in Unix seconds.
     booted_at: Option<i64>,
     /// Why the ports can't be listened on.
@@ -219,9 +219,53 @@ fn failure(e: Refused) -> Failure {
     Failure::new(e.reason.unwrap_or(Reason::Internal), e.message)
 }
 
-/// What `userns-remap` adds to ids, from `/proc/self/uid_map`: lines of "first id inside, first id outside, count". The
-/// agent runs under the same Docker as the jobs, so theirs is the same.
-fn id_shift(map: &str) -> Result<u32, String> {
+/// The ids in this machine's containers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ids {
+    /// What `userns-remap` adds to them.
+    shift: u32,
+    /// How many users and groups there are, from 0 on.
+    users: u32,
+    groups: u32,
+}
+
+impl Ids {
+    /// The agent runs under the same Docker as the jobs, so theirs are the same.
+    fn read() -> Result<Self, String> {
+        let map = |name| {
+            std::fs::read_to_string(format!("/proc/self/{name}"))
+                .map_err(|e| format!("read /proc/self/{name}: {e}"))
+                .and_then(|map| id_range(&map))
+        };
+        let ((shift, users), (_, groups)) = (map("uid_map")?, map("gid_map")?);
+        Ok(Self {
+            shift,
+            users,
+            groups,
+        })
+    }
+
+    /// Docker says no more than that it can't change the owner of `/dev/stdout`. Who an image names is only known in there.
+    fn check(self, user: User) -> Result<(), Failure> {
+        let User::Ids { uid, gid } = user else {
+            return Ok(());
+        };
+        for (what, id, count) in [("user", uid, self.users), ("group", gid, self.groups)] {
+            if id >= count {
+                return Err(Failure::bad(format!(
+                    "the job can't run as its submitter's {what} id {id}: Docker shifts the ids of containers on this machine \
+                     (userns-remap), and the highest one there is {}. Submit it as another {what}, or let it run as the image's \
+                     own user (`dw run --user image`)",
+                    count.saturating_sub(1)
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The shift and the count, from a file like `/proc/self/uid_map`: lines of "first id inside, first id outside, count".
+fn id_range(map: &str) -> Result<(u32, u32), String> {
     let mut lines = map.lines().map(|l| {
         l.split_whitespace()
             .map(str::parse::<u32>)
@@ -229,7 +273,7 @@ fn id_shift(map: &str) -> Result<u32, String> {
     });
     match (lines.next(), lines.next()) {
         // One range from 0 on, so the shift is the same for every id.
-        (Some(Ok(ids)), None) if ids.len() == 3 && ids[0] == 0 => Ok(ids[1]),
+        (Some(Ok(ids)), None) if ids.len() == 3 && ids[0] == 0 => Ok((ids[1], ids[2])),
         _ => Err("the ids of this machine's containers are shifted in more than one way".into()),
     }
 }
@@ -242,15 +286,11 @@ fn died_with_the_machine(started: i64, booted: Option<i64>) -> bool {
 
 /// Starts listening, and returns the routes.
 pub fn routes(settings: Settings) -> Router {
-    let map = std::fs::read_to_string("/proc/self/uid_map");
-    let shift = map
-        .map_err(|e| format!("read /proc/self/uid_map: {e}"))
-        .and_then(|map| id_shift(&map));
     let times = Times {
         stall: Duration::from_secs(60),
         retry: Duration::from_secs(2),
     };
-    let jobs = Arc::new(Jobs::new(settings, shift, times));
+    let jobs = Arc::new(Jobs::new(settings, Ids::read(), times));
     tokio::spawn(Arc::clone(&jobs).listen());
     router(jobs)
 }
@@ -364,13 +404,13 @@ fn line(value: &impl Serialize) -> Result<Bytes, Infallible> {
 }
 
 impl Jobs {
-    fn new(settings: Settings, id_shift: Result<u32, String>, times: Times) -> Self {
+    fn new(settings: Settings, ids: Result<Ids, String>, times: Times) -> Self {
         Self {
             docker: Client::new(settings.docker, "docker-jobs"),
             address: settings.address,
             range: settings.ports,
             ports: Ports::new(settings.ports),
-            id_shift,
+            ids,
             booted_at: crate::host::booted_at(),
             deaf: Mutex::new(Some("the agent doesn't listen on its ports yet".into())),
             state: Mutex::new(Inner {
@@ -408,14 +448,14 @@ impl Jobs {
         let docker = self.docker.get::<Overview>("/jobs").await;
         let deaf = self.deaf.lock().unwrap().clone();
         let problem = deaf
-            .or_else(|| self.id_shift.clone().err())
+            .or_else(|| self.ids.clone().err())
             .or_else(|| match &docker {
                 Err(e) => Some(e.to_string()),
                 Ok(d) if (d.address, d.ports) != (self.address, self.range) => {
                     Some("the agent and docker-jobs have different addresses or ports".into())
                 }
                 // The submitter would take the jobs' users for strangers, and refuse them their files.
-                Ok(d) if d.remapped && self.id_shift == Ok(0) => Some(
+                Ok(d) if d.remapped && self.ids.as_ref().is_ok_and(|ids| ids.shift == 0) => Some(
                     "the agent runs with userns_mode: host, so it can't know how the ids of jobs are shifted"
                         .into(),
                 ),
@@ -440,7 +480,7 @@ impl Jobs {
             ready: problem.is_none(),
             problem,
             holding: state.holding,
-            id_shift: self.id_shift.clone().unwrap_or_default(),
+            id_shift: self.ids.as_ref().map_or(0, |ids| ids.shift),
             ports: self.range,
             arch,
             cpus,
@@ -472,13 +512,16 @@ impl Jobs {
             test: job.test,
         };
         job.check(self.range)?;
-        let problem = self.deaf.lock().unwrap().clone();
-        if let Some(problem) = problem.or_else(|| self.id_shift.clone().err()) {
-            return Err(Problem(
-                StatusCode::SERVICE_UNAVAILABLE,
-                Failure::new(Reason::Internal, problem),
-            ));
-        }
+        let deaf = self.deaf.lock().unwrap().clone();
+        let ids = match deaf {
+            Some(problem) => Err(problem),
+            None => self.ids.clone(),
+        };
+        let ids = ids.map_err(|problem| {
+            let failure = Failure::new(Reason::Internal, problem);
+            Problem(StatusCode::SERVICE_UNAVAILABLE, failure)
+        })?;
+        ids.check(job.user)?;
 
         let mut state = self.state.lock().unwrap();
         if state.holding {

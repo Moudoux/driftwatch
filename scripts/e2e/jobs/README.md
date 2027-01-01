@@ -16,7 +16,7 @@ scripts/e2e/jobs/vm.sh ssh 'bash /root/t1.sh'
 scripts/e2e/jobs/vm.sh down
 ```
 
-With `VM=b` in front of `vm.sh` and `push.sh` it is another VM, so that tests can run at the same time. In one VM: one test at a time, since they share the names of their containers.
+With `REMAP=no` in front of `vm.sh up`, Docker in the VM doesn't shift the ids of containers (`userns-remap`). With `VM=b` in front of `vm.sh` and `push.sh` it is another VM, so that tests can run at the same time. In one VM: one test at a time, since they share the names of their containers.
 
 | Test | What it shows |
 |---|---|
@@ -32,6 +32,7 @@ With `VM=b` in front of `vm.sh` and `push.sh` it is another VM, so that tests ca
 | `t11.sh` | The stored log is the end of what the submitter got: too long, cancelled while it writes, with Driftwatch or the agent away at the end. `long`, `cancel`, `away` and `short` are its parts |
 | `t12.sh` | Limits of the machine: what Docker and the job's cgroup got, also with limits above what the machine has; the run time stays when Driftwatch and the agent restart; more than a limit is refused |
 | `t13.sh speed`, `job`, `control`, `agent`, `broken`, `old` | The Test button: its numbers beside those of a job; a job that comes meanwhile; either side killed at ten moments; no room for its files, a proxy without `Upgrade`, a LAN address and a mount that don't work; an agent or `docker-jobs` from before it, which has to be put at `/usr/local/bin/driftwatch-untested` (a build of e3f72e9) |
+| `t14.sh` | Jobs as the image's own user: a number, a name, none and `nobody`; whose the files are, who else is refused them, and ids that don't exist in containers. It should also run in a VM without `userns-remap` |
 | `speed.sh 3` | One large file and many small ones, compared with the prototype if it was built |
 
 `away.sh 75` runs here instead of in a guest: Driftwatch is away during a job, and nginx answers 502. It needs two VMs, one with Driftwatch and the

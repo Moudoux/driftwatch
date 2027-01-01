@@ -111,6 +111,25 @@ fn the_job_is_what_the_arguments_say() {
 }
 
 #[test]
+fn a_job_can_run_as_the_images_user() {
+    let heard = Arc::new(Mutex::new(vec![]));
+    let fake = Fake::new({
+        let heard = Arc::clone(&heard);
+        move |_, mut conn| {
+            heard.lock().unwrap().push(conn.accept());
+            conn.exit(State::Done, Some(0));
+        }
+    });
+    let run = |user: &str| fake.end(fake.dw(&["run", "--on", "desktop", "--user", user, "image"]));
+    assert_eq!(run("image").code, 0);
+    let job = heard.lock().unwrap().pop();
+    assert!(matches!(job, Some(FromSubmitter::Submit(job)) if job.user == User::Image));
+    // Docker takes ids there.
+    assert_eq!(run("1000").code, 125);
+    assert!(heard.lock().unwrap().is_empty());
+}
+
+#[test]
 fn output_goes_where_it_belongs() {
     let fake = Fake::new(|_, mut conn| {
         conn.accept();

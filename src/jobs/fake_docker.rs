@@ -27,6 +27,9 @@ pub struct Container {
 }
 
 /// When its containers start, unless `World::real_time` is set: 2027-01-01.
+/// How Docker says that a program isn't in the image.
+pub const NO_PROGRAM: &str = "exec: \"process\": not found";
+
 pub const STARTED: i64 = 1_798_761_600;
 
 pub struct World {
@@ -51,8 +54,8 @@ pub struct World {
     pub log: Vec<(u32, &'static str)>,
     /// Nothing is pulled while this is set.
     pub pull_waits: bool,
-    /// Starting the job's container fails.
-    pub start_fails: bool,
+    /// Starting the job's container fails, with this message.
+    pub start_fails: Option<&'static str>,
     /// The container of each request for a log.
     pub logs_read: Vec<String>,
     /// Docker can't read the log of a job's own container.
@@ -106,7 +109,7 @@ impl FakeDocker {
             keeper_ends: Some(0),
             log: vec![],
             pull_waits: false,
-            start_fails: false,
+            start_fails: None,
             logs_read: vec![],
             log_fails: false,
             mount_hangs: false,
@@ -425,8 +428,8 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             let Some(c) = w.containers.get_mut(*name) else {
                 return gone();
             };
-            if fails && !keeper {
-                return no(StatusCode::BAD_REQUEST, "exec: \"process\": not found");
+            if let Some(why) = fails.filter(|_| !keeper) {
+                return no(StatusCode::BAD_REQUEST, why);
             }
             if keeper && !ready {
                 (c.state, c.exit_code) = ("exited", 1);

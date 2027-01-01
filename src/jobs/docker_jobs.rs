@@ -291,6 +291,14 @@ fn logs() -> Value {
 
 /// Why a container doesn't start. Of a mount that failed, Docker quotes everything, also the path that is a secret.
 fn brief(error: &str) -> String {
+    // The submitter's own ids are checked by the agent. Those of an image can be names, which only Docker looks up.
+    if let Some((_, why)) = error.split_once("unable to setup user: ")
+        && why.contains("invalid argument")
+    {
+        return "the image's user or group has an id that doesn't exist in containers on this machine: Docker shifts their ids \
+                (userns-remap), and the highest one is usually 65535"
+            .into();
+    }
     match error.split_once("failed to mount local volume: ") {
         Some((_, mount)) => {
             let why = mount.rsplit(": ").next().unwrap_or_default();

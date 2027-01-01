@@ -58,6 +58,19 @@ impl Job {
     }
 
     async fn with(limits: Limits, files: impl FnOnce(PathBuf) -> Vec<Files>) -> Self {
+        Self::start(limits, files, false).await
+    }
+
+    /// As the image's own user.
+    async fn of_the_image() -> Self {
+        Self::start(Limits::default(), |dir| vec![Files::dir(dir)], true).await
+    }
+
+    async fn start(
+        limits: Limits,
+        files: impl FnOnce(PathBuf) -> Vec<Files>,
+        image_user: bool,
+    ) -> Self {
         let temp = TempDir::new();
         for dir in ["in", "out"] {
             std::fs::create_dir(temp.0.join(dir)).unwrap();
@@ -67,9 +80,14 @@ impl Job {
         let worker = Worker {
             id_shift: SHIFT,
             export_path: EXPORT.into(),
+            image_user,
         };
         let server = files.serve_within(&worker, limits).unwrap();
         let mut nfs = Nfs::connect(&server);
+        if image_user {
+            // As Docker mounts it. Any other user would be the image's from now on.
+            nfs.uid = Some(0);
+        }
         let root = nfs.mount(&format!("{EXPORT}/0")).await.unwrap();
         Self {
             temp,

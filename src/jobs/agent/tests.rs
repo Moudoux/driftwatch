@@ -8,11 +8,16 @@ use tokio::net::{TcpListener, TcpStream, UnixListener};
 
 use super::*;
 use crate::jobs::docker_jobs;
-use crate::jobs::fake_docker::{FakeDocker, OWN_ID};
+use crate::jobs::fake_docker::{FakeDocker, NO_PROGRAM, OWN_ID};
 use crate::jobs::tests::PORTS;
 
 const ID: &str = "4f0123456789abcdef";
 const OTHER: &str = "another0123456789";
+const SHIFTED: Ids = Ids {
+    shift: 200_000,
+    users: 65_536,
+    groups: 65_536,
+};
 const LONG: Duration = Duration::from_secs(10);
 
 /// An agent with its ports on other addresses than it believes.
@@ -67,7 +72,7 @@ async fn build(
         address: Ipv4Addr::new(172, 30, 0, 2),
         ports: PORTS,
     };
-    let mut jobs = Jobs::new(settings, Ok(200_000), times);
+    let mut jobs = Jobs::new(settings, Ok(SHIFTED), times);
     jobs.booted_at = booted_at;
     let jobs = Arc::new(jobs);
     let (mut listeners, mut at) = (vec![], vec![]);
@@ -193,16 +198,47 @@ async fn eventually(what: &str, mut is: impl AsyncFnMut() -> bool) {
 
 #[test]
 fn the_shift_of_ids() {
-    assert_eq!(id_shift("         0     200000      65536\n"), Ok(200_000));
-    assert_eq!(id_shift("         0          0 4294967295\n"), Ok(0));
+    let shifted = id_range("         0     200000      65536\n");
+    assert_eq!(shifted, Ok((200_000, 65_536)));
+    let own = id_range("         0          0 4294967295\n");
+    assert_eq!(own, Ok((0, u32::MAX)));
     for odd in [
         "",
         "1 200000 65536\n",
         "0 1000 1\n1 100000 65536\n",
         "a b c\n",
     ] {
-        assert!(id_shift(odd).is_err(), "{odd:?}");
+        assert!(id_range(odd).is_err(), "{odd:?}");
     }
+}
+
+#[tokio::test]
+async fn ids_that_containers_cant_have_are_refused() {
+    let (docker, agent) = ready().await;
+    let submit = async |uid: u32, gid: u32| {
+        let mut job = job();
+        job["user"] = json!({"ids": {"uid": uid, "gid": gid}});
+        agent.post(ID, &job).await
+    };
+    for (uid, gid, says) in [(70_000, 0, "user id 70000"), (0, 65_536, "group id 65536")] {
+        let refused = submit(uid, gid).await.unwrap_err();
+        assert_eq!(refused.reason, Some(Reason::BadRequest));
+        assert!(refused.message.contains(says), "{refused}");
+        assert!(refused.message.contains("the highest one there is 65535"));
+    }
+    assert!(docker.with(|w| w.changes.is_empty()) && agent.worker().await.jobs.is_empty());
+    submit(65_535, 65_535).await.unwrap();
+    // Without a shift, every id exists.
+    let own = Ids {
+        shift: 0,
+        users: u32::MAX,
+        groups: u32::MAX,
+    };
+    let high = User::Ids {
+        uid: 1_001_230_000,
+        gid: 70_000,
+    };
+    assert!(own.check(high).is_ok() && SHIFTED.check(User::Image).is_ok());
 }
 
 #[tokio::test]
@@ -217,7 +253,14 @@ async fn an_agent_outside_the_user_namespace_says_so() {
         stall: LONG,
         retry: LONG,
     };
-    let jobs = Jobs::new(settings, Ok(0), times);
+    let jobs = Jobs::new(
+        settings,
+        Ok(Ids {
+            shift: 0,
+            ..SHIFTED
+        }),
+        times,
+    );
     *jobs.deaf.lock().unwrap() = None;
     let worker = jobs.overview().await;
     assert!(!worker.ready && worker.problem.unwrap().contains("userns_mode"));
@@ -331,7 +374,10 @@ async fn failures_say_why_and_end_the_port() {
             |w| w.keeper_says = "mount 0: Input/output error",
             Reason::MountFailed,
         ),
-        (|w| w.start_fails = true, Reason::ContainerFailed),
+        (
+            |w| w.start_fails = Some(NO_PROGRAM),
+            Reason::ContainerFailed,
+        ),
     ] {
         let (docker, agent) = ready().await;
         docker.with(change);

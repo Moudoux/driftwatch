@@ -3,6 +3,7 @@
 # in a folder in memory, its disk of a few GB doesn't wear out an SSD.
 #   vm.sh up | down | on | ssh [command…] | put <file> <path in the guest> | open <port>
 # `open` runs until it is stopped, and has Driftwatch in the guest at that port of 127.0.0.1, for a browser.
+# With REMAP=no, `up` makes one whose Docker doesn't shift the ids of containers.
 # With VM=<name> it is another one, so that tests can run at the same time. Each has 6 cores and 6 GB.
 # Driftwatch in one VM can be reached from another, at port 9443 of its container, and an agent at 7443. Nothing is published on this machine.
 set -eu
@@ -22,6 +23,7 @@ up)
 	[ -f key ] || ssh-keygen -q -t ed25519 -N '' -C lab -f key
 	rm -f "seed$which.img" "disk$which.qcow2"
 	sed "s|@KEY@|$(cat key.pub)|" "$here/user-data" >user-data
+	[ "${REMAP:-}" != no ] || sed -i 's/, "userns-remap": "containers"//' user-data
 	printf 'instance-id: lab-%s\nlocal-hostname: lab\n' "$(date +%s)" >meta-data
 	truncate -s 1M "seed$which.img"
 	mkfs.vfat -n CIDATA "seed$which.img" >/dev/null

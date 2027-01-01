@@ -215,6 +215,7 @@ dw run --on desktop -v ./videos:/data ghcr.io/example/worker process /data
 - The output goes to your terminal, and `dw` ends with the container's exit code, once every write has arrived. Ctrl-C cancels the job and removes everything of it.
 - One job at a time runs on a machine, the oldest first. A machine with [power control](#power-control) can be [turned on for jobs](#turning-the-machine-on-and-off) and turned off again after them.
 - Files go over the LAN only, never over Tailscale, and they are encrypted on the way. Through a Raspberry Pi 4 as the control machine, that is 40 to 60 MB/s. It suits jobs that compute a lot for each byte, and less so ones that open many small files.
+- It runs with your uid and gid, so it can use the same files as you. An image that needs its own user can [have it](#which-user-a-job-runs-as).
 - Images have to be public, or already on the machine.
 
 How it works, and what happens when a part of it fails: [docs/JOBS.md](docs/JOBS.md).
@@ -260,7 +261,15 @@ Going back to an agent without jobs: Tailscale remembers the port it passes on. 
    dw run --on desktop -v ./:/data alpine:3 sh -c 'id -u; ls -l /data'
    ```
 
-`dw run --help` has the options: read-only folders (`:ro`), `--scratch` for temporary files on the machine's own disk, `-e`, `--network none`, `--cpus`, `--memory`, `--timeout` (24 hours unless set, or the [limit](#limits)). What the exit codes mean is in [docs/JOBS.md](docs/JOBS.md#the-command-line).
+`dw run --help` has the options: read-only folders (`:ro`), `--scratch` for temporary files on the machine's own disk, `-e`, `--network none`, `--cpus`, `--memory`, `--timeout` (24 hours unless set, or the [limit](#limits)), `--user image`. What the exit codes mean is in [docs/JOBS.md](docs/JOBS.md#the-command-line).
+
+#### Which user a job runs as
+
+- **Your own uid and gid**, whatever the image says. If you are root, it is root in the container.
+- **The image's own user with `--user image`**, or root if it names none. That is for programs that only work as that user. They can use the same files: these look like their own, and new ones belong to you.
+- **Images that start as root and then switch to another user don't work with `--user image`**, such as those of many databases and web servers. Jobs have no capabilities, and switching needs one. Try them without it: many don't switch if they aren't started as root.
+- For the same reason, root in a job can't change the owner of files, or open files of the image that belong to others and are closed to it. Installing packages often needs that.
+- If Docker on the machine shifts ids (`userns-remap`), containers only have the ids 0 to 65535. A job with a higher one is refused.
 
 #### Limits
 

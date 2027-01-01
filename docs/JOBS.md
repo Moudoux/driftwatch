@@ -1,16 +1,8 @@
 # Jobs: run a container on another machine, with the submitter's own files
 
-Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". The
-tests left open then have passed with four connections per mount. They also found that a late write could undo a newer
-one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written and tested: the messages
-(`crates/driftwatch-proto`), the library (`crates/driftwatch-client`, with the NFS server in `crates/driftwatch-nfs`), the
-worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), the control server's side
-(`src/control/jobs/`: keys, streams, running one job at a time), the command `dw` (`crates/driftwatch-cli`), and the web UI for keys,
-machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
-nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". The guide for setting it up is in the
-README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". **Phase 1 is done**: the first jobs ran on
-real machines, see "The first jobs on real machines". Phase 2 has begun: logs are stored, and the web UI has a Jobs page
-("Stored logs", "The web UI's routes"). The page itself isn't there yet.
+Status (2027-01-01): **phases 1 and 2 are built**, and everything below describes them unless it says that it comes later ("Build
+order"). The README has the guide for setting it up. Everything was tested in virtual machines, and phase 1 also on real machines: see "Prototype
+results" and the sections after it. Not built yet, all of it phase 3: files over Tailscale, files in memory or encrypted ones, and logins for private registries.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -32,7 +24,8 @@ off again. The container works on the submitter's files **live, over the network
 1. **The submitter owns the files.** Whoever submits a job (a container, a person, the control server's host) serves
    the job's files itself, with its own permissions. There is no central list of paths and no file daemon, and
    Driftwatch gets no access to anyone's files.
-2. **Files behave as if the submitter changed them.** The job runs with the submitter's uid and gid by default.
+2. **Files behave as if the submitter changed them.** The job runs with the submitter's uid and gid by default, and with the image's own user if
+   it is asked to.
 3. **Live.** Reads and writes go to the submitter's files as they happen. There is no mode that copies a folder over
    and back.
 4. **An API key is all the setup.** Made in the web UI, given to the CLI or library, and it works. The one exception is
@@ -128,7 +121,7 @@ defaults" has the details.
 - **Data over the LAN**: the agent connects to `https://<LAN address>/api/v1/agent/jobs/{id}/data/{conn}`. Address,
   server name, CA and a token for this job alone come over the mutual TLS link when the job starts. The agent makes up
   `conn`, a random id for each stream. Driftwatch answers `101` once the submitter's stream is there, or `503` after 10 seconds.
-- **Data over Tailscale**: Driftwatch opens the same stream towards the agent, `GET /v1/jobs/{id}/data/{conn}`.
+- **Data over Tailscale** (later): Driftwatch opens the same stream towards the agent, `GET /v1/jobs/{id}/data/{conn}`.
 
 One TCP connection from the worker's kernel is one data stream end to end. Each mount has four (`nconnect=4`), so that a reverse
 proxy can use more than one core for them. Nothing is multiplexed on top, so each has
@@ -147,7 +140,7 @@ TCP's own flow control and a slow one doesn't block another. Driftwatch copies b
 
 ### LAN or Tailscale
 
-A setting per machine, LAN by default. A LAN failure ends the job with an error that says so. It never falls back to
+Files go over the LAN. Tailscale comes later, as a setting for each machine. A LAN failure ends the job with an error that says so. It never falls back to
 the tailnet, where a relayed connection could be a hundred times slower without anyone noticing.
 
 Driftwatch finds its own LAN address: the published port of the container that serves its public URL, from the local
@@ -218,6 +211,8 @@ Docker may shift the ids in containers (`userns-remap`): uid 1000 in the job is,
 that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_map`, since it runs under the same Docker
 **[measured]**, and tells the library.
 
+- **A job has the submitter's uid and gid**, or the image's own user if it asks for that (`dw run --user image`, `JobBuilder::image_user`). Either way its
+  processes have one uid and keep it: they have no capabilities, and can't gain privileges.
 - The library shows files that the submitter owns as owned by the job's user, and all others as `nobody`.
 - The library accepts calls from the job's user, from container root (the keeper), and from the worker's root or without a user
   (Docker's mount). It refuses all others.
@@ -230,7 +225,30 @@ that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_m
   `ACCESS`, which goes by the mode. A read-only folder has no exception: there are no writes to lose, and not even a mode may
   change in it.
 - New files belong to the submitter. A `chown` to anyone else fails, as it would for the submitter.
-- `user = image` keeps the image's own user, for images that need root. Files still belong to the submitter.
+- **Images that start as root and then switch to another user don't work with `user = image`**: switching needs a capability. Many of them don't switch if they
+  aren't started as root, so they may work as the submitter.
+- **Ids that don't exist in containers.** With `userns-remap` they have 65,536, from 0 on, and Docker's only error is "chown /dev/stdout: invalid argument". The
+  agent knows the range, and refuses a submitter with a higher uid or gid before the image is pulled. For an image's user, which can be a name, `docker-jobs`
+  explains Docker's error.
+
+**The image's own user isn't known before it calls.** An image can have a number, a name that only its `/etc/passwd` explains, or nothing, which is root. What
+the worker's kernel sends for a job **[measured]**:
+
+| Who calls | With a shift of 200000 | Without |
+|---|---|---|
+| Docker's mount | 0 or no user | 0 or no user |
+| The keeper, and an image without a user | 200000 | 0 |
+| `USER 5678` | 205678 | 5678 |
+| A name with uid 1234 | 201234 | 1234 |
+
+So with `user = image`, **the first caller that isn't root is the job's user, for the whole job**, and all others are refused. With a shift it has to be one of the
+ids that containers have.
+
+- That is as strict as with the submitter's uid: one user, and root. Before the job's container starts, only Docker and the keeper use the mounts. If anybody
+  else came first, the job would be refused its files, and nothing worse.
+- A uid is only what the caller says. What keeps others out is the export path and the file handles, which are random.
+- Until that first call, files look like container root's. The mounted folder itself can still do so for a few seconds after it, from the
+  kernel's cache, if nothing inside it was opened yet. It doesn't matter for what the job may do.
 
 ### Staying inside the folder
 
@@ -496,6 +514,7 @@ let mut job = client
     .mount("/in", Files::dir("/data/in").read_only())
     .mount("/out", Files::dir("/data/out"))
     .scratch("/tmp")
+    // .image_user() // instead of this process's uid and gid
     .timeout(Duration::from_secs(3600))
     .submit()
     .await?;
@@ -521,11 +540,12 @@ let exit = job.wait().await?;
 ```sh
 dw login
 dw run --on desktop -v ./videos:/data[:ro] [--scratch PATH] [-e NAME[=VALUE]] [--network internet|none] [--cpus 2.5]
-       [--memory 4g] [--timeout 2h] [--start-within 10m] [-w PATH] [-q] IMAGE [COMMAND…]
+       [--memory 4g] [--timeout 2h] [--start-within 10m] [--user image] [-w PATH] [-q] IMAGE [COMMAND…]
 ```
 
 - Everything after the image is the container's. Its output goes to stdout and stderr. What `dw` says itself goes to stderr with `dw: ` in
   front; `-q` leaves out what isn't a problem. There is no stdin and no terminal.
+- `--user image` runs it as the image's own user ("Users"). It takes no ids: without it, the job has those of whoever runs `dw`.
 - `-v` takes folders only. One that doesn't exist is an error. `-e NAME` takes the value from `dw`'s own environment, which keeps it out of
   the list of processes. Times and sizes need their unit.
 - **Ctrl-C** (also SIGTERM and SIGHUP) cancels the job and waits until it is gone. A second one leaves at once. Signals that were ignored when `dw`
@@ -554,7 +574,7 @@ before it says that, also with `-q`.
 New tables (the schema only grows):
 
 - `job_keys`: like `mcp_keys`.
-- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, whether jobs turn it on and it is turned off afterwards, and when a job turned it on.
+- `job_machines`: machine, accepts jobs, limits, whether jobs turn it on and it is turned off afterwards, and when a job turned it on.
 - `job_starts`: machines that were turned on for a job and not seen online since.
 - `job_stops`: machines that were turned off after their jobs, and after which start.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
@@ -670,7 +690,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **All but `user = image` is done.**
+   `user = image`. **Done** on 2027-01-01.
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -986,6 +1006,19 @@ Found on the way:
   couldn't say how it is, and Driftwatch asked that before it had the job removed. Now the `DELETE` comes first: the port goes dead, and the mount ends at once.
 - **Docker's error for a mount that failed has the export path in it**, which is a secret of the job. Only the reason is passed on now.
 
+### The image's own user (phase 2, 2027-01-01)
+
+Two virtual machines, one with `userns-remap` and one without, and `dw run` as uid 1000 (`t14.sh`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| Images with a number, a name, no user, and `nobody` | Each reads files that only the submitter may read, and writes, renames and deletes. All of it belongs to the submitter afterwards |
+| What the job sees | Its own uid and gid as the owner. `chown` to itself works, to anybody else it doesn't |
+| Another user of the container, `nobody`, or another user of the worker, inside the job's mount | Refused. Control: the job's own user can read there |
+| The mounted folder's owner, as the job's very first question | Container root. Right 6 seconds later, and at once if something inside was opened |
+| A process of container root switches to another user | Refused |
+| A uid or gid of 70000 | With a shift, refused with the reason, for the submitter and for an image, by number and by name. Without one it works |
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -1121,7 +1154,7 @@ On its Unix socket, for the agent only:
 | Ports of an agent | 16, from 20490 |
 | A test | 3 minutes at most, 45 seconds until the first stream arrives |
 | Network | Internet |
-| Submitter runs as root | The job is container root, without capabilities |
+| User | The submitter's uid and gid. If that is root, the job is container root, without capabilities |
 | Mounts, scratch folders | At most 32 each |
 
 The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOBS_DOCKER` (the socket of `docker-jobs`),
@@ -1129,6 +1162,6 @@ The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOB
 
 ## Open questions
 
-- **Private images.** Docker's API wants the registry login with each pull, and the agent has none. Phase 1 takes public
-  images and those already on the worker. Later: logins in the web UI.
+- **Private images.** Docker's API wants the registry login with each pull, and the agent has none. So far images have to be public or
+  already on the worker. Phase 3: logins in the web UI.
 - **Old images** pile up on the worker.

@@ -282,6 +282,7 @@ impl Test {
         let worker = Worker {
             id_shift,
             export_path: export_path.into(),
+            image_user: false,
         };
         if let Some(files) = self.files.lock().unwrap().take() {
             let _ = self.server.set(files.serve(&worker)?);

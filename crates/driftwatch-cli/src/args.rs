@@ -47,6 +47,9 @@ pub struct Run {
     /// A variable. Without a value it has the one it has here, which keeps it out of the list of processes
     #[arg(short, long, value_name = "NAME[=VALUE]")]
     pub env: Vec<String>,
+    /// Who it runs as, if not as you. `image`: the user that the image names, or root. New files are yours either way
+    #[arg(long, value_enum)]
+    pub user: Option<User>,
     /// What the container reaches. The internet doesn't include private addresses
     #[arg(long, value_enum, default_value = "internet")]
     pub network: Network,
@@ -76,6 +79,11 @@ pub struct Run {
         value_name = "IMAGE [COMMAND]"
     )]
     pub image_and_command: Vec<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum User {
+    Image,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

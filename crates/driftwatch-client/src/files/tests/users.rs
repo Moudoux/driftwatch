@@ -39,6 +39,66 @@ async fn only_the_job_and_its_mount_may_call() {
 }
 
 #[tokio::test]
+async fn the_images_user_is_the_first_that_calls() {
+    let job = Job::of_the_image().await;
+    let mut nfs = Nfs::connect(&job.server);
+    fs::write(job.path("private"), "secret").unwrap();
+    fs::set_permissions(job.path("private"), fs::Permissions::from_mode(0o600)).unwrap();
+    // Before the job, the worker's kernel and the keeper. Nobody outside the container gets to be its user.
+    for uid in [Some(0), None, Some(SHIFT)] {
+        nfs.uid = uid;
+        assert!(nfs.getattr(&job.root).await.is_ok(), "{uid:?}");
+    }
+    for uid in [1, 1234, SHIFT - 1, SHIFT + 65_536, u32::MAX] {
+        nfs.uid = Some(uid);
+        assert!(!nfs.is_served().await, "{uid}");
+    }
+    nfs.uid = Some(SHIFT);
+    let owner = nfs.getattr(&job.root).await.unwrap();
+    assert_eq!((owner.uid, owner.gid), (SHIFT, SHIFT));
+
+    let uid = SHIFT + 1234;
+    nfs.uid = Some(uid);
+    let file = nfs.lookup(&job.root, "private").await.unwrap();
+    assert_eq!(nfs.read(&file).await.unwrap(), "secret");
+    let owner = nfs.getattr(&file).await.unwrap();
+    assert_eq!((owner.uid, owner.gid), (uid, uid));
+
+    // From then on, no other one, on any connection. Not even the submitter's own id.
+    let mut other = Nfs::connect(&job.server);
+    for uid in [SHIFT + 1235, SHIFT + my_uid(), NOBODY, 1234] {
+        other.uid = Some(uid);
+        // Container root may always call, and that is this process's user if it is root.
+        assert_eq!(other.is_served().await, uid == SHIFT, "{uid}");
+    }
+    for uid in [Some(uid), Some(SHIFT), Some(0), None] {
+        other.uid = uid;
+        assert!(other.is_served().await, "{uid:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_the_images_user_makes_is_the_submitters() {
+    let mut job = Job::of_the_image().await;
+    let uid = SHIFT + 1234;
+    job.nfs.uid = Some(uid);
+    let chown = |uid| sattr3 {
+        uid: set_uid3::Some(uid),
+        ..sattr3::default()
+    };
+    let (nfs, root) = (&mut job.nfs, &job.root);
+    let file = nfs.create(root, "file", 0o600).await.unwrap();
+    assert_eq!(nfs.getattr(&file).await.unwrap().uid, uid);
+    nfs.setattr(&file, chown(uid)).await.unwrap();
+    for other in [0, SHIFT, SHIFT + 1235, NOBODY] {
+        let refused = nfs.setattr(&file, chown(other)).await.unwrap_err();
+        assert_eq!(refused, nfsstat3::NFS3ERR_PERM, "{other}");
+    }
+    let real = fs::metadata(job.path("file")).unwrap();
+    assert_eq!((real.uid(), real.mode() & 0o777), (my_uid(), 0o600));
+}
+
+#[tokio::test]
 async fn files_belong_to_the_job_or_to_nobody() {
     let mut job = Job::with(Limits::default(), |dir| {
         vec![Files::dir(dir), Files::dir("/usr").read_only()]

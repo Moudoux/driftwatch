@@ -34,7 +34,7 @@ use crate::control::db::jobs::JobRow;
 use crate::control::db::now;
 use crate::control::testing::{self, TestApp};
 use crate::jobs::JobId;
-use crate::jobs::fake_docker::{FakeDocker, OWN_ID};
+use crate::jobs::fake_docker::{FakeDocker, NO_PROGRAM, OWN_ID};
 use crate::pki::{self, Issued};
 
 const URL: &str = "https://logs.agent.driftwatch";
@@ -1036,7 +1036,7 @@ async fn a_job_that_waits_too_long() {
 async fn a_result_that_nobody_was_there_for() {
     let mut rig = Rig::new().await;
     rig.docker
-        .with(|w| (w.pull_waits, w.start_fails) = (true, true));
+        .with(|w| (w.pull_waits, w.start_fails) = (true, Some(NO_PROGRAM)));
     let job = rig.submit().await;
     let id = job.id().to_string();
     // By then the agent has checked its way to Driftwatch.

@@ -7,7 +7,7 @@ use std::time::Duration;
 use driftwatch_proto::log::{self, Seen};
 use driftwatch_proto::{
     FromSubmitter, LogStream, PING_EVERY, PING_LIMIT, Reason, Secret, State, Submit, ToSubmitter,
-    VERSION, parse, to_line,
+    User, VERSION, parse, to_line,
 };
 use hyper::StatusCode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, WriteHalf};
@@ -418,6 +418,7 @@ impl Run {
             let worker = Worker {
                 id_shift,
                 export_path: export_path.0,
+                image_user: self.submit.user == User::Image,
             };
             let served = match self.answers {
                 Some(answers) => files.serve_keeping(&worker, answers),
