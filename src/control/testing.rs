@@ -11,13 +11,14 @@ use clap::Parser;
 use serde_json::Value;
 
 use super::db::{AgentRow, Db, now};
+use super::jobs::Jobs;
 use super::machines::Registry;
 use super::{App, AppState, auth, load_or_create_ca, notify, webauthn};
 use crate::config::Cli;
 
 pub struct TestApp {
     pub app: App,
-    dir: std::path::PathBuf,
+    pub dir: std::path::PathBuf,
 }
 
 impl Drop for TestApp {
@@ -29,34 +30,43 @@ impl Drop for TestApp {
 /// With agents `pi` and `nas` (unreachable) and, if given, Switchboard's
 /// address.
 pub async fn app(switchboard: Option<&str>) -> TestApp {
-    let dir = std::env::temp_dir().join(format!("driftwatch-test-{}", auth::random_token()));
-    app_in(dir, switchboard).await
+    app_with(None, switchboard, "http://localhost:8080", Jobs::new(None)).await
 }
 
 /// Starts over on the database of `t`, as after a crash of the server.
 pub async fn restarted(t: &TestApp, switchboard: Option<&str>) -> TestApp {
+    let url = &t.app.rp.origin;
+    app_with(Some(t), switchboard, url, Jobs::new(None)).await
+}
+
+/// On a copy of `from`'s database, if it is given.
+pub async fn app_with(
+    from: Option<&TestApp>,
+    switchboard: Option<&str>,
+    public_url: &str,
+    jobs: Jobs,
+) -> TestApp {
     let dir = std::env::temp_dir().join(format!("driftwatch-test-{}", auth::random_token()));
     std::fs::create_dir_all(&dir).unwrap();
     for f in ["driftwatch.db", "driftwatch.db-wal"] {
-        if t.dir.join(f).exists() {
+        if let Some(t) = from
+            && t.dir.join(f).exists()
+        {
             std::fs::copy(t.dir.join(f), dir.join(f)).unwrap();
         }
     }
-    app_in(dir, switchboard).await
-}
-
-async fn app_in(dir: std::path::PathBuf, switchboard: Option<&str>) -> TestApp {
     let d = dir.to_str().unwrap();
     let cfg = Cli::parse_from([
         "driftwatch",
         "--mode",
         "control",
         "--public-url",
-        "http://localhost:8080",
+        public_url,
         "--data-dir",
         d,
     ])
     .control;
+    let public = super::parse_public_url(public_url).unwrap();
     let db = Db::open(&dir.join("driftwatch.db")).unwrap();
     let ca = load_or_create_ca(&db).unwrap();
     let control = ca.issue_control().unwrap();
@@ -86,9 +96,10 @@ async fn app_in(dir: std::path::PathBuf, switchboard: Option<&str>) -> TestApp {
     let app = Arc::new(AppState {
         notify,
         power: super::power::Power::new(crate::pki::web_client_config(None).unwrap()),
+        jobs,
         host_state: None,
-        rp: webauthn::RelyingParty::new("localhost", "http://localhost:8080").unwrap(),
-        secure_cookies: false,
+        rp: webauthn::RelyingParty::new(&public.host, &public.origin).unwrap(),
+        secure_cookies: public.https,
         search_domain: None,
         challenges: Default::default(),
         local: None,

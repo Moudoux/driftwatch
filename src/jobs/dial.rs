@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
-use driftwatch_proto::Secret;
+use driftwatch_proto::{PROTOCOL, Reason, Secret};
 use http_body_util::Empty;
 use hyper::header::{self, HeaderValue};
 use hyper::{Request, StatusCode};
@@ -21,9 +21,6 @@ use tokio_rustls::client::TlsStream;
 use super::ports::{Stream, Streams};
 use super::{Failure, JobId};
 use crate::pki;
-
-/// What the connection becomes after the `101`.
-const PROTOCOL: &str = "driftwatch-job/1";
 
 const CONNECT: Duration = Duration::from_secs(10);
 /// Driftwatch answers once the submitter's stream is there, or after 10 seconds that it isn't.
@@ -86,10 +83,33 @@ impl Dial {
             .with_context(|| format!("TLS with {}", self.address))
     }
 
-    async fn upgraded(&self) -> Result<TlsStream<TcpStream>> {
-        let io = tokio::time::timeout(CONNECT, self.connect())
+    async fn connect_in_time(&self) -> Result<TlsStream<TcpStream>> {
+        tokio::time::timeout(CONNECT, self.connect())
             .await
-            .map_err(|_| anyhow!("{} doesn't answer", self.address))??;
+            .map_err(|_| anyhow!("{} doesn't answer", self.address))?
+    }
+
+    /// Whether Driftwatch can be reached at all. Otherwise the job's mounts would hang, and nothing would say why.
+    pub async fn check(&self) -> Result<(), Failure> {
+        const TRIES: u32 = 3;
+        let mut tried = 0;
+        loop {
+            let Err(e) = self.connect_in_time().await else {
+                return Ok(());
+            };
+            tried += 1;
+            if tried == TRIES {
+                return Err(Failure::new(
+                    Reason::LanUnreachable,
+                    format!("this machine can't reach Driftwatch over the LAN: {e:#}"),
+                ));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    async fn upgraded(&self) -> Result<TlsStream<TcpStream>> {
+        let io = self.connect_in_time().await?;
         let (mut sender, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
         tokio::spawn(async move {
@@ -141,7 +161,7 @@ impl Streams for Dial {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::sync::Arc;
 
@@ -179,9 +199,14 @@ mod tests {
                 let mut io = BufReader::new(tls);
                 let mut head = String::new();
                 while !head.ends_with("\r\n\r\n") {
-                    io.read_line(&mut head).await.unwrap();
+                    if io.read_line(&mut head).await.unwrap_or(0) == 0 {
+                        break;
+                    }
                 }
-                tx.send(head).unwrap();
+                if head.is_empty() {
+                    continue;
+                }
+                let _ = tx.send(head);
                 io.write_all(answer.as_bytes()).await.unwrap();
                 io.flush().await.unwrap();
                 tokio::spawn(async move {
@@ -200,6 +225,27 @@ mod tests {
             token: Secret("hunter2".into()),
         };
         (target, requests)
+    }
+
+    /// Somewhere that can be reached, but never gives a stream. It lives as long as the tests.
+    pub fn nowhere() -> &'static Target {
+        static TARGET: std::sync::OnceLock<Target> = std::sync::OnceLock::new();
+        TARGET.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let no = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                    let (target, _requests) = server(no).await;
+                    tx.send(target).unwrap();
+                    std::future::pending::<()>().await;
+                });
+            });
+            rx.recv().unwrap()
+        })
     }
 
     fn dial(target: &Target) -> Dial {
@@ -269,6 +315,17 @@ mod tests {
         target.ca = None;
         assert!(error(&target).await.contains("TLS"));
         assert!(requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_way_that_does_not_work_is_found_before_the_pull() {
+        let (mut target, mut requests) = server(YES).await;
+        assert_eq!(dial(&target).check().await, Ok(()));
+        target.server_name = "nas.agent.driftwatch".into();
+        let failure = dial(&target).check().await.unwrap_err();
+        assert_eq!(failure.reason, Reason::LanUnreachable);
+        assert!(failure.message.contains("TLS"), "{failure}");
+        assert!(requests.try_recv().is_err(), "it only connects");
     }
 
     #[test]

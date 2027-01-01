@@ -7,6 +7,7 @@ mod auth;
 mod db;
 mod history;
 mod hosts;
+mod jobs;
 mod machines;
 mod mcp;
 mod notify;
@@ -25,6 +26,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use axum::Router;
+use axum::serve::ListenerExt;
 use url::Url;
 
 use crate::config::ControlConfig;
@@ -51,6 +53,7 @@ pub struct AppState {
     pub oidc: Option<oidc::Oidc>,
     pub notify: notify::Notifier,
     pub power: power::Power,
+    pub jobs: jobs::Jobs,
     /// Where the local machine's collector writes (`DRIFTWATCH_HOST_STATE`).
     pub host_state: Option<std::path::PathBuf>,
 }
@@ -130,6 +133,20 @@ impl AppState {
         self.registry.set_machines(list).await;
         Ok(())
     }
+}
+
+fn routes(state: &App) -> Router {
+    Router::new()
+        .nest("/api", api::router(state.clone()))
+        .route(
+            "/mcp",
+            axum::routing::post(mcp::handle)
+                .get(mcp::method_not_allowed)
+                .delete(mcp::method_not_allowed)
+                .with_state(state.clone()),
+        )
+        .fallback(assets::serve)
+        .layer(axum::middleware::from_fn(assets::security_headers))
 }
 
 pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> Result<()> {
@@ -228,6 +245,7 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
     let state = Arc::new(AppState {
         notify,
         power: power::Power::new(pki::web_client_config(None)?),
+        jobs: jobs::Jobs::new(extra_ca),
         host_state,
         rp,
         secure_cookies: public.https,
@@ -248,6 +266,7 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
     notify::engine::spawn(state.clone());
     history::spawn(state.clone());
     power::spawn(state.clone());
+    jobs::spawn(&state)?;
     tokio::spawn(
         state
             .registry
@@ -275,21 +294,15 @@ pub async fn run(cfg: ControlConfig, host_state: Option<std::path::PathBuf>) -> 
         }
     }
 
-    let app: Router = Router::new()
-        .nest("/api", api::router(state.clone()))
-        .route(
-            "/mcp",
-            axum::routing::post(mcp::handle)
-                .get(mcp::method_not_allowed)
-                .delete(mcp::method_not_allowed)
-                .with_state(state.clone()),
-        )
-        .fallback(assets::serve)
-        .layer(axum::middleware::from_fn(assets::security_headers));
+    let app = routes(&state);
 
     let listener = tokio::net::TcpListener::bind(cfg.http_listen)
         .await
-        .with_context(|| format!("bind {}", cfg.http_listen))?;
+        .with_context(|| format!("bind {}", cfg.http_listen))?
+        // Each answer to a job's file access is small, and waited for.
+        .tap_io(|tcp| {
+            let _ = tcp.set_nodelay(true);
+        });
     tracing::info!(
         "control server listening on {} (public URL {})",
         cfg.http_listen,

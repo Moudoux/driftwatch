@@ -5,6 +5,7 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -57,15 +58,7 @@ pub async fn run(cfg: AgentConfig, host_state: Option<PathBuf>) -> Result<()> {
     }
 
     let jobs = cfg.jobs()?;
-    let mut app = Router::new()
-        .route("/v1/info", get(info))
-        .route("/v1/containers", get(containers))
-        .route("/v1/logs", get(logs))
-        .route("/v1/logs/range", get(logs_range))
-        .route("/v1/stats", get(stats))
-        .route("/v1/sizes", get(sizes))
-        .route("/v1/host", get(host))
-        .with_state(AgentState { docker, host_state });
+    let mut app = routes(docker, host_state);
     // Without it there are no such routes, as in an agent from before jobs.
     if let Some((docker, address, ports)) = jobs {
         app = app.merge(jobs::agent::routes(jobs::agent::Settings {
@@ -79,23 +72,36 @@ pub async fn run(cfg: AgentConfig, host_state: Option<PathBuf>) -> Result<()> {
         .await
         .with_context(|| format!("bind {}", cfg.listen))?;
     tracing::info!("agent '{id}' listening on {} (mutual TLS)", cfg.listen);
+    tokio::select! {
+        () = serve(listener, tls, app) => {}
+        _ = crate::shutdown_signal() => {}
+    }
+    Ok(())
+}
 
+pub fn routes(docker: Docker, host_state: Option<PathBuf>) -> Router {
+    Router::new()
+        .route("/v1/info", get(info))
+        .route("/v1/containers", get(containers))
+        .route("/v1/logs", get(logs))
+        .route("/v1/logs/range", get(logs_range))
+        .route("/v1/stats", get(stats))
+        .route("/v1/sizes", get(sizes))
+        .route("/v1/host", get(host))
+        .with_state(AgentState { docker, host_state })
+}
+
+/// Only for the control server, whatever the routes are.
+pub async fn serve(listener: TcpListener, tls: Arc<rustls::ServerConfig>, app: Router) {
     let acceptor = TlsAcceptor::from(tls);
-    let shutdown = crate::shutdown_signal();
-    tokio::pin!(shutdown);
     loop {
-        tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            accepted = listener.accept() => {
-                let (tcp, peer) = match accepted {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!("accept failed: {e}");
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                        continue;
-                    }
-                };
+        match listener.accept().await {
+            Ok((tcp, peer)) => {
                 tokio::spawn(serve_conn(acceptor.clone(), tcp, peer, app.clone()));
+            }
+            Err(e) => {
+                tracing::warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         }
     }

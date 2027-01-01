@@ -149,6 +149,9 @@ pub struct Status {
     pub started_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
+    /// The image that the container is made from, once it is there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
     #[serde(default)]
     pub oom_killed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -165,6 +168,8 @@ pub struct Jobs {
     range: PortRange,
     ports: Ports,
     id_shift: Result<u32, String>,
+    /// When the machine started, in Unix seconds.
+    booted_at: Option<i64>,
     /// Why the ports can't be listened on.
     deaf: Mutex<Option<String>>,
     state: Mutex<Inner>,
@@ -221,6 +226,12 @@ fn id_shift(map: &str) -> Result<u32, String> {
         (Some(Ok(ids)), None) if ids.len() == 3 && ids[0] == 0 => Ok(ids[1]),
         _ => Err("the ids of this machine's containers are shifted in more than one way".into()),
     }
+}
+
+/// Whether a container that has ended was started before the machine was. Its times are Docker's, in microseconds, and the
+/// machine's are whole seconds: what Docker started right after boot is never older.
+fn died_with_the_machine(started: i64, booted: Option<i64>) -> bool {
+    booted.is_some_and(|b| started < b.saturating_mul(1_000_000))
 }
 
 /// Starts listening, and returns the routes.
@@ -352,6 +363,7 @@ impl Jobs {
             range: settings.ports,
             ports: Ports::new(settings.ports),
             id_shift,
+            booted_at: crate::host::booted_at(),
             deaf: Mutex::new(Some("the agent doesn't listen on its ports yet".into())),
             state: Mutex::new(Inner {
                 holding: true,
@@ -394,6 +406,11 @@ impl Jobs {
                 Ok(d) if (d.address, d.ports) != (self.address, self.range) => {
                     Some("the agent and docker-jobs have different addresses or ports".into())
                 }
+                // The submitter would take the jobs' users for strangers, and refuse them their files.
+                Ok(d) if d.remapped && self.id_shift == Ok(0) => Some(
+                    "the agent runs with userns_mode: host, so it can't know how the ids of jobs are shifted"
+                        .into(),
+                ),
                 Ok(d) => d.problem.clone(),
             });
         let state = self.state.lock().unwrap();
@@ -424,7 +441,7 @@ impl Jobs {
 
     fn start(self: &Arc<Self>, id: JobId, job: StartJob) -> Result<(), Problem> {
         check_timeout(job.timeout)?;
-        let streams = Dial::new(id.clone(), &job.data)?;
+        let streams = Arc::new(Dial::new(id.clone(), &job.data)?);
         let (timeout, port) = (Duration::from_secs(job.timeout), job.port);
         let job = Job {
             image: job.image,
@@ -458,12 +475,15 @@ impl Jobs {
         if state.jobs.contains_key(&id) {
             return Err(conflict("the job exists already"));
         }
-        let live = Live::new(id.clone(), Arc::new(streams));
+        let live = Live::new(
+            id.clone(),
+            Arc::clone(&streams) as Arc<dyn super::ports::Streams>,
+        );
         if !self.ports.live(port, &live) {
             return Err(conflict(format!("another job has port {port}")));
         }
         tracing::info!("job {id}: starting {}", job.image);
-        self.add(&mut state, id, port, live, Some(job), timeout);
+        self.add(&mut state, id, port, live, Some((job, streams)), timeout);
         Ok(())
     }
 
@@ -571,7 +591,7 @@ impl Jobs {
         id: JobId,
         port: u16,
         live: Arc<Live>,
-        job: Option<Job>,
+        job: Option<(Job, Arc<Dial>)>,
         timeout: Duration,
     ) {
         let status = watch::Sender::new(Status {
@@ -579,6 +599,7 @@ impl Jobs {
             detail: None,
             started_at: None,
             exit_code: None,
+            image_id: None,
             oom_killed: false,
             reason: None,
             message: None,
@@ -613,9 +634,9 @@ struct Run {
 }
 
 impl Run {
-    async fn run(self, job: Option<Job>) {
+    async fn run(self, job: Option<(Job, Arc<Dial>)>) {
         let ended = match job {
-            Some(job) => self.begin(job).await,
+            Some((job, streams)) => self.begin(job, &streams).await,
             None => self.resume().await,
         };
         let failure = match ended {
@@ -655,8 +676,11 @@ impl Run {
         tokio::time::sleep(self.jobs.times.retry).await;
     }
 
-    async fn begin(&self, mut job: Job) -> Result<(), Failure> {
+    async fn begin(&self, mut job: Job, streams: &Dial) -> Result<(), Failure> {
         let docker = &self.jobs.docker;
+        if !job.mounts.is_empty() {
+            streams.check().await?;
+        }
         self.set(|s| s.detail = Some("pulling the image".into()));
         let pull = Pull {
             image: job.image.clone(),
@@ -665,7 +689,10 @@ impl Run {
             .json(Method::POST, "/images/pull", Some(&pull), None)
             .await
             .map_err(failure)?;
-        self.set(|s| s.detail = pulled.note.or(Some("mounting the files".into())));
+        self.set(|s| {
+            s.detail = pulled.note.or(Some("mounting the files".into()));
+            s.image_id = Some(pulled.image_id.clone());
+        });
         job.image_id = pulled.image_id;
         docker
             .bytes(Method::PUT, &self.path(""), Some(&job), Some(CREATE))
@@ -702,6 +729,12 @@ impl Run {
             ));
         };
         let started = container.started_at.unwrap_or_else(now_micros);
+        if container.has_ended() && died_with_the_machine(started, self.jobs.booted_at) {
+            return Err(Failure::new(
+                Reason::MachineLost,
+                "the machine restarted while the job ran",
+            ));
+        }
         let ran = |until: i64| Duration::from_micros(until.saturating_sub(started).max(0) as u64);
         if container.has_ended() && ran(container.finished_at.unwrap_or(started)) >= self.timeout {
             // It was this agent that ended it, before its restart.
@@ -839,4 +872,4 @@ impl Run {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

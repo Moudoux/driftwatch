@@ -196,6 +196,16 @@ fn origin_ok(app: &AppState, req: &Request) -> bool {
     }
 }
 
+/// For what has no session, such as `/mcp` and `/api/v1`: a browser page on
+/// another origin must not reach it, also not with a GET. Programs send no
+/// `Origin` at all.
+pub(super) fn origin_allowed(app: &AppState, headers: &HeaderMap) -> bool {
+    match headers.get(header::ORIGIN) {
+        None => true,
+        Some(o) => o.to_str().is_ok_and(|o| o == app.rp.origin),
+    }
+}
+
 pub async fn require_session(State(app): State<App>, mut req: Request, next: Next) -> Response {
     if !origin_ok(&app, &req) {
         return ApiError::new(StatusCode::FORBIDDEN, "cross-origin request rejected")

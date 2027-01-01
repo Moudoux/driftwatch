@@ -768,6 +768,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "clap",
+ "driftwatch-client",
  "driftwatch-proto",
  "futures-util",
  "http-body-util",
@@ -807,10 +808,18 @@ dependencies = [
  "anyhow",
  "bytes",
  "driftwatch-nfs",
+ "driftwatch-proto",
  "getrandom 0.4.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rustix",
+ "rustls",
+ "sha2",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -842,6 +851,7 @@ dependencies = [
 name = "driftwatch-proto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "serde",
  "serde_json",
 ]

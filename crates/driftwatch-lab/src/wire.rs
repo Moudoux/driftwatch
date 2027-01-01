@@ -1,27 +1,11 @@
-//! Requests that become raw byte streams, written by hand: this stands in for both Driftwatch and its library.
+//! Byte streams and the head of a request, by hand.
 
 use anyhow::{Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Stream = Box<dyn Io>;
-
-/// The submitter's request to the relay. Without TLS: the agent's side has it.
-pub async fn upgrade(server: &str, path: &str) -> Result<TcpStream> {
-    let mut tcp = TcpStream::connect(server).await?;
-    tcp.set_nodelay(true)?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: lab\r\nConnection: Upgrade\r\nUpgrade: driftwatch-job/1\r\n\r\n"
-    );
-    tcp.write_all(request.as_bytes()).await?;
-    let head = read_head(&mut tcp).await?;
-    if !head.starts_with("HTTP/1.1 101") {
-        bail!("refused: {}", head.lines().next().unwrap_or_default());
-    }
-    Ok(tcp)
-}
 
 /// Reads up to the empty line, byte by byte, so that nothing after it is lost.
 pub async fn read_head(io: &mut (impl AsyncRead + Unpin)) -> Result<String> {

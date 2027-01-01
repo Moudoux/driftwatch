@@ -28,3 +28,7 @@ issue() { # name, DNS name, usage
 issue agent lab.agent.driftwatch serverAuth
 issue control control.driftwatch clientAuth
 issue relay relay.lab serverAuth
+issue front logs.lab serverAuth
+# The front is uid 1000 in its container.
+install -d -o 201000 -g 201000 -m 700 front
+install -o 201000 -g 201000 -m 400 front.pem front-key.pem front/

@@ -12,11 +12,20 @@ publish = false
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
 bytes = { version = "1.12.2", default-features = false, features = ["std"] }
 driftwatch-nfs = { path = "../driftwatch-nfs" }
+driftwatch-proto = { path = "../driftwatch-proto" }
 getrandom = { version = "0.4.4", default-features = false, features = ["std"] }
+http-body-util = { version = "0.1.5", default-features = false }
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 # openat2, statx and the other *at calls, without unsafe code.
 rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "process"] }
-tokio = { version = "1.55.0", default-features = false, features = ["io-util", "rt"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The hash of a private CA, which is in the key.
+sha2 = { version = "0.11.3", default-features = false }
+tokio = { version = "1.55.0", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+webpki-roots = { version = "1.0.12", default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "time"] }

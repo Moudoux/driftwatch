@@ -4,12 +4,16 @@
 # shellcheck source=scripts/e2e/jobs/lib.sh
 . /root/lib.sh
 mib=2048
+HOST=172.30.0.1
 product() {
 	up
 	start sh -c "driftwatch-lab write path=/data/big mib=$mib && driftwatch-lab small dir=/data count=2000"
 	ended >/dev/null
 	logs | sed 's/^/product: /'
-	remove >/dev/null
+}
+relay() { # stands in for Driftwatch
+	systemd-run -q --collect --unit=lab-relay driftwatch-lab relay tls=$HOST:9443 plain=$HOST:9100 \
+		cert=$CERTS/relay.pem key=$CERTS/relay-key.pem
 }
 prototype() {
 	clean
@@ -25,6 +29,7 @@ prototype() {
 	docker run --rm --name lab-job --network none -u 1000:1000 "${SAFE[@]}" --mount type=volume,src=lab-files,dst=/data,volume-nocopy localhost/lab:1 \
 		sh -c "driftwatch-lab write path=/data/big mib=$mib && driftwatch-lab small dir=/data count=2000" | sed 's/^/prototype: /'
 	docker volume rm lab-files >/dev/null
+	systemctl stop lab-relay
 }
 for _ in $(seq "$1"); do
 	product

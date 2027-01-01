@@ -1,0 +1,111 @@
+//! Which machines accept jobs, and Driftwatch's LAN address, for the web UI.
+
+use std::net::SocketAddr;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use serde::Deserialize;
+use serde_json::json;
+
+use super::{MachineSettings, lan, run};
+use crate::control::App;
+use crate::control::api::ApiError;
+use crate::control::machines::{Machine, Target};
+
+type ApiResult<T> = Result<T, ApiError>;
+
+async fn machine(app: &App, id: &str) -> ApiResult<std::sync::Arc<Machine>> {
+    let machine = app.registry.get(id).await;
+    machine.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "machine not found"))
+}
+
+/// `GET /api/machines/{id}/jobs`: whether it accepts jobs, and what its agent says about that.
+pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    let machine = machine(&app, &id).await?;
+    let (worker, problem) = match &machine.target {
+        Target::Local(_) => (
+            None,
+            Some("only machines with an agent can run jobs".into()),
+        ),
+        Target::Remote(agent) => match run::overview(agent).await {
+            Ok(worker) => (
+                Some(json!({
+                    "arch": worker.arch, "cpus": worker.cpus, "memoryMb": worker.memory_mb,
+                })),
+                worker.problem,
+            ),
+            Err(e) => (None, Some(e.to_string())),
+        },
+    };
+    Ok(Json(json!({
+        "accepts": app.db.job_machine(&id)?.accepts,
+        "worker": worker,
+        "problem": problem,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveBody {
+    pub accepts: bool,
+}
+
+/// `PUT /api/machines/{id}/jobs`. Jobs that were accepted before go on.
+pub async fn save(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(b): Json<SaveBody>,
+) -> ApiResult<impl IntoResponse> {
+    if !matches!(machine(&app, &id).await?.target, Target::Remote(_)) {
+        return Err(ApiError::bad_request(
+            "only machines with an agent can run jobs",
+        ));
+    }
+    let mut settings = app.db.job_machine(&id)?;
+    settings.accepts = b.accepts;
+    app.db.set_job_machine(&id, &settings)?;
+    run::ensure(&app, &id);
+    let does = if b.accepts {
+        "accepts"
+    } else {
+        "no longer accepts"
+    };
+    tracing::info!("'{id}' {does} jobs");
+    let MachineSettings { accepts } = settings;
+    Ok(Json(json!({ "accepts": accepts })))
+}
+
+/// `GET /api/jobs/lan`: where agents reach Driftwatch on the LAN, checked now.
+pub async fn lan(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    let set = lan::set_by_hand(&app)?;
+    let (found, problem) = match lan::find(&app).await {
+        Ok(way) => (Some(way.address), None),
+        Err(e) => (None, Some(e)),
+    };
+    Ok(Json(
+        json!({ "set": set, "address": found, "problem": problem }),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanBody {
+    /// `null`: find it in Docker's list again.
+    pub address: Option<SocketAddr>,
+}
+
+/// `PUT /api/jobs/lan`: sets it by hand, if it works.
+pub async fn set_lan(
+    State(app): State<App>,
+    Json(b): Json<LanBody>,
+) -> ApiResult<impl IntoResponse> {
+    if let Some(address) = b.address {
+        lan::check(&app, address)
+            .await
+            .map_err(|e| ApiError::new(StatusCode::CONFLICT, e))?;
+    }
+    lan::set(&app, b.address)?;
+    Ok(Json(json!({ "ok": true })))
+}

@@ -3,9 +3,11 @@
 Status (2027-01-01): design, reviewed once, and changed after the prototype (phase 0): see "Prototype results". The
 tests left open then have passed with four connections per mount. They also found that a late write could undo a newer
 one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written and tested: the messages
-(`crates/driftwatch-proto`), the file server (`crates/driftwatch-client`, on the NFS server in `crates/driftwatch-nfs`),
-and the worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), which ran real jobs in a
-virtual machine: see "The worker's side". The control server has no part in it yet, so nothing can submit a job.
+(`crates/driftwatch-proto`), the library (`crates/driftwatch-client`, with the NFS server in `crates/driftwatch-nfs`), the
+worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`) and the control server's side
+(`src/control/jobs/`: keys, streams, running one job at a time). Whole jobs ran in a virtual machine: see "The worker's
+side" and "The control server's side". Still missing from phase 1: `dw run`, the web UI, and leaving job containers out of
+other features. Until then, keys and machines can only be set up through the web UI's API.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -108,6 +110,8 @@ without its framing and masking.
 | `GET /api/v1/jobs/attach` (upgrade) | The job's control stream: one JSON message per line, both ways. |
 | `GET /api/v1/jobs/{id}/data/{conn}` (upgrade) | One data stream: NFS bytes. |
 
+`GET /api/v1/self/{nonce}` is only for Driftwatch itself: how it checks its LAN address ("LAN or Tailscale").
+
 The first message on the control stream is `submit` (the job) or `resume` (its id and resume token). After that the
 submitter gets `state`, `log`, `open` (please open data stream `conn`) and `exit`, and may send `cancel`. "Messages and
 defaults" has the details.
@@ -129,8 +133,10 @@ TCP's own flow control and a slow one doesn't block another. Driftwatch copies b
 ### Who may open what
 
 - Every request carries `Authorization: Bearer`, never a token in the URL. The submitter sends its key, and for `resume` and
-  data streams also the job's resume token. The agent sends the job's agent token.
-- Both tokens are random, belong to one job, are stored as hashes and end with it. A `conn` id works once.
+  data streams also the job's resume token, in the header `driftwatch-job-token`. The agent sends the job's agent token.
+- Both tokens are random, belong to one job and are stored as hashes. The agent's ends with the job, and Driftwatch makes a
+  new one whenever it or the agent restarts. After the end, the resume token is only good for reading the result, for a submitter
+  that was away at that moment. A `conn` id works once.
 - Cookies are ignored on `/api/v1/*`, and a foreign `Origin` is refused, as for `/mcp`. These are GETs, which the web
   API's `Origin` check lets through.
 - When a control stream stops answering pings, Driftwatch also closes that job's data streams.
@@ -143,6 +149,10 @@ the tailnet, where a relayed connection could be a hundred times slower without 
 Driftwatch finds its own LAN address: the published port of the container that serves its public URL, from the local
 Docker's container list. Before it uses it, it connects there and checks the certificate and that it reaches itself. If
 that finds nothing (the port is published on every address, or there is no local Docker), the UI asks for it.
+
+"Itself" is a request for `/api/v1/self/{nonce}` with a random nonce that only this process knows: another server could have the
+same certificate. Driftwatch checks before each job. The agent checks the way too, before it pulls an image, and the job is
+`lanUnreachable` if that fails.
 
 ## Mounts
 
@@ -207,6 +217,8 @@ that is what NFS sends. The agent reads the shift from its own `/proc/self/uid_m
 - The library shows files that the submitter owns as owned by the job's user, and all others as `nobody`.
 - The library accepts calls from the job's user, from container root (the keeper), and from the worker's root or without a user
   (Docker's mount). It refuses all others.
+- So the agent must not run with `userns_mode: host`: it would report no shift, and every job would fail to open its mounts with
+  "Stale file handle" **[measured]**. It says that it isn't ready then.
 - Every access is made by the submitter's process, so the operating system decides, with the submitter's groups.
 - **One exception: the mode of the submitter's own files.** A program may write through a descriptor to a file that it made
   read-only, but NFS has no open files, and the library may have to open it again. If only the mode is in the way, it adds the
@@ -272,7 +284,8 @@ The end of a job, in this order:
    `fs/sync.c`, `fs/nfs/write.c`]**. An error, a keeper that died, or 60 seconds without a byte of progress is `failed` with
    `writesUnconfirmed`.
 3. The library syncs the files that were written to disk. It doesn't do so for each NFS COMMIT, since a local `close` doesn't
-   either.
+   either. If that fails, the job is `failed` with `writesUnconfirmed`. The library keeps the first result: a second sync would
+   succeed, since the operating system reports such an error once.
 4. The job's port goes dead.
 5. The containers and volumes are removed, and the job is `done`.
 
@@ -293,8 +306,10 @@ agent makes the port dead and kills the containers by itself, and they too stay 
 | Driftwatch restarts (a deploy) | Both sides connect again. The container keeps running and waits on its next file access. |
 | The submitter is away | The job waits on its files. After 2 minutes it is `lost`. The clock starts again when Driftwatch itself restarts. |
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
+| The library can't reach Driftwatch | It tries again, for 10 minutes from when it last heard of it. Then `wait` returns an error: nobody knows how the job ended. |
 | The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, its `timeout` and a new token. `timeout` counts from the container's start, which Docker knows, so no deadline is stored. A job whose container wasn't started yet fails with `internal`. |
-| The worker loses power | `failed`, `machineLost`. Never run again by itself: a job may not be repeatable. |
+| The worker loses power | `failed`, `machineLost`: the agent sees that the container was started before the machine was. Never run again by itself: a job may not be repeatable. |
+| The worker stays away | After 10 minutes `failed`, `machineLost`. What is left there is removed when it is back. A job that waits for the machine waits until `startWithin`. |
 
 The container isn't paused while it waits. The cgroup freezer can't freeze processes that wait on a dead mount, and they
 have stopped anyway.
@@ -352,8 +367,9 @@ don't trust a private CA.
 - The library connects to the LAN address with the public URL's name for TLS, and uses the name if that fails.
 - With a CA hash in the key, it gets `/api/v1/ca` over a connection it doesn't trust yet, compares the hash, and only
   then sends the secret, over a new connection that is verified with that CA. A new CA needs new keys.
+- The private CA is the one in `DRIFTWATCH_OIDC_CA_FILE`, if the public roots don't verify the public URL.
 - A key may submit jobs, and see and cancel its own. Nothing else, and no other kind of key or cookie can submit jobs.
-- Revoking a key ends its jobs.
+- Revoking a key ends its jobs. When a key expires, its jobs go on, but it can't submit new ones.
 - A wrong key is answered after a second. There is no lockout: containers behind one proxy can share an address, and one
   broken app shouldn't stop the others. The secret has 256 bits.
 - Given as `DRIFTWATCH_JOB_KEY`, `DRIFTWATCH_JOB_KEY_FILE`, or by an app from its own settings. `dw login` asks for it
@@ -416,7 +432,10 @@ New tables (the schema only grows):
   last 1 MiB of logs.
 
 Environment variables can hold secrets: they stay in the submitter, which sends them when the job starts. Driftwatch
-stores their names only.
+stores their names only. Arguments are stored until the agent has the job, then deleted.
+
+What may grow later is JSON in one column, since a table can't get new ones. A machine with a job that waits or runs can't be
+removed. No log lines are stored yet.
 
 ## Web UI
 
@@ -604,6 +623,29 @@ Driftwatch and the submitter (`scripts/e2e/jobs/`). All **[measured]**.
   Small files are 12 to 15% slower. The likely reason is that each call now runs on tokio's pool for blocking work, which lets apps with a
   single-threaded runtime use the library (not checked). Over a real network the round trip counts for far more.
 
+### The control server's side (phase 1, 2027-01-01)
+
+The same virtual machine, now with the real control server and the real library. In front of the control server is a small proxy that
+takes TLS off and can cut streams, published on one address of the machine. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| A whole job, set up through the API, with the LAN address found in Docker's list | Holds: two mounts, a variable, the log, the exit code, nothing left afterwards |
+| No false errors while streams are cut, now with the control stream | Holds: none in 386 cut data streams (all at once) and 106 (single ones). No call took longer than 0.3 s and 1.3 s. Control, repeats run again: errors in each of the 12 workers |
+| A late write never replaces a newer one | Holds: 263 cut streams, each of the 1,200 writes ran once and in order. Control: 27 ran again, and 20 of those landed over newer data |
+| Late `mmap` writes, a full disk, 400 files with mode 444 or 000 | Hold, as before |
+| The control server restarted during a job | Holds: all 3 GiB right, compared page by page |
+| The agent restarted during a job, and down while a job is killed and cancelled | Holds: all 3 GiB right; gone 3.0 s after the agent was back |
+| The submitter killed during a large write | Holds: the job waits, and is `lost` and gone after 122 s |
+| The worker loses its power during a job | Holds: `machineLost` once it is back, nothing left. Docker shows the container as `exited` with code 255 |
+
+- **An agent's request has to wait for a submitter that is away for a moment.** At first it got its `503` at once and tried again a second
+  later. When the control stream broke together with the data streams, calls took up to 3.0 s, and with a cut every 400 ms a job hardly got
+  on. Now the request waits up to its 10 seconds, and whoever connects again is asked for the stream again, since the last `open` may be lost.
+- **Speed** with everything on one machine, three runs: 870 to 918 MB/s for writing 2 GiB, 1,479 to 1,529 files of 4 KiB written each
+  second and 2,252 to 2,349 read, one at a time. Not comparable with the numbers above: the submitter has TLS now too, and the
+  data passes a proxy twice.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -632,15 +674,15 @@ Control stream, one JSON object per line with a `type`. Unknown fields and types
 | From | `type` | Fields |
 |---|---|---|
 | Submitter | `submit` | `version`, `machine`, `image`, `args`, `envNames`, `workdir`, `user`, `mounts` (`target`, `readOnly`), `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout` |
-| | `resume` | `version`, `job` |
-| | `env` | The variables with their values, when asked |
-| | `synced` | The library has synced its files (step 3 of the end) |
+| | `resume` | `version`, `job`, `logsAfter` (the time of the last log line it has) |
+| | `env` | `variables`, with their values, when asked |
+| | `synced` | The library has synced its files (step 3 of the end). `error` if it couldn't |
 | | `cancel`, `ping` | |
 | Driftwatch | `accepted` | `job`, `token` (for `resume` and data streams) |
 | | `state` | `state`, `detail` |
 | | `open` | `conn`, `idShift`, `exportPath` |
 | | `log` | `stream`, `at`, `text` |
-| | `sendEnv` | The job is about to start: please send `env` |
+| | `sendEnv` | The job is about to start: please send `env`. Asked even if there are no variables: a submitter that never got `accepted` can't answer, and has submitted the job again |
 | | `sync` | Please sync, then send `synced` |
 | | `exit` | `state`, `code`, `reason`, `message` |
 | | `ping` | |
@@ -662,7 +704,7 @@ refuse unknown fields in what they are sent, so a new field has to be left out w
 | `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `jobs` (each with `id`, `port` and the fields of an event) |
 | `PUT /v1/jobs` | `{"jobs": {"<id>": {"port", "timeout", "data"}}}`: every job that exists on this machine. The agent goes on with these from what Docker has, takes the new `data` for those it runs already, and removes all others. Needed while `holding` is true. Answers like `GET` |
 | `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
-| `GET /v1/jobs/{id}/events` | NDJSON. Each line is the whole state, the first one at once: `phase`, `detail`, `startedAt` (Unix microseconds), `exitCode`, `oomKilled`, `reason`, `message`. In between, `{"type": "ping"}` every 15 s. 410 for a job that the agent doesn't have |
+| `GET /v1/jobs/{id}/events` | NDJSON. Each line is the whole state, the first one at once: `phase`, `detail`, `imageId`, `startedAt` (Unix microseconds), `exitCode`, `oomKilled`, `reason`, `message`. In between, `{"type": "ping"}` every 15 s. 410 for a job that the agent doesn't have |
 | `DELETE /v1/jobs/{id}` | Port dead, containers killed and removed, then the volumes. 204 when all of it is gone, also if there was nothing. 409 while `holding` |
 
 - `data` is where the job's streams go: `address` (an IP address and port), `serverName`, `ca` (PEM, left out for a public one),
@@ -671,13 +713,27 @@ refuse unknown fields in what they are sent, so a new field has to be left out w
 - `phase` is `preparing`, `running`, `finishing`, `ended` or `removing`. `ended` without a `reason` means that the container ended by
   itself and all writes arrived, whatever its `exitCode` is.
 
+### The web UI's routes
+
+Signed in, as for all of the web UI's API:
+
+| Request | Body, answer |
+|---|---|
+| `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`), `maxKeys`, `maxDays` |
+| `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
+| `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
+| `GET /api/machines/{id}/jobs` | `accepts`, `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
+| `PUT /api/machines/{id}/jobs` | `accepts` |
+| `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
+| `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
+
 ### The routes of `docker-jobs`
 
 On its Unix socket, for the agent only:
 
 | Request | Body, answer |
 |---|---|
-| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
+| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `remapped` (Docker shifts ids), `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
 | `POST /images/pull` | `image`. Answers `imageId` and `note` |
 | `PUT /jobs/{id}` | As `POST /v1/jobs/{id}`, without `timeout` and `data`, with `imageId`. Makes the volumes, the keeper and the container. 409 if something with the job's names exists |
 | `POST /jobs/{id}/start` | |
@@ -692,7 +748,9 @@ On its Unix socket, for the agent only:
 | `timeout`, `startWithin` | 24 hours, 1 hour |
 | CPU, memory | The machine's limit; without one, all cores and 80% of its memory |
 | Pids | 4,096 |
-| Jobs at once on a machine | 1 |
+| Jobs at once on a machine | 1, the oldest first |
+| Jobs that wait or run, on all machines | At most 200 |
+| A control stream without an answer | 45 seconds |
 | Ports of an agent | 16, from 20490 |
 | Network | Internet |
 | Submitter runs as root | The job is container root, without capabilities |

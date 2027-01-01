@@ -12,7 +12,6 @@ start bash -c "
 	echo \"mode $1: the shell saw \$bad errors\"; exit \$((bad > 0))"
 ended
 logs
-[ "$(status | jq .exitCode)" = 0 ] || fail "errors"
+[ "$(code)" = 0 ] || fail "errors"
 [ "$(find $HOME_DIR -type f -size 5c -perm "$1" | wc -l)" = 400 ] || fail "some of the 400 files are wrong"
-remove
 finish

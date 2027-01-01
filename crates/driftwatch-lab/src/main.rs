@@ -1,7 +1,9 @@
 //! Programs for the tests in `scripts/e2e/jobs`: `driftwatch-lab <command> key=value…`. Not part of the product.
 
+mod docker_api;
+mod front;
 mod relay;
-mod serve;
+mod submit;
 mod wire;
 mod work;
 
@@ -31,13 +33,24 @@ impl Args {
 async fn main() -> Result<()> {
     let mut argv = std::env::args().skip(1);
     let command = argv.next().unwrap_or_default();
+    // What comes after `--` is the job's.
+    let mut ours = vec![];
+    for arg in argv.by_ref() {
+        if arg == "--" {
+            break;
+        }
+        ours.push(arg);
+    }
     let args = Args(
-        argv.filter_map(|a| a.split_once('=').map(|(k, v)| (k.into(), v.into())))
+        ours.iter()
+            .filter_map(|a| a.split_once('=').map(|(k, v)| (k.into(), v.into())))
             .collect(),
     );
     match command.as_str() {
+        "docker-api" => docker_api::run(&args).await,
+        "front" => front::run(&args).await,
+        "submit" => submit::run(&args, argv.collect()).await,
         "relay" => relay::run(&args).await,
-        "serve" => serve::run(&args).await,
         "mmap-write" => work::mmap_write(
             args.need("path")?,
             args.num("size", 64 << 20)? as usize,
@@ -72,7 +85,7 @@ async fn main() -> Result<()> {
             args.num("threads", 1)? as u32,
         ),
         _ => bail!(
-            "relay | serve | mmap-write | verify | names | write | verify-big | write-order | read | listing | small"
+            "docker-api | front | submit | relay | mmap-write | verify | names | write | verify-big | write-order | read | listing | small"
         ),
     }
 }

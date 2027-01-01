@@ -19,7 +19,7 @@ use super::db::Principal;
 use super::db::{AgentRow, now};
 use super::machines::LOCAL_ID;
 use super::webauthn::{b64, unb64};
-use super::{App, history, hosts, mcp, notify, oidc, power, snippets};
+use super::{App, history, hosts, jobs, mcp, notify, oidc, power, snippets};
 use crate::model::valid_container_ref;
 
 #[derive(Debug)]
@@ -134,9 +134,36 @@ pub fn router(app: App) -> Router {
             patch(mcp::keys::update).delete(mcp::keys::revoke),
         )
         .route("/mcp/keys/{id}/activity", get(mcp::keys::activity))
+        .route("/jobs/keys", get(jobs::keys::list).post(jobs::keys::create))
+        .route(
+            "/jobs/keys/{id}",
+            patch(jobs::keys::update).delete(jobs::keys::revoke),
+        )
+        .route(
+            "/jobs/lan",
+            get(jobs::settings::lan).put(jobs::settings::set_lan),
+        )
+        .route(
+            "/machines/{id}/jobs",
+            get(jobs::settings::show).put(jobs::settings::save),
+        )
         .route_layer(from_fn_with_state(app.clone(), auth::require_session));
 
-    public.merge(private).with_state(app)
+    // For programs: with keys and tokens of their own, never with a session.
+    let programs = Router::new()
+        .route("/v1/ca", get(jobs::keys::ca))
+        .route("/v1/self/{nonce}", get(jobs::lan::arrived))
+        .route("/v1/jobs/attach", get(jobs::streams::attach))
+        .route(
+            "/v1/jobs/{id}/data/{conn}",
+            get(jobs::streams::submitter_data),
+        )
+        .route(
+            "/v1/agent/jobs/{id}/data/{conn}",
+            get(jobs::streams::agent_data),
+        );
+
+    public.merge(private).merge(programs).with_state(app)
 }
 
 // ---- machines & logs ----
@@ -368,6 +395,12 @@ async fn delete_agent(
     State(app): State<App>,
     Path(id): Path<String>,
 ) -> ApiResult<impl IntoResponse> {
+    if app.jobs.has_open(&id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "a job waits or runs on this machine; revoke its key or wait until it has ended",
+        ));
+    }
     if !app.db.delete_agent(&id)? {
         return Err(ApiError::not_found("agent"));
     }

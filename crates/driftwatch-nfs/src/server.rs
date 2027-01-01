@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use derive_where::derive_where;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
 use crate::answers::Answers;
@@ -33,7 +33,15 @@ impl<T: NfsFileSystem + 'static> Server<T> {
             vfs,
             answers: Arc::new(Answers::new(kept_answers)),
             file_handle_converter: FileHandleConverter::new(),
+            running: Arc::new(watch::Sender::new(0)),
         })
+    }
+
+    /// Waits until no call runs any more. Only useful once every stream has ended, since they bring new ones.
+    pub async fn finish(&self) {
+        let mut running = self.0.running.subscribe();
+        // The sender is right here.
+        let _ = running.wait_for(|n| *n == 0).await;
     }
 
     /// Serves one stream until it ends. A call that was received runs to its end, also if the stream breaks or this

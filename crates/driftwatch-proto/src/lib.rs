@@ -5,6 +5,8 @@
 //! states and reasons that a submitter doesn't know. A value in a job that Driftwatch doesn't know is an error, since the
 //! job would otherwise run differently from what was asked for.
 
+pub mod key;
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -13,6 +15,18 @@ use serde::{Deserialize, Serialize};
 
 /// The version of these messages, in `submit` and `resume`.
 pub const VERSION: u32 = 1;
+
+/// What a connection becomes after the `101`, in the `Upgrade` header.
+pub const PROTOCOL: &str = "driftwatch-job/1";
+
+/// The header with a job's own token, next to the key in `Authorization`: for `resume` and for data streams.
+pub const TOKEN_HEADER: &str = "driftwatch-job-token";
+
+/// Both sides of a control stream send a `ping` this often, in seconds.
+pub const PING_EVERY: u64 = 15;
+
+/// After this long without a line, in seconds, the other side is gone.
+pub const PING_LIMIT: u64 = 45;
 
 /// How long a job may run if it doesn't say, in seconds.
 pub const DEFAULT_TIMEOUT: u64 = 24 * 60 * 60;
@@ -33,13 +47,19 @@ pub enum FromSubmitter {
     Resume {
         version: u32,
         job: String,
+        /// The `at` of the last log line that came. Only newer ones are sent then, otherwise all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logs_after: Option<String>,
     },
     /// The answer to `sendEnv`. Driftwatch never stores the values.
     Env {
         variables: BTreeMap<String, Secret>,
     },
-    /// The answer to `sync`: everything the job wrote is on the submitter's disk.
-    Synced,
+    /// The answer to `sync`: everything the job wrote is on the submitter's disk, or why it isn't.
+    Synced {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     Cancel,
     Ping,
     /// A type this version doesn't know. [`parse`] leaves it out.
@@ -329,15 +349,27 @@ mod tests {
             FromSubmitter::Resume {
                 version: VERSION,
                 job: "j1".into(),
+                logs_after: None,
             },
             r#"{"type":"resume","version":1,"job":"j1"}"#,
+        );
+        same(
+            FromSubmitter::Resume {
+                version: VERSION,
+                job: "j1".into(),
+                logs_after: Some("2027-01-01T00:00:00Z".into()),
+            },
+            r#"{"type":"resume","version":1,"job":"j1","logsAfter":"2027-01-01T00:00:00Z"}"#,
         );
         let variables = [("QUALITY".into(), Secret("high".into()))].into();
         same(
             FromSubmitter::Env { variables },
             r#"{"type":"env","variables":{"QUALITY":"high"}}"#,
         );
-        same(FromSubmitter::Synced, r#"{"type":"synced"}"#);
+        same(
+            FromSubmitter::Synced { error: None },
+            r#"{"type":"synced"}"#,
+        );
         same(FromSubmitter::Cancel, r#"{"type":"cancel"}"#);
         same(FromSubmitter::Ping, r#"{"type":"ping"}"#);
     }
@@ -406,7 +438,8 @@ mod tests {
             parse(more),
             Ok(Some(FromSubmitter::Resume {
                 version: 2,
-                job: "j1".into()
+                job: "j1".into(),
+                logs_after: None,
             }))
         );
         assert_eq!(

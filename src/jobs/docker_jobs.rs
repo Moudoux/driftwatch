@@ -69,6 +69,9 @@ pub struct Overview {
     pub arch: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// Docker shifts the ids of containers (`userns-remap`).
+    #[serde(default)]
+    pub remapped: bool,
     pub jobs: Vec<Found>,
 }
 
@@ -228,7 +231,7 @@ impl From<RawState> for Container {
 
 // ---- names and requests ----
 
-fn container_name(id: &JobId) -> String {
+pub fn container_name(id: &JobId) -> String {
     format!("driftwatch-job-{id}")
 }
 
@@ -373,6 +376,7 @@ struct Machine {
     cpus: u32,
     /// Bytes.
     memory: u64,
+    remapped: bool,
 }
 
 struct Server {
@@ -488,6 +492,7 @@ async fn overview(State(s): State<Shared>) -> Result<Json<Overview>, Problem> {
         arch: machine.arch,
         cpus: machine.cpus,
         memory_mb: machine.memory >> 20,
+        remapped: machine.remapped,
         jobs: s.jobs().await?,
     }))
 }
@@ -644,16 +649,14 @@ impl Server {
         let (info, version): (RawInfo, RawVersion) =
             tokio::try_join!(self.docker.get("/info"), self.docker.get("/version"))
                 .map_err(internal)?;
+        let has = |name: &str| info.security_options.iter().any(|o| o.starts_with(name));
         let machine = Machine {
             arch: version.arch,
             cpus: info.ncpu,
             memory: info.mem_total,
+            remapped: has("name=userns"),
         };
-        if info
-            .security_options
-            .iter()
-            .any(|o| o.starts_with("name=rootless"))
-        {
+        if has("name=rootless") {
             let problem = "Docker is rootless here, and can't mount NFS";
             return Ok((machine, Some(problem.into())));
         }

@@ -21,7 +21,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
 use super::App;
-use super::auth::hash;
+use super::auth::{hash, origin_allowed};
 use super::db::now;
 use keys::Permissions;
 
@@ -49,15 +49,6 @@ fn http_error(status: StatusCode, msg: &str) -> Response {
         );
     }
     resp
-}
-
-/// A browser page on another origin must not reach this endpoint (MCP's
-/// DNS-rebinding rule). Agents send no `Origin` at all.
-fn origin_allowed(app: &App, headers: &HeaderMap) -> bool {
-    match headers.get(header::ORIGIN) {
-        None => true,
-        Some(o) => o.to_str().is_ok_and(|o| o == app.rp.origin),
-    }
 }
 
 fn authenticate(app: &App, headers: &HeaderMap) -> Result<Caller, Response> {
@@ -99,6 +90,7 @@ fn authenticate(app: &App, headers: &HeaderMap) -> Result<Caller, Response> {
 
 /// `POST /mcp`
 pub async fn handle(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    // MCP's DNS-rebinding rule.
     if !origin_allowed(&app, &headers) {
         return http_error(
             StatusCode::FORBIDDEN,

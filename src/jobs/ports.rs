@@ -220,28 +220,30 @@ async fn closed(tcp: &TcpStream) {
     }
 }
 
-/// Copies both ways until either side closes. There is no half-closed state: a reverse proxy in between has none.
-async fn splice(tcp: TcpStream, stream: Stream, answered: &AtomicU64) {
-    async fn one(
-        mut from: impl AsyncRead + Unpin,
-        mut to: impl AsyncWrite + Unpin,
-        count: Option<&AtomicU64>,
-    ) {
-        let mut buf = vec![0; BUFFER];
-        while let Ok(n @ 1..) = from.read(&mut buf).await {
-            if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
-                return;
-            }
-            if let Some(count) = count {
-                count.fetch_add(n as u64, Ordering::Relaxed);
-            }
+/// One direction of a stream, until either end of it closes.
+pub async fn copy(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    count: Option<&AtomicU64>,
+) {
+    let mut buf = vec![0; BUFFER];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        if to.write_all(&buf[..n]).await.is_err() || to.flush().await.is_err() {
+            return;
+        }
+        if let Some(count) = count {
+            count.fetch_add(n as u64, Ordering::Relaxed);
         }
     }
+}
+
+/// Copies both ways until either side closes. There is no half-closed state: a reverse proxy in between has none.
+async fn splice(tcp: TcpStream, stream: Stream, answered: &AtomicU64) {
     let (from_kernel, to_kernel) = tcp.into_split();
     let (from_submitter, to_submitter) = tokio::io::split(stream);
     tokio::select! {
-        () = one(from_kernel, to_submitter, None) => {}
-        () = one(from_submitter, to_kernel, Some(answered)) => {}
+        () = copy(from_kernel, to_submitter, None) => {}
+        () = copy(from_submitter, to_kernel, Some(answered)) => {}
     }
 }
 

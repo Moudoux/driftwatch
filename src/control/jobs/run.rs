@@ -1,0 +1,662 @@
+//! Running jobs: one task for each machine, one job at a time.
+//!
+//! | State | Goes on when |
+//! |---|---|
+//! | `queued` | The submitter is there, the agent is ready and has no other job. Then it sends the variables, and the agent gets the job |
+//! | `preparing`, `running`, `finishing` | The agent says so |
+//! | (ended well) | The submitter has synced its files |
+//! | (decided) | The agent has removed everything. How it ends is stored before that, and the first decision counts |
+//!
+//! Whoever restarts, the task starts with what the agent says (`Link::hello`), and the agent gets the complete list of jobs
+//! before anything else. A job that isn't in that list is removed there.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use driftwatch_proto::{DEFAULT_TIMEOUT, Reason, Secret, State};
+use futures_util::StreamExt;
+use hyper::{Method, StatusCode};
+use tokio::sync::Notify;
+use tokio::time::{Instant, timeout};
+
+use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, mounts, until};
+use crate::control::App;
+use crate::control::auth::{hash, random_token};
+use crate::control::db::jobs::{Given, JobRow};
+use crate::control::machines::{AgentClient, Machine, Target};
+use crate::http;
+use crate::jobs::JobId;
+use crate::jobs::agent::{KnownJob, KnownJobs, Phase, StartJob, Status, Worker};
+use crate::jobs::dial::Target as Data;
+use crate::jobs::unix::Refused;
+
+/// For what the agent answers from memory, or after a question to Docker.
+const QUICK: Duration = Duration::from_secs(30);
+/// Docker may take its time to stop and remove containers: the agent itself waits for 5 minutes.
+const REMOVE: Duration = Duration::from_secs(310);
+
+/// Starts the task of a machine, or wakes it.
+pub fn ensure(app: &App, machine: &str) {
+    let mut workers = app.jobs.workers.lock().unwrap();
+    if let Some(w) = workers.get(machine) {
+        w.notify_one();
+        return;
+    }
+    let wake = Arc::new(Notify::new());
+    workers.insert(machine.into(), Arc::clone(&wake));
+    tokio::spawn(task(app.clone(), machine.into(), wake));
+}
+
+/// What an agent says about running jobs.
+pub async fn overview(agent: &AgentClient) -> Result<Worker, Refused> {
+    let answer = agent
+        .ask_job(Method::GET, "/v1/jobs", None::<&()>, QUICK)
+        .await
+        .map_err(|mut e| {
+            if e.is(StatusCode::NOT_FOUND) {
+                e.message =
+                    "the agent can't run jobs: DRIFTWATCH_JOBS_DOCKER isn't set, or it is too old"
+                        .into();
+            }
+            e
+        })?;
+    serde_json::from_slice(&answer).map_err(|_| Refused::silent("the agent's answer isn't valid"))
+}
+
+async fn task(app: App, machine: String, wake: Arc<Notify>) {
+    let mut link = Link {
+        app: app.clone(),
+        machine: machine.clone(),
+        introduced: false,
+        seen: Instant::now(),
+    };
+    let mut said = String::new();
+    loop {
+        if app.registry.get(&machine).await.is_none() {
+            // Removed, which needs that it has no job. If it comes back, so does this task.
+            app.jobs.workers.lock().unwrap().remove(&machine);
+            return;
+        }
+        let pause = match link.turn().await {
+            Ok(true) => continue,
+            Ok(false) => {
+                said.clear();
+                app.jobs.times.idle
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                // A machine that is off says the same every time.
+                if e != said {
+                    tracing::info!("jobs on '{machine}': {e}");
+                    link.waiting(&e);
+                    said = e;
+                }
+                // Nothing of a job is at stake here, and the machine may be off for long.
+                app.jobs.times.retry * 5
+            }
+        };
+        tokio::select! {
+            () = wake.notified() => {}
+            () = tokio::time::sleep(pause) => {}
+        }
+    }
+}
+
+struct Link {
+    app: App,
+    machine: String,
+    /// The agent has the list of jobs from this process, with tokens that it knows.
+    introduced: bool,
+    /// When the agent was last there.
+    seen: Instant,
+}
+
+/// How a job's stay with its agent ended.
+enum Followed {
+    Decided(Outcome),
+    /// The agent never got it.
+    Again,
+}
+
+impl Link {
+    async fn agent(&self) -> Result<Arc<Machine>> {
+        self.app
+            .registry
+            .get(&self.machine)
+            .await
+            .context("the machine was removed")
+    }
+
+    /// Everything that isn't over, or of which something may be left there. All of it or an error.
+    fn rows(&self) -> Result<Vec<JobRow>> {
+        let mut rows = self.app.db.open_jobs()?;
+        rows.retain(|r| r.machine == self.machine);
+        Ok(rows)
+    }
+
+    /// Tells the jobs that wait why they do.
+    fn waiting(&self, why: &str) {
+        let all: Vec<Arc<Live>> = self
+            .app
+            .jobs
+            .live
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for job in all.iter().filter(|j| j.machine == self.machine) {
+            if !job.seat.lock().unwrap().taken {
+                job.detail(why);
+            }
+        }
+    }
+
+    /// One step: `true` if there may be more to do at once.
+    async fn turn(&mut self) -> Result<bool> {
+        let rows = self.rows()?;
+        if rows.is_empty() && !self.app.db.job_machine(&self.machine)?.accepts {
+            return Ok(false);
+        }
+        // First what is there already, so that only one job runs at a time.
+        if let Some(row) = rows.iter().find(|r| r.state != State::Queued) {
+            match self.app.jobs.get(&row.id) {
+                Some(live) => self.carry_on(&live, None).await?,
+                // Over, but its machine was away then.
+                None => {
+                    self.remove(&row.id).await?;
+                    self.app.db.end_job(&row.id, row.state, true)?;
+                }
+            }
+            return Ok(true);
+        }
+        let worker = self.hello(None).await?;
+        let next = rows.iter().find_map(|r| {
+            let live = self.app.jobs.get(&r.id)?;
+            (live.is_attached() && live.outcome().is_none()).then_some(live)
+        });
+        let Some(live) = next else { return Ok(false) };
+        if !worker.ready {
+            let why = worker.problem.unwrap_or_else(|| "no reason given".into());
+            return Err(anyhow!("the machine can't run jobs: {why}"));
+        }
+        self.start(&live, &worker).await?;
+        Ok(true)
+    }
+
+    /// Asks the agent how it is, and tells it which jobs exist if it doesn't know that from this process.
+    /// `unsent`: a job that it surely doesn't have yet.
+    async fn hello(&mut self, unsent: Option<&JobId>) -> Result<Worker> {
+        let machine = self.agent().await?;
+        let Target::Remote(agent) = &machine.target else {
+            return Err(anyhow!("only machines with an agent can run jobs"));
+        };
+        let mut worker = overview(agent).await?;
+        if worker.holding || !self.introduced {
+            let has = |id: &JobId| worker.jobs.iter().any(|j| j.id == *id);
+            let mut known = vec![];
+            for row in self.rows()? {
+                let Some((port, _)) = row.port.zip(row.export_path.as_ref()) else {
+                    continue;
+                };
+                // What is about to be removed isn't given its files again.
+                if row.outcome.is_some() || unsent == Some(&row.id) {
+                    continue;
+                }
+                // It is there, or the agent never got it. An agent that holds its ports can't say.
+                if row.state == State::Preparing && !worker.holding && !has(&row.id) {
+                    continue;
+                }
+                known.push((row, port));
+            }
+            let mut jobs = BTreeMap::new();
+            if !known.is_empty() {
+                let way = self.way().await?;
+                for (row, port) in &known {
+                    let data = self.new_token(&row.id, &way)?;
+                    let timeout = row.spec.timeout.unwrap_or(DEFAULT_TIMEOUT);
+                    let known = KnownJob {
+                        port: *port,
+                        timeout,
+                        data,
+                    };
+                    jobs.insert(row.id.clone(), known);
+                }
+            }
+            let answer = agent
+                .ask_job(Method::PUT, "/v1/jobs", Some(&KnownJobs { jobs }), QUICK)
+                .await?;
+            worker = serde_json::from_slice(&answer)
+                .map_err(|_| anyhow!("the agent's answer isn't valid"))?;
+            self.introduced = true;
+        }
+        for listed in &worker.jobs {
+            if let Some(live) = self.app.jobs.get(&listed.id)
+                && let Some(w) = &mut live.seat.lock().unwrap().on_worker
+            {
+                w.id_shift = worker.id_shift;
+            }
+        }
+        self.seen = Instant::now();
+        Ok(worker)
+    }
+
+    async fn way(&self) -> Result<lan::Way> {
+        lan::find(&self.app).await.map_err(|e| anyhow!(e))
+    }
+
+    /// A new token for the agent: only the hash of the last one is stored.
+    fn new_token(&self, id: &JobId, way: &lan::Way) -> Result<Data> {
+        let token = random_token();
+        let agent_hash = hash(&token);
+        self.app.db.set_job_token(id, &agent_hash)?;
+        if let Some(live) = self.app.jobs.get(id) {
+            let mut seat = live.seat.lock().unwrap();
+            if let Some((_, export_path)) = seat.given.clone() {
+                let id_shift = seat.on_worker.as_ref().map_or(0, |w| w.id_shift);
+                seat.on_worker = Some(OnWorker {
+                    agent_hash,
+                    id_shift,
+                    export_path,
+                });
+            }
+        }
+        Ok(data(way, token))
+    }
+
+    // ---- start ----
+
+    /// Gives the next job to the agent, and stays with it until it is over.
+    async fn start(&mut self, live: &Arc<Live>, worker: &Worker) -> Result<()> {
+        if std::mem::replace(&mut live.seat.lock().unwrap().taken, true) {
+            // Somebody has just ended it.
+            return Ok(());
+        }
+        let way = match self.way().await {
+            Ok(way) => way,
+            Err(e) => {
+                let e = Outcome::failed(State::Failed, Reason::LanUnreachable, format!("{e:#}"));
+                return self.over_before_it_began(live, e);
+            }
+        };
+        let env = match self.env(live).await {
+            Ok(Some(env)) => env,
+            Ok(None) => {
+                // The submitter went away. It waits again.
+                live.change(|v| v.ask = None);
+                self.give_back(live);
+                return Ok(());
+            }
+            Err(outcome) => return self.over_before_it_began(live, outcome),
+        };
+
+        let Some(port) = self.port(worker)? else {
+            live.change(|v| v.ask = None);
+            self.give_back(live);
+            return Err(anyhow!("every port of the agent is in use"));
+        };
+        let export_path = format!("/{}", random_token());
+        let token = random_token();
+        let agent_hash = hash(&token);
+        self.app.db.give_job(
+            &live.id,
+            &Given {
+                port,
+                export_path: &export_path,
+                agent_hash: &agent_hash,
+            },
+        )?;
+        {
+            let mut seat = live.seat.lock().unwrap();
+            seat.given = Some((port, export_path.clone()));
+            seat.on_worker = Some(OnWorker {
+                agent_hash,
+                id_shift: worker.id_shift,
+                export_path: export_path.clone(),
+            });
+        }
+        live.change(|v| {
+            v.state = State::Preparing;
+            v.detail = None;
+            v.ask = None;
+        });
+        let spec = &live.spec;
+        let job = StartJob {
+            image: spec.image.clone(),
+            args: spec.args.clone(),
+            env,
+            workdir: spec.workdir.clone(),
+            user: spec.user,
+            mounts: mounts(spec),
+            scratch: spec.scratch.clone(),
+            network: spec.network,
+            cpus: spec.cpus,
+            memory_mb: spec.memory_mb,
+            timeout: spec.timeout.unwrap_or(DEFAULT_TIMEOUT),
+            port,
+            export_path: Secret(export_path),
+            data: data(&way, token),
+        };
+        self.carry_on(live, Some(job)).await
+    }
+
+    /// The job waits again. If its end was decided in between, that was left to this task.
+    fn give_back(&self, live: &Live) {
+        {
+            let mut seat = live.seat.lock().unwrap();
+            (seat.taken, seat.given, seat.on_worker) = (false, None, None);
+        }
+        // `decide` looks at `taken` after it has decided, so exactly one of the two ends the job.
+        if let Some(outcome) = live.outcome()
+            && !std::mem::replace(&mut live.seat.lock().unwrap().taken, true)
+        {
+            end(&self.app, live, &outcome, true);
+        }
+    }
+
+    fn over_before_it_began(&self, live: &Live, outcome: Outcome) -> Result<()> {
+        decide(&self.app, live, outcome);
+        let outcome = live.outcome().context("it was just decided")?;
+        end(&self.app, live, &outcome, true);
+        Ok(())
+    }
+
+    /// The values of the variables. They are asked for even if there are none: a submitter that never learnt of this job
+    /// can't answer, and has submitted another one. `None` if it went away.
+    async fn env(&self, live: &Live) -> Result<Option<BTreeMap<String, Secret>>, Outcome> {
+        let mut answers = live.answered.lock().await;
+        while answers.try_recv().is_ok() {}
+        live.change(|v| v.ask = Some(Ask::Env));
+        let (mut attached, mut decided) = (live.attached.subscribe(), live.decided.subscribe());
+        let answer = tokio::select! {
+            answer = answers.recv() => answer,
+            () = until(&mut attached, Option::is_none) => return Ok(None),
+            () = until(&mut decided, Option::is_some) => return Ok(None),
+            () = tokio::time::sleep(self.app.jobs.times.answer) => None,
+        };
+        let bad = |m: &str| Err(Outcome::failed(State::Failed, Reason::BadRequest, m));
+        let Some(Answer::Env(env)) = answer else {
+            return bad("the submitter didn't send the job's variables");
+        };
+        let mut names = live.spec.env_names.clone();
+        names.sort_unstable();
+        // Without the names: a mistake may have put a value there.
+        if !names.iter().eq(env.keys()) {
+            return bad("the variables aren't the ones that the job named");
+        }
+        Ok(Some(env))
+    }
+
+    /// The one that was unused the longest: the kernel shares its client between mounts with the same address and port.
+    fn port(&self, worker: &Worker) -> Result<Option<u16>> {
+        let used = self.app.db.job_ports(&self.machine)?;
+        let last = |port: u16| used.iter().find(|(p, _)| *p == port).map(|(_, at)| *at);
+        let taken = |port: u16| worker.jobs.iter().any(|j| j.port == port);
+        Ok(worker
+            .ports
+            .iter()
+            .filter(|p| !taken(*p))
+            .min_by_key(|p| last(*p)))
+    }
+
+    // ---- until the end ----
+
+    /// Stays with a job that the agent has, or gets now, until nothing of it is left there.
+    async fn carry_on(&mut self, live: &Arc<Live>, job: Option<StartJob>) -> Result<()> {
+        let outcome = match self.follow(live, job).await? {
+            Followed::Decided(outcome) => outcome,
+            Followed::Again => {
+                self.app.db.take_job_back(&live.id)?;
+                live.change(|v| v.state = State::Queued);
+                self.give_back(live);
+                return Ok(());
+            }
+        };
+        // Whoever gave it up wants it gone at once. Otherwise its log comes first, since it goes with the container.
+        let natural = matches!(outcome.state, State::Done | State::Failed)
+            && !matches!(
+                outcome.reason,
+                Some(Reason::KeyRevoked | Reason::MachineLost)
+            );
+        if natural && live.is_attached() && live.view.borrow().started_at.is_some() {
+            let mut logged = live.logged.subscribe();
+            let mut attached = live.attached.subscribe();
+            tokio::select! {
+                () = until(&mut logged, |l| *l) => {}
+                () = until(&mut attached, Option::is_none) => {}
+                () = tokio::time::sleep(self.app.jobs.times.answer) => {
+                    tracing::info!("job {}: its last log lines may be missing", live.id);
+                }
+            }
+        }
+        let removed = loop {
+            match self.remove(&live.id).await {
+                Ok(()) => break true,
+                Err(e) => {
+                    tracing::debug!("job {}: can't remove it yet: {e:#}", live.id);
+                    live.detail(format!("waiting for the machine to remove it: {e:#}"));
+                }
+            }
+            if self.seen.elapsed() > self.app.jobs.times.machine_lost {
+                // What is left there goes when the machine is back.
+                break false;
+            }
+            tokio::time::sleep(self.app.jobs.times.retry).await;
+        };
+        end(&self.app, live, &outcome, removed);
+        Ok(())
+    }
+
+    async fn remove(&mut self, id: &JobId) -> Result<()> {
+        self.hello(None).await?;
+        let machine = self.agent().await?;
+        let Target::Remote(agent) = &machine.target else {
+            return Err(anyhow!("only machines with an agent can run jobs"));
+        };
+        let path = format!("/v1/jobs/{id}");
+        let removed = agent
+            .ask_job(Method::DELETE, &path, None::<&()>, REMOVE)
+            .await;
+        if let Err(e) = removed {
+            // It may have restarted since.
+            self.introduced &= !e.is(StatusCode::CONFLICT);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Until it is decided how the job ends. `job`: the agent doesn't have it yet.
+    async fn follow(&mut self, live: &Arc<Live>, mut job: Option<StartJob>) -> Result<Followed> {
+        let mut decided = live.decided.subscribe();
+        // Whether the agent may have got it, without saying so.
+        let mut sent = false;
+        loop {
+            if let Some(outcome) = live.outcome() {
+                return Ok(Followed::Decided(outcome));
+            }
+            let id = live.id.clone();
+            let step = async {
+                let unsent = (job.is_some() && !sent).then_some(&id);
+                let worker = self.hello(unsent).await?;
+                if !worker.jobs.iter().any(|j| j.id == id) {
+                    let Some(start) = &job else {
+                        return Ok(Some(self.missing(live)));
+                    };
+                    sent = true;
+                    if let Some(refused) = self.post(&id, start).await? {
+                        return Ok(Some(Followed::Decided(refused)));
+                    }
+                }
+                // It has the job, with the values of its variables.
+                job = None;
+                self.app.db.forget_job_args(&id, &live.spec)?;
+                self.events(live)
+                    .await
+                    .map(|ended| ended.map(Followed::Decided))
+            };
+            let step: Result<Option<Followed>> = tokio::select! {
+                step = step => step,
+                () = until(&mut decided, Option::is_some) => continue,
+            };
+            match step {
+                Ok(Some(Followed::Decided(outcome))) => {
+                    decide(&self.app, live, outcome);
+                    continue;
+                }
+                Ok(Some(Followed::Again)) => return Ok(Followed::Again),
+                // The events ended, without an end of the job.
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!("job {}: {e:#}", live.id);
+                    live.detail(format!("the machine doesn't answer: {e:#}"));
+                }
+            }
+            if self.seen.elapsed() > self.app.jobs.times.machine_lost {
+                let lost = Outcome::failed(
+                    State::Failed,
+                    Reason::MachineLost,
+                    "the machine didn't answer for too long",
+                );
+                decide(&self.app, live, lost);
+                continue;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(self.app.jobs.times.retry) => {}
+                () = until(&mut decided, Option::is_some) => {}
+            }
+        }
+    }
+
+    /// An agent that knows which jobs exist doesn't have this one.
+    fn missing(&self, live: &Live) -> Followed {
+        if live.view.borrow().state == State::Preparing {
+            // Driftwatch restarted right before the agent would have got it.
+            return Followed::Again;
+        }
+        Followed::Decided(Outcome::failed(
+            State::Failed,
+            Reason::Internal,
+            "the machine's agent no longer has the job",
+        ))
+    }
+
+    /// Returns how the job ended if the agent doesn't want it. An error if it didn't answer.
+    async fn post(&mut self, id: &JobId, job: &StartJob) -> Result<Option<Outcome>> {
+        let machine = self.agent().await?;
+        let Target::Remote(agent) = &machine.target else {
+            return Err(anyhow!("only machines with an agent can run jobs"));
+        };
+        let path = format!("/v1/jobs/{id}");
+        match agent.ask_job(Method::POST, &path, Some(job), QUICK).await {
+            Ok(_) => Ok(None),
+            Err(e) if e.status.is_none() => Err(e.into()),
+            Err(e) => Ok(Some(Outcome::failed(
+                State::Failed,
+                e.reason.unwrap_or(Reason::Internal),
+                e.message,
+            ))),
+        }
+    }
+
+    /// Follows the agent's events. `None` if they end before the job does.
+    async fn events(&mut self, live: &Live) -> Result<Option<Outcome>> {
+        let machine = self.agent().await?;
+        let Target::Remote(agent) = &machine.target else {
+            return Err(anyhow!("only machines with an agent can run jobs"));
+        };
+        let path = format!("/v1/jobs/{}/events", live.id);
+        let response = timeout(QUICK, agent.send_job(Method::GET, &path, None::<&()>))
+            .await
+            .context("the agent didn't answer in time")??;
+        let mut lines = std::pin::pin!(http::lines(response.into_body()));
+        loop {
+            let line = match timeout(self.app.jobs.times.ping_limit, lines.next()).await {
+                Ok(Some(Ok(line))) => line,
+                Ok(Some(Err(_)) | None) => return Ok(None),
+                Err(_) => return Err(anyhow!("its events stopped")),
+            };
+            self.seen = Instant::now();
+            // Anything else is a ping.
+            let Ok(status) = serde_json::from_slice::<Status>(&line) else {
+                continue;
+            };
+            if let Some(outcome) = self.news(live, status).await? {
+                return Ok(Some(outcome));
+            }
+        }
+    }
+
+    async fn news(&self, live: &Live, status: Status) -> Result<Option<Outcome>> {
+        let state = match status.phase {
+            Phase::Preparing => State::Preparing,
+            Phase::Running => State::Running,
+            Phase::Finishing | Phase::Ended => State::Finishing,
+            // Only this task removes a job, and it isn't here then.
+            Phase::Removing => return Ok(None),
+        };
+        self.app.db.set_job_state(
+            &live.id,
+            state,
+            status.started_at.map(|t| t / 1_000_000),
+            status.image_id.as_deref(),
+        )?;
+        live.change(|v| {
+            v.state = state;
+            v.detail = status.detail;
+            v.started_at = v.started_at.or(status.started_at);
+        });
+        if status.phase != Phase::Ended {
+            return Ok(None);
+        }
+        if let Some(reason) = status.reason {
+            return Ok(Some(Outcome {
+                state: State::Failed,
+                code: status.exit_code,
+                reason: Some(reason),
+                message: status.message,
+            }));
+        }
+        // Every write has arrived in the submitter's files. They still have to get to its disk.
+        let mut answers = live.answered.lock().await;
+        while answers.try_recv().is_ok() {}
+        live.change(|v| v.ask = Some(Ask::Sync));
+        // The submitter may be away: then the clock for that decides.
+        let error = loop {
+            match answers.recv().await {
+                Some(Answer::Synced(error)) => break error,
+                Some(Answer::Env(_)) => {}
+                None => return Err(anyhow!("nobody can answer")),
+            }
+        };
+        live.change(|v| v.ask = None);
+        Ok(Some(match error {
+            Some(e) => Outcome {
+                state: State::Failed,
+                code: status.exit_code,
+                reason: Some(Reason::WritesUnconfirmed),
+                message: Some(format!(
+                    "the submitter couldn't write its files to disk: {e}"
+                )),
+            },
+            None => Outcome {
+                state: State::Done,
+                code: status.exit_code,
+                reason: None,
+                message: status
+                    .oom_killed
+                    .then(|| "the job ran out of memory".into()),
+            },
+        }))
+    }
+}
+
+fn data(way: &lan::Way, token: String) -> Data {
+    Data {
+        address: way.address,
+        server_name: way.server_name.clone(),
+        ca: way.ca.clone(),
+        token: Secret(token),
+    }
+}

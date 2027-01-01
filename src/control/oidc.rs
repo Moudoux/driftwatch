@@ -851,6 +851,7 @@ mod tests {
         )
         .unwrap();
         let app = Arc::new(AppState {
+            jobs: crate::control::jobs::Jobs::new(None),
             notify,
             power: crate::control::power::Power::new(crate::pki::web_client_config(None).unwrap()),
             host_state: None,

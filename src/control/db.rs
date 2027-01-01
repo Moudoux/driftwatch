@@ -1,6 +1,6 @@
 //! SQLite storage for the control server: CA, agents, passkeys, linked OIDC
 //! identities, sessions, invites, notification settings and rules, MCP
-//! keys and the machines' usage history. Queries are tiny, so a mutex-guarded
+//! keys, jobs and the machines' usage history. Queries are tiny, so a mutex-guarded
 //! connection is plenty.
 //!
 //! The schema only ever grows with `CREATE TABLE IF NOT EXISTS`, so opening an
@@ -17,6 +17,7 @@ use super::power::{Control, Phase, PowerView};
 use super::usage::HistoryPoint;
 
 pub mod host;
+pub mod jobs;
 
 pub struct Db(Mutex<Connection>);
 
@@ -271,6 +272,48 @@ CREATE TABLE IF NOT EXISTS machine_power (
 CREATE TABLE IF NOT EXISTS notify_log_host (
     log_id INTEGER PRIMARY KEY
 );
+-- Keys that may submit jobs, like mcp_keys. AUTOINCREMENT: a new key never
+-- gets the id of a deleted one, and with it that one's jobs.
+CREATE TABLE IF NOT EXISTS job_keys (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL,
+    token_hash   BLOB NOT NULL UNIQUE,
+    hint         TEXT NOT NULL,
+    permissions  TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    expires_at   INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+-- settings: jobs::MachineSettings as JSON. turned_on_at: a job turned the
+-- machine on (not used yet).
+CREATE TABLE IF NOT EXISTS job_machines (
+    machine      TEXT PRIMARY KEY,
+    settings     TEXT NOT NULL,
+    turned_on_at INTEGER
+);
+-- Jobs, kept 30 days. spec: what the submitter asked for, with the names of
+-- its variables but never their values, and without the arguments once the
+-- agent has them. outcome: how it ends, stored before anything is removed.
+-- removed: nothing of it is left on the worker.
+CREATE TABLE IF NOT EXISTS jobs (
+    id          TEXT PRIMARY KEY,
+    key_id      INTEGER NOT NULL,
+    key_name    TEXT NOT NULL,
+    machine     TEXT NOT NULL,
+    spec        TEXT NOT NULL,
+    image_id    TEXT,
+    state       TEXT NOT NULL,
+    outcome     TEXT,
+    port        INTEGER,
+    export_path TEXT,
+    resume_hash BLOB NOT NULL,
+    agent_hash  BLOB,
+    created_at  INTEGER NOT NULL,
+    started_at  INTEGER,
+    ended_at    INTEGER,
+    removed     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_open ON jobs(removed, created_at);
 "#;
 
 /// Without the reason: it could quote the credentials.
@@ -450,6 +493,8 @@ impl Db {
             "host_alerts",
             "container_images",
             "machine_power",
+            "job_machines",
+            "jobs",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
         }

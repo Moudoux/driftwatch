@@ -1,6 +1,7 @@
 //! A small read-only Docker Engine API client. Only GET requests are ever made.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
@@ -60,6 +61,8 @@ struct RawContainer {
     #[serde(default)]
     created: i64,
     #[serde(default)]
+    ports: Option<Vec<RawPort>>,
+    #[serde(default)]
     labels: Option<HashMap<String, String>>,
     #[serde(default)]
     host_config: RawHostConfig,
@@ -68,6 +71,17 @@ struct RawContainer {
     size_rw: u64,
     #[serde(default)]
     size_root_fs: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawPort {
+    #[serde(default, rename = "IP")]
+    ip: String,
+    /// Missing if it isn't published.
+    public_port: Option<u16>,
+    #[serde(default, rename = "Type")]
+    kind: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -275,6 +289,23 @@ impl Docker {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// The machine's own addresses that `port` is published on, by any container. Not those that stand for all or for the
+    /// machine itself: they don't say how others reach it.
+    pub async fn published(&self, port: u16) -> Result<Vec<SocketAddr>> {
+        let raw: Vec<RawContainer> = self.get_json("/containers/json").await?;
+        let mut all: Vec<SocketAddr> = raw
+            .iter()
+            .flat_map(|c| c.ports.iter().flatten())
+            .filter(|p| p.kind == "tcp" && p.public_port == Some(port))
+            .filter_map(|p| p.ip.parse::<IpAddr>().ok())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        Ok(all)
     }
 
     /// Usage counters of the machine and its running containers.

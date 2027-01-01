@@ -12,7 +12,7 @@ use axum::extract::{Request, State};
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 
@@ -40,6 +40,10 @@ pub struct World {
     pub keeper_says: &'static str,
     /// How the keeper ends when it is asked to sync. `None`: it doesn't.
     pub keeper_ends: Option<i64>,
+    /// The job's own log: seconds after its start, and the line.
+    pub log: Vec<(u8, &'static str)>,
+    /// Nothing is pulled while this is set.
+    pub pull_waits: bool,
     /// Starting the job's container fails.
     pub start_fails: bool,
 }
@@ -81,6 +85,8 @@ impl FakeDocker {
             rootless: false,
             keeper_says: "ready",
             keeper_ends: Some(0),
+            log: vec![],
+            pull_waits: false,
             start_fails: false,
         };
         let fake = Self {
@@ -134,6 +140,32 @@ fn frame(line: &str) -> Bytes {
     out.into()
 }
 
+/// With the times that `timestamps=1` asks for, also those before `since`, which isn't exact in Docker either.
+fn job_log(
+    world: Arc<Mutex<World>>,
+    name: String,
+    follow: bool,
+) -> impl Stream<Item = Result<Bytes, std::convert::Infallible>> {
+    async_stream::stream! {
+        let mut sent = 0;
+        loop {
+            let (new, runs) = {
+                let w = world.lock().unwrap();
+                let runs = w.containers.get(&name).is_some_and(|c| c.state == "running");
+                (w.log[sent.min(w.log.len())..].to_vec(), runs)
+            };
+            sent += new.len();
+            for (second, text) in new {
+                yield Ok(frame(&format!("2027-01-01T00:00:{second:02}.000000000Z {text}")));
+            }
+            if !follow || !runs {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
 fn inspect(c: &Container) -> Value {
     let started = if c.state == "created" {
         "0001-01-01T00:00:00Z"
@@ -170,11 +202,16 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
         }
     }
 
-    let mut w = world.lock().unwrap();
     if head.method != Method::GET {
         let whole = head.uri.path_and_query().unwrap().to_string();
-        w.changes.push((head.method.clone(), whole, body.clone()));
+        let change = (head.method.clone(), whole, body.clone());
+        world.lock().unwrap().changes.push(change);
     }
+    while path == "/images/create" && world.lock().unwrap().pull_waits {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let mut w = world.lock().unwrap();
     let gone = || no(StatusCode::NOT_FOUND, "No such thing");
     match (head.method.as_str(), &parts[..]) {
         ("GET", ["info"]) => {
@@ -194,9 +231,14 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
         ("GET", ["containers", "json"]) => {
             let list: Vec<Value> = w
                 .containers
-                .values()
-                .filter(|c| c.request["Labels"]["driftwatch.job"].is_string())
-                .map(|c| json!({"Labels": c.request["Labels"], "State": c.state}))
+                .iter()
+                .filter(|(_, c)| c.request["Labels"]["driftwatch.job"].is_string())
+                .map(|(name, c)| {
+                    // The name does as an id here.
+                    json!({"Id": name, "Names": [format!("/{name}")], "Image": c.request["Image"],
+                           "Labels": c.request["Labels"], "State": c.state, "Status": c.state,
+                           "Created": 1_798_761_600})
+                })
                 .collect();
             Json(list).into_response()
         }
@@ -209,6 +251,10 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
                 return gone();
             };
             let runs = c.state == "running" && query.contains_key("follow");
+            if !name.ends_with("-keeper") {
+                drop(w);
+                return Body::from_stream(job_log(world, name.to_string(), runs)).into_response();
+            }
             let said = [Ok::<_, std::convert::Infallible>(frame(w.keeper_says))];
             let said = futures_util::stream::iter(said);
             if runs {

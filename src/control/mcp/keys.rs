@@ -169,7 +169,7 @@ impl KeyInfo {
     }
 }
 
-fn clean_key_name(name: &str) -> ApiResult<String> {
+pub fn clean_key_name(name: &str) -> ApiResult<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err(ApiError::bad_request(format!(

@@ -9,5 +9,6 @@ repository = "https://github.com/Moudoux/driftwatch"
 publish = false
 
 [dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }

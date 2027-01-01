@@ -23,24 +23,26 @@ struct Agent {
 }
 
 async fn agent(docker: &FakeDocker) -> Agent {
-    let settings = Settings {
-        docker: docker.dir.0.join("jobs.sock"),
-        address: Ipv4Addr::new(172, 30, 0, 2),
-        ports: PORTS,
+    agent_since(docker, None).await
+}
+
+/// The routes of an agent for other tests, and where its ports really are. Its keeper may take long.
+pub async fn routes(docker: &FakeDocker) -> (Router, Vec<std::net::SocketAddr>) {
+    let times = Times {
+        stall: Duration::from_secs(30),
+        retry: Duration::from_millis(20),
     };
+    let (jobs, at) = build(docker, None, times).await;
+    (router(jobs), at)
+}
+
+/// On a machine that started then.
+async fn agent_since(docker: &FakeDocker, booted_at: Option<i64>) -> Agent {
     let times = Times {
         stall: Duration::from_millis(600),
         retry: Duration::from_millis(20),
     };
-    let jobs = Arc::new(Jobs::new(settings, Ok(200_000), times));
-    let (mut listeners, mut at) = (vec![], vec![]);
-    for _ in PORTS.iter() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        at.push(listener.local_addr().unwrap());
-        listeners.push(listener);
-    }
-    jobs.ports.accept_on(listeners);
-    *jobs.deaf.lock().unwrap() = None;
+    let (jobs, at) = build(docker, booted_at, times).await;
     let socket = docker
         .dir
         .0
@@ -55,6 +57,30 @@ async fn agent(docker: &FakeDocker) -> Agent {
     }
 }
 
+async fn build(
+    docker: &FakeDocker,
+    booted_at: Option<i64>,
+    times: Times,
+) -> (Shared, Vec<std::net::SocketAddr>) {
+    let settings = Settings {
+        docker: docker.dir.0.join("jobs.sock"),
+        address: Ipv4Addr::new(172, 30, 0, 2),
+        ports: PORTS,
+    };
+    let mut jobs = Jobs::new(settings, Ok(200_000), times);
+    jobs.booted_at = booted_at;
+    let jobs = Arc::new(jobs);
+    let (mut listeners, mut at) = (vec![], vec![]);
+    for _ in PORTS.iter() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        at.push(listener.local_addr().unwrap());
+        listeners.push(listener);
+    }
+    jobs.ports.accept_on(listeners);
+    *jobs.deaf.lock().unwrap() = None;
+    (jobs, at)
+}
+
 /// An agent that knows that there are no jobs yet.
 async fn ready() -> (FakeDocker, Agent) {
     let docker = FakeDocker::start();
@@ -64,9 +90,9 @@ async fn ready() -> (FakeDocker, Agent) {
     (docker, agent)
 }
 
-/// Nobody listens there, so streams never come.
+/// It answers, but streams never come.
 fn target() -> serde_json::Value {
-    json!({"address": "127.0.0.1:9", "serverName": "logs.example.lan", "token": "hunter2"})
+    serde_json::to_value(crate::jobs::dial::tests::nowhere()).unwrap()
 }
 
 fn job() -> serde_json::Value {
@@ -180,6 +206,24 @@ fn the_shift_of_ids() {
 }
 
 #[tokio::test]
+async fn an_agent_outside_the_user_namespace_says_so() {
+    let (docker, _) = ready().await;
+    let settings = Settings {
+        docker: docker.dir.0.join("jobs.sock"),
+        address: Ipv4Addr::new(172, 30, 0, 2),
+        ports: PORTS,
+    };
+    let times = Times {
+        stall: LONG,
+        retry: LONG,
+    };
+    let jobs = Jobs::new(settings, Ok(0), times);
+    *jobs.deaf.lock().unwrap() = None;
+    let worker = jobs.overview().await;
+    assert!(!worker.ready && worker.problem.unwrap().contains("userns_mode"));
+}
+
+#[tokio::test]
 async fn a_job_from_its_start_to_its_removal() {
     let (docker, agent) = ready().await;
     let worker = agent.worker().await;
@@ -191,6 +235,7 @@ async fn a_job_from_its_start_to_its_removal() {
     let mut events = agent.events(ID).await;
     let running = events.until(Phase::Running).await;
     assert_eq!(running.started_at, Some(1_798_761_600_000_000));
+    assert!(running.image_id.as_ref().unwrap().starts_with("sha256:"));
     assert!(!agent.is_dead().await);
     assert_eq!(agent.worker().await.jobs[0].status, running);
 
@@ -365,6 +410,36 @@ async fn time_goes_on_while_the_agent_is_away() {
     let ended = agent.events(ID).await.until(Phase::Ended).await;
     assert_eq!(ended.reason, Some(Reason::Timeout));
     docker.with(|w| assert_eq!(w.containers[&name()].state, "exited"));
+}
+
+#[tokio::test]
+async fn a_machine_that_restarted_lost_its_job() {
+    // The fake Docker's containers start at this second.
+    const STARTED: i64 = 1_798_761_600;
+    for (booted_at, lost) in [(STARTED + 1, true), (STARTED, false)] {
+        let (docker, first) = ready().await;
+        first.post(ID, &job()).await.unwrap();
+        first.events(ID).await.until(Phase::Running).await;
+        docker.end(&name(), 255);
+        let agent = agent_since(&docker, Some(booted_at)).await;
+        agent
+            .put(json!({ID: known(100 * 365 * 86400)}))
+            .await
+            .unwrap();
+        let ended = agent.events(ID).await.until(Phase::Ended).await;
+        assert_eq!(ended.reason == Some(Reason::MachineLost), lost);
+    }
+}
+
+#[tokio::test]
+async fn without_a_way_to_driftwatch_nothing_is_pulled() {
+    let (docker, agent) = ready().await;
+    let mut job = job();
+    job["data"]["address"] = json!("127.0.0.1:9");
+    agent.post(ID, &job).await.unwrap();
+    let ended = agent.events(ID).await.until(Phase::Ended).await;
+    assert_eq!(ended.reason, Some(Reason::LanUnreachable));
+    assert!(docker.with(|w| w.changes.is_empty()));
 }
 
 #[tokio::test]

@@ -29,7 +29,7 @@ pub struct Refused {
 }
 
 impl Refused {
-    fn silent(message: impl fmt::Display) -> Self {
+    pub fn silent(message: impl fmt::Display) -> Self {
         Self {
             status: None,
             reason: None,
@@ -56,6 +56,34 @@ struct Explanation {
     message: String,
     #[serde(default)]
     reason: Option<Reason>,
+}
+
+/// The answer, if it was a success, or what it says is wrong.
+pub async fn explained(
+    response: Response<Incoming>,
+    name: &str,
+) -> Result<Response<Incoming>, Refused> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    // `read_ok` would put the status in front of the JSON.
+    let text = http_body_util::BodyExt::collect(http_body_util::Limited::new(
+        response.into_body(),
+        1 << 20,
+    ))
+    .await
+    .map(|b| b.to_bytes())
+    .unwrap_or_default();
+    let (message, reason) = match serde_json::from_slice::<Explanation>(&text).ok() {
+        Some(e) => (e.message, e.reason),
+        None => (format!("{name} answered HTTP {status}"), None),
+    };
+    Err(Refused {
+        status: Some(status),
+        reason,
+        message,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -100,28 +128,7 @@ impl Client {
         let response = http::send(io, request)
             .await
             .map_err(|e| Refused::silent(format!("{}: {e:#}", self.name)))?;
-        let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        // `read_ok` would put the status in front of the JSON.
-        let text = http_body_util::BodyExt::collect(http_body_util::Limited::new(
-            response.into_body(),
-            1 << 20,
-        ))
-        .await
-        .map(|b| b.to_bytes())
-        .unwrap_or_default();
-        let explained = serde_json::from_slice::<Explanation>(&text).ok();
-        let (message, reason) = match explained {
-            Some(e) => (e.message, e.reason),
-            None => (format!("{} answered HTTP {status}", self.name), None),
-        };
-        Err(Refused {
-            status: Some(status),
-            reason,
-            message,
-        })
+        explained(response, self.name).await
     }
 
     /// A request whose whole answer has to come within `limit`.

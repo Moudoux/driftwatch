@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use call::{DecodedCall, RpcCall, RpcCallOutcome};
 use messages::RpcRecordReader;
 use nfs3_types::nfs3 as nfs;
@@ -5,7 +7,7 @@ use nfs3_types::rpc::{accept_stat_data, auth_flavor, auth_stat, auth_unix};
 use nfs3_types::xdr_codec::{Decoder, Error, Pack, Unpack};
 use tokio::io::AsyncRead;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, trace};
 
 use crate::answers::{Next, Running, Waiting};
@@ -135,6 +137,22 @@ pub(crate) fn unpack_exact<T: Unpack>(mut input: Decoder) -> Result<T, Error> {
     Ok(value)
 }
 
+/// A call that runs, for [`Server::finish`](crate::server::Server::finish).
+struct Counted(Arc<watch::Sender<usize>>);
+
+impl Counted {
+    fn new(running: &Arc<watch::Sender<usize>>) -> Self {
+        running.send_modify(|n| *n += 1);
+        Self(Arc::clone(running))
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Reads RPC records and dispatches each complete call in its own task.
 pub(crate) async fn read_and_dispatch_loop<R, T>(
     mut record_reader: RpcRecordReader<R>,
@@ -176,7 +194,9 @@ where
         let context = context.clone();
         let runtime = Handle::current();
         // On the blocking pool, where a call also runs to its end if the stream or the runtime goes away.
+        let counted = Counted::new(&context.running);
         let call = tokio::task::spawn_blocking(move || {
+            let _counted = counted;
             let reply = runtime.block_on(run(context, message, args))?;
             Ok(match (running, reply) {
                 (Some(running), RpcCallOutcome::Reply(reply)) => {

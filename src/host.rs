@@ -66,6 +66,11 @@ fn parse_cpu(stat: &str) -> Option<CpuTimes> {
     })
 }
 
+/// When the machine started, in Unix seconds.
+pub fn booted_at() -> Option<i64> {
+    parse_btime(&std::fs::read_to_string("/proc/stat").ok()?)
+}
+
 fn parse_btime(stat: &str) -> Option<i64> {
     stat.lines()
         .find_map(|l| l.strip_prefix("btime "))?

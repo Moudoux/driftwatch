@@ -46,6 +46,10 @@ impl Files {
         self.read_only = true;
         self
     }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
 }
 
 /// The folders of a job, opened when it is submitted. What happens to their paths after that doesn't matter.
@@ -131,6 +135,11 @@ impl FileServer {
     pub async fn sync(&self) -> io::Result<()> {
         let tree = Arc::clone(&self.tree);
         tokio::task::spawn_blocking(move || tree.sync()).await?
+    }
+
+    /// Waits for the calls that still run, once every stream has ended. After that, nothing is written any more.
+    pub async fn finish(&self) {
+        self.server.finish().await;
     }
 
     /// Removes the `.nfs…` files that the job's own kernel made and left behind, once no more calls can come.

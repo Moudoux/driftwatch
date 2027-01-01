@@ -16,6 +16,7 @@ Added:
   drops a repeated call without an answer, and forgets calls after 2,048 newer ones.
 - Several exports in one server, each writable or not (`mount`, `check_writable`).
 - `ACCESS` asks the file system. Upstream grants everything.
+- `Server::finish` waits for the calls that still run after their streams have ended.
 - `FSSTAT` reports the real free space. Upstream reports 1 TiB.
 - `RMDIR` apart from `REMOVE`, and `CREATE` tells the file system whether the name must be free (`GUARDED`).
 

@@ -2,7 +2,7 @@
 name = "driftwatch-lab"
 version = "0.1.0"
 edition = "2024"
-description = "Test programs for jobs: a stand-in for Driftwatch that cuts streams, a submitter, and what the test jobs do"
+description = "Test programs for jobs: a proxy that cuts streams, a submitter, and what the test jobs do"
 rust-version = "1.101"
 license = "MIT"
 repository = "https://github.com/Moudoux/driftwatch"

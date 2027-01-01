@@ -12,6 +12,30 @@ use tokio::time::{sleep, timeout};
 use super::client::{Answer, Call, Nfs, entry, mode, size};
 use super::{Job, Limits, read};
 
+/// What `Job::wait` relies on: once it returns, nothing is written any more.
+#[tokio::test]
+async fn a_call_outlives_its_stream_but_not_finish() {
+    let mut job = Job::new().await;
+    let file = job.nfs.create(&job.root, "file", 0o644).await.unwrap();
+    let call = job.nfs.write_call(&file, 0, b"late");
+    job.gate().hold_next("write");
+    job.nfs.send(&call).await;
+    job.gate().is_held().await;
+    // The stream ends, as after a cut.
+    job.nfs = Nfs::connect(&job.server);
+    let server = job.server.clone();
+    let mut finish = tokio::spawn(async move { server.finish().await });
+    let early = timeout(Duration::from_millis(200), &mut finish).await;
+    assert!(early.is_err(), "the write still runs");
+    assert_eq!(read(&job.path("file")), "");
+    job.gate().open();
+    timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&job.path("file")), "late");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Setattr,

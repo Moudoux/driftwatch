@@ -10,14 +10,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use hyper::Response;
+use http_body_util::Full;
 use hyper::body::Incoming;
+use hyper::{Method, Response};
 use rustls_pki_types::ServerName;
 use serde::Serialize;
 use tokio::net::TcpStream;
 use tokio::sync::{Notify, RwLock};
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use super::db::{AgentRow, now};
 use super::power::{Phase, PowerView};
@@ -25,6 +28,7 @@ use super::usage::{self, MachineStats};
 use crate::agent::{HEARTBEAT, RANGE_BUDGET};
 use crate::docker::{Docker, SIZES_TIMEOUT};
 use crate::hostwatch::{self, HostReport};
+use crate::jobs::unix::{Refused, explained};
 use crate::model::{
     ContainerInfo, ContainerSizes, HostInfo, LogEvent, LogRange, RangeQuery, StatsSample,
 };
@@ -84,6 +88,60 @@ impl AgentClient {
     }
 
     async fn get(&self, path: &str) -> Result<Response<Incoming>> {
+        http::send(
+            self.connect().await?,
+            http::get(path, &pki::agent_san(&self.id))?,
+        )
+        .await
+    }
+
+    /// For the routes under `/v1/jobs`. Returns as soon as the answer begins, if it is a success.
+    pub async fn send_job(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<Response<Incoming>, Refused> {
+        let silent = |e: anyhow::Error| Refused::silent(format!("{e:#}"));
+        let body = match body {
+            None => Bytes::new(),
+            // Without serde's message: the body has tokens and values of variables.
+            Some(b) => serde_json::to_vec(b)
+                .map_err(|_| Refused::silent("the request can't be written"))?
+                .into(),
+        };
+        let request = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(hyper::header::HOST, pki::agent_san(&self.id))
+            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .body(Full::new(body))
+            .map_err(|e| silent(e.into()))?;
+        let io = self.connect().await.map_err(silent)?;
+        let response = http::send(io, request).await.map_err(silent)?;
+        explained(response, "the agent").await
+    }
+
+    /// The same, with the whole answer, within `limit`.
+    pub async fn ask_job(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        limit: Duration,
+    ) -> Result<Bytes, Refused> {
+        let whole = async {
+            let response = self.send_job(method, path, body).await?;
+            http::read_ok_within(response, 4 << 20)
+                .await
+                .map_err(|e| Refused::silent(format!("{e:#}")))
+        };
+        tokio::time::timeout(limit, whole)
+            .await
+            .unwrap_or_else(|_| Err(Refused::silent("the agent didn't answer in time")))
+    }
+
+    async fn connect(&self) -> Result<TlsStream<TcpStream>> {
         let host = self.dial_host();
         let addr = dns::resolve(&host, self.port, self.dns).await?;
         let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
@@ -112,7 +170,7 @@ impl AgentClient {
                 "agent presented an outdated certificate; update its environment with the latest snippet"
             );
         }
-        http::send(tls, http::get(path, &pki::agent_san(&self.id))?).await
+        Ok(tls)
     }
 
     async fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
