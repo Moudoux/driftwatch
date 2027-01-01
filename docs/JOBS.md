@@ -4,10 +4,11 @@ Status (2027-01-01): design, reviewed once, and changed after the prototype (pha
 tests left open then have passed with four connections per mount. They also found that a late write could undo a newer
 one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written and tested: the messages
 (`crates/driftwatch-proto`), the library (`crates/driftwatch-client`, with the NFS server in `crates/driftwatch-nfs`), the
-worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`) and the control server's side
-(`src/control/jobs/`: keys, streams, running one job at a time). Whole jobs ran in a virtual machine: see "The worker's
-side" and "The control server's side". Still missing from phase 1: `dw run`, the web UI, and leaving job containers out of
-other features. Until then, keys and machines can only be set up through the web UI's API.
+worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), the control server's side
+(`src/control/jobs/`: keys, streams, running one job at a time) and the command `dw` (`crates/driftwatch-cli`). Whole jobs ran in a
+virtual machine, with `dw run` and a real nginx: see "The worker's side", "The control server's side" and "`dw` and nginx". Still
+missing from phase 1: the web UI, and leaving job containers out of other features. Until then, keys and machines can only be set up
+through the web UI's API.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -107,6 +108,7 @@ without its framing and masking.
 | Request | Purpose |
 |---|---|
 | `GET /api/v1/ca` | The CA certificate, without sign-in (see "Keys"). |
+| `GET /api/v1/jobs/key` | What the key is good for: its name, machines and expiry. |
 | `GET /api/v1/jobs/attach` (upgrade) | The job's control stream: one JSON message per line, both ways. |
 | `GET /api/v1/jobs/{id}/data/{conn}` (upgrade) | One data stream: NFS bytes. |
 
@@ -290,7 +292,9 @@ The end of a job, in this order:
 5. The containers and volumes are removed, and the job is `done`.
 
 The agent does steps 1 and 2 by itself and then reports `ended`. Steps 4 and 5 are its answer to `DELETE /v1/jobs/{id}`, which
-the control server sends after the library has confirmed step 3. Until then the containers stay, so their logs can be read.
+the control server sends after the library has confirmed step 3. Until then the containers stay, so their logs can be read. The
+library is asked to sync only after the last log line, so its answer also says that it has the whole log. A job that failed isn't asked:
+if its stream breaks in the last moment, its last lines can be missing.
 
 The port goes dead before the volumes are removed: Docker deletes a volume's folder with everything in it, which must never
 reach the submitter's files through a mount that is still there.
@@ -313,6 +317,15 @@ agent makes the port dead and kills the containers by itself, and they too stay 
 
 The container isn't paused while it waits. The cgroup freezer can't freeze processes that wait on a dead mount, and they
 have stopped anyway.
+
+**While a job waits with unwritten data, other programs on the worker write slowly.** The kernel has one limit for all data that isn't
+written yet, by default 20% of the available memory. A job that writes fills it while its files can't be reached, and then
+the kernel slows down everyone who writes to any disk: it only leaves them "a pipe to go through" **[source: Linux 6.12,
+`balance_dirty_pages`]**. In the virtual machine, 1 to 5 MB/s were left **[measured]**. It ends when the files are back or the job is over.
+
+For the same reason, **don't submit from the worker itself**. Its mount then waits for the submitter, which waits for the mount: after an
+outage of 20 to 120 s, 4 of 6 such jobs got stuck, two of them for over a minute and the others for as long as the test watched
+**[measured]**. Nothing refuses it.
 
 ## Starting containers on the worker
 
@@ -373,7 +386,7 @@ don't trust a private CA.
 - A wrong key is answered after a second. There is no lockout: containers behind one proxy can share an address, and one
   broken app shouldn't stop the others. The secret has 256 bits.
 - Given as `DRIFTWATCH_JOB_KEY`, `DRIFTWATCH_JOB_KEY_FILE`, or by an app from its own settings. `dw login` asks for it
-  without showing it and stores it with mode 600. Never as an argument.
+  without showing it and stores it with mode 600. Never as an argument ("The command line").
 
 ## Power
 
@@ -416,10 +429,47 @@ let exit = job.wait().await?;
 - `Files` hides NFS. `Files::dir` comes first. Files in memory, or an app that keeps its data encrypted and decrypts blocks as
   the job reads them, follow without a change to the protocol. The trait behind them stays private until then.
 - Dropping `Job` cancels it.
+- **Each log line comes once**, also after a break. A line's time alone can't say where to go on: Docker takes it before it stores the line,
+  and separately for stdout and stderr. So whoever connects again asks for one second more and leaves out as many lines as it had of that
+  (`driftwatch-proto`, `log.rs`).
 - Crates: `driftwatch-proto` (messages), `driftwatch-client`, `driftwatch-cli` (binary `dw`), in a workspace with the
   server. Apps use the client as a Git dependency on a tag. Few dependencies, rustls on aws-lc-rs, no server code.
 - Protocol messages have a version, and unknown fields are ignored: apps, control server and agents are upgraded
   separately.
+
+## The command line
+
+`dw` (`crates/driftwatch-cli`) is the library with arguments:
+
+```sh
+dw login
+dw run --on desktop -v ./videos:/data[:ro] [--scratch PATH] [-e NAME[=VALUE]] [--network internet|none] [--cpus 2.5]
+       [--memory 4g] [--timeout 2h] [--start-within 10m] [-w PATH] [-q] IMAGE [COMMAND…]
+```
+
+- Everything after the image is the container's. Its output goes to stdout and stderr. What `dw` says itself goes to stderr with `dw: ` in
+  front; `-q` leaves out what isn't a problem. There is no stdin and no terminal.
+- `-v` takes folders only. One that doesn't exist is an error. `-e NAME` takes the value from `dw`'s own environment, which keeps it out of
+  the list of processes. Times and sizes need their unit.
+- **Ctrl-C** (also SIGTERM and SIGHUP) cancels the job and waits until it is gone. A second one leaves at once. Signals that were ignored when `dw`
+  started stay ignored, so `nohup` works. If nobody reads stdout any more, as in `dw run … | head`, the job is cancelled too.
+
+| Exit code | |
+|---|---|
+| The container's | The job is `done`: it ended by itself, and all its writes have arrived |
+| 125 | It didn't end well, or there was no job: wrong arguments, no key, refused, `failed`, `lost`, cancelled by somebody else |
+| 120 | Nobody knows how it ended: no connection for 10 minutes, or a second Ctrl-C |
+| 130, 143, 129 | Cancelled by Ctrl-C, SIGTERM or SIGHUP, and gone |
+| 141 | Cancelled since stdout was closed |
+
+A container can end with these too. The last line that starts with `dw: ` says which it was.
+
+- **The key** is stored in `driftwatch/job-key` in `$XDG_CONFIG_HOME` or `~/.config`. `dw` refuses it if others can read the file. The two
+  environment variables go before it. `dw login` takes the key from the terminal or a pipe, and asks Driftwatch what it is good for. One that is
+  refused or expired isn't stored; if Driftwatch can't be reached, it is stored unchecked.
+- A key among the arguments is refused before they are read, since an error would quote it.
+- Log lines are text: what isn't UTF-8 is replaced, and a line ends after 16 KiB, which `dw` mentions. Results belong in a mount.
+- It needs Linux and glibc. Releases have it for amd64 and arm64. It isn't in the image.
 
 ## Data
 
@@ -646,6 +696,30 @@ takes TLS off and can cut streams, published on one address of the machine. All 
   second and 2,252 to 2,349 read, one at a time. Not comparable with the numbers above: the submitter has TLS now too, and the
   data passes a proxy twice.
 
+### `dw` and nginx (phase 1, 2027-01-01)
+
+The same kind of virtual machine, now with `dw run` as the submitter and a real nginx 1.31.11 in front (`http2 on`, `proxy_read_timeout 1h`,
+`proxy_buffer_size 128k`, `proxy_buffers 4 128k`). Streams are cut between nginx and the control server. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| A whole job through `dw run`, also with `dw` in a container | Holds: two mounts, a variable, the log, the container's exit code, nothing left afterwards |
+| nginx reloaded 5 times during a job | Holds: no stream ended. The old worker processes kept theirs and were gone after the job. Slowest call 0.9 s |
+| nginx restarted, and killed 3 times | Holds: no errors, every page right. Slowest call 1.1 and 1.6 s. A restart takes 10 s, since Docker waits that long for nginx to end |
+| Driftwatch away for 30 and 75 s, with nginx answering 502 | Holds, with submitter and worker on two machines: the job waited, no errors, all 4 GiB right, and it was done 23 to 31 s after Driftwatch was back. On one machine it can get stuck: see "When something breaks" |
+| No false errors while streams are cut | Holds: none in 411 cut streams (all at once) and 410 (single ones), slowest call 0.3 s. Control, repeats run again: errors in each of the 12 workers |
+| A late write never replaces a newer one | Holds: 281 cut streams, each of the 1,200 writes ran once and in order. Control: 39 ran again, and 24 of those landed over newer data |
+| Each log line comes once and in order while streams are cut | Holds: 40,000 lines each on stdout and stderr, 8 and 21 cuts in two runs |
+| The control server restarted, the agent restarted, and the agent down while a job is killed and cancelled | Holds: all 3 GiB right each time; gone 3.1 s after the agent was back |
+| The submitter killed, the worker without power, late `mmap` writes, a full disk, 400 files with mode 444 or 000 | Hold, as before |
+
+- **Log lines could get lost after a break**, when one had the same time as the last line before it, or an earlier one. Found by a unit test, and
+  fixed as under "The library".
+- **The end of a log could get lost**: the library was asked to sync before the last lines had been sent, and the container went right after its answer.
+- **Speed**, three runs with everything on one machine: 622 to 764 MB/s for writing 2 GiB, 1,198 to 1,359 files of 4 KiB written each second and
+  1,895 to 2,015 read, one at a time. That is less than with the small proxy above, since nginx takes TLS off and the data passes it twice. Other virtual
+  machines were running, but idle.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -674,7 +748,7 @@ Control stream, one JSON object per line with a `type`. Unknown fields and types
 | From | `type` | Fields |
 |---|---|---|
 | Submitter | `submit` | `version`, `machine`, `image`, `args`, `envNames`, `workdir`, `user`, `mounts` (`target`, `readOnly`), `scratch`, `network`, `cpus`, `memoryMb`, `startWithin`, `timeout` |
-| | `resume` | `version`, `job`, `logsAfter` (the time of the last log line it has) |
+| | `resume` | `version`, `job`, `logsAfter` (only log lines with a later time are sent again) |
 | | `env` | `variables`, with their values, when asked |
 | | `synced` | The library has synced its files (step 3 of the end). `error` if it couldn't |
 | | `cancel`, `ping` | |

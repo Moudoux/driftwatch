@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use driftwatch_proto::key::JobKey;
+use driftwatch_proto::key::{JobKey, KeyInfo};
 use driftwatch_proto::{PROTOCOL, Secret, TOKEN_HEADER};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Incoming;
@@ -170,12 +170,7 @@ impl Server {
                     .body(Empty::new())
                     .expect("a path without anything unusual");
                 let response = send(io, request).await?;
-                let body = Limited::new(response.into_body(), 64 << 10).collect();
-                let pem = timeout(ANSWER, body)
-                    .await
-                    .map_err(|_| Failed::Connection("no CA certificate came".into()))?
-                    .map_err(|e| Failed::Connection(format!("the CA certificate: {e}")))?
-                    .to_bytes();
+                let pem = whole(response, "the CA certificate").await?;
                 let found = CertificateDer::pem_slice_iter(&pem)
                     .filter_map(Result::ok)
                     .find(|der| Sha256::digest(der)[..] == hash);
@@ -202,6 +197,30 @@ impl Server {
                 header::USER_AGENT,
                 concat!("driftwatch-client/", env!("CARGO_PKG_VERSION")),
             )
+    }
+
+    /// What the key is good for.
+    pub async fn key(&self) -> Result<KeyInfo, Error> {
+        let asked = async {
+            let io = self.connect().await?;
+            let request = self
+                .request("/api/v1/jobs/key")
+                .header(header::AUTHORIZATION, &self.authorization)
+                .body(Empty::new())
+                .expect("a path without anything unusual");
+            let response = send(io, request).await?;
+            if response.status() != StatusCode::OK {
+                return Err(Failed::Refused(response.status()));
+            }
+            let body = whole(response, "what the key is for").await?;
+            KeyInfo::parse(&body)
+                .ok_or_else(|| Failed::Connection("the answer isn't from Driftwatch".into()))
+        };
+        asked.await.map_err(|e| match e {
+            Failed::Refused(StatusCode::UNAUTHORIZED) => Error::KeyRefused,
+            Failed::Refused(status) => Error::Connection(format!("HTTP {status}")),
+            Failed::Connection(why) => Error::Connection(why),
+        })
     }
 
     /// Asks for a stream, with the key, and the job's own token if there is one.
@@ -249,6 +268,16 @@ async fn send(
     match timeout(ANSWER, sender.send_request(request)).await {
         Ok(response) => Ok(response?),
         Err(_) => Err(Failed::Connection("no answer".into())),
+    }
+}
+
+/// The body of a small answer.
+async fn whole(response: Response<Incoming>, what: &str) -> Result<Bytes, Failed> {
+    let body = Limited::new(response.into_body(), 64 << 10).collect();
+    match timeout(ANSWER, body).await {
+        Ok(Ok(body)) => Ok(body.to_bytes()),
+        Ok(Err(e)) => Err(Failed::Connection(format!("{what}: {e}"))),
+        Err(_) => Err(Failed::Connection(format!("{what}: no answer"))),
     }
 }
 

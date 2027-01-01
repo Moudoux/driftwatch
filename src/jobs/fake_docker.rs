@@ -40,8 +40,8 @@ pub struct World {
     pub keeper_says: &'static str,
     /// How the keeper ends when it is asked to sync. `None`: it doesn't.
     pub keeper_ends: Option<i64>,
-    /// The job's own log: seconds after its start, and the line.
-    pub log: Vec<(u8, &'static str)>,
+    /// The job's own log: milliseconds after its start, and the line.
+    pub log: Vec<(u32, &'static str)>,
     /// Nothing is pulled while this is set.
     pub pull_waits: bool,
     /// Starting the job's container fails.
@@ -155,8 +155,9 @@ fn job_log(
                 (w.log[sent.min(w.log.len())..].to_vec(), runs)
             };
             sent += new.len();
-            for (second, text) in new {
-                yield Ok(frame(&format!("2027-01-01T00:00:{second:02}.000000000Z {text}")));
+            for (ms, text) in new {
+                let (s, ms) = (ms / 1000, ms % 1000);
+                yield Ok(frame(&format!("2027-01-01T00:00:{s:02}.{ms:03}000000Z {text}")));
             }
             if !follow || !runs {
                 return;

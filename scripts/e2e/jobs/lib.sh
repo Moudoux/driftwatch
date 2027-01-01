@@ -1,12 +1,13 @@
 #!/bin/bash
-# In the guest: the control server with a proxy in front, one agent at 172.30.0.10 with its docker-jobs, and a submitter (uid
-# 1000), which uses the library. Everything is set up through the web UI's API. One test at a time.
-# shellcheck disable=SC2034,SC2086,SC2120 # used by the tests; paths, addresses and lists of options
+# In the guest: the control server behind nginx, one agent at 172.30.0.10 with its docker-jobs, and `dw run` as the submitter
+# (uid 1000). Everything is set up through the web UI's API. One test at a time.
+# shellcheck disable=SC2034,SC2086,SC2120,SC2206 # used by the tests; paths, addresses and lists of options
 AGENT=172.30.0.10
 GUEST=$(ip -4 -o addr show scope global | grep -v docker | grep -v ' br-' | grep -o 'inet [0-9.]*' | head -1 | cut -d' ' -f2)
 URL=https://logs.lab:9443
 CERTS=/root/certs
-OUT=/home/submitter/log
+NGINX=nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
+OUT=/home/submitter/log # what the submitter writes to stdout, and with .err what it writes to stderr
 HOME_DIR=/home/submitter/files
 SAFE=(--read-only --cap-drop ALL --security-opt no-new-privileges)
 DOCKER_GROUP=$(getent group docker | cut -d: -f3)
@@ -27,9 +28,14 @@ web() { # method, path, body: as somebody who is signed in
 	curl -sS --fail-with-body -X "$1" --cacert $CERTS/ca.pem --resolve "logs.lab:9443:$GUEST" -H @/root/session \
 		-H "Origin: $URL" ${3:+-H 'Content-Type: application/json' --data-binary "$3"} "$URL/api$2"
 }
-front() {
-	docker run -d --name lab-front --network agent-net -p "$GUEST:9443:9443" -u 1000:1000 "${SAFE[@]}" -v $CERTS/front:/certs:ro \
-		localhost/lab:1 driftwatch-lab front tls=0.0.0.0:9443 to=lab-control:8080 cert=/certs/front.pem key=/certs/front-key.pem "$@" >/dev/null
+nginx() { # what is behind it
+	sed "s/UPSTREAM/$1/" /root/nginx.conf >/root/run/nginx.conf
+	docker run -d --name lab-nginx --network agent-net -p "$GUEST:9443:443" -u 1000:1000 "${SAFE[@]}" --tmpfs /tmp --tmpfs /var/cache/nginx:mode=1777 \
+		-v /root/run/nginx.conf:/etc/nginx/nginx.conf:ro -v $CERTS/front:/certs:ro --entrypoint nginx $NGINX -g 'daemon off;' >/dev/null
+}
+front() { # cuts streams between nginx and the control server
+	docker run -d --name lab-front --network agent-net -u 1000:1000 "${SAFE[@]}" localhost/lab:1 \
+		driftwatch-lab front listen=0.0.0.0:8080 to=lab-control:8080 "$@" >/dev/null
 }
 control() {
 	docker run -d --name lab-control --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
@@ -63,15 +69,16 @@ sign_in() { # a session in the database, instead of a passkey
 		INSERT INTO sessions VALUES (X'$(printf %s "$token" | sha256sum | cut -d' ' -f1)', X'00', $now, $((now + 86400)));"
 }
 accepts() { [ "$(web GET /machines/worker/jobs | jq -r '.problem // "none"')" = none ]; }
-up() { # options for the front
+up() { # options for the front, which is only there if there are some
 	clean
 	install -d -o 201000 -g 201000 -m 700 /srv/control
 	mkdir -p $HOME_DIR && chown submitter: $HOME_DIR
 	docker_jobs
 	docker_api
 	control
-	front "$@"
-	eventually 20 curl -sf --cacert $CERTS/ca.pem --resolve "logs.lab:9443:$GUEST" $URL/ || fail "Driftwatch doesn't answer"
+	if [ -n "${1:-}" ]; then front "$@" && nginx lab-front; else nginx lab-control; fi
+	eventually 20 curl -sf --cacert $CERTS/ca.pem --resolve "logs.lab:9443:$GUEST" $URL/ || fail "Driftwatch doesn't answer: $(docker logs lab-nginx 2>&1 | tail -2)"
+	[ -z "${FAILED:-}" ] || finish
 	sign_in
 	web POST /agents '{"name": "Worker", "address": "172.30.0.10"}' | (umask 077 && jq -r .snippet.env | grep '^DRIFTWATCH_' >/root/agent.env)
 	agent
@@ -82,27 +89,46 @@ up() { # options for the front
 	web POST /jobs/keys "$(jq -n --argjson at $(($(date +%s) + 86400)) '{name: "lab", expiresAt: $at, permissions: {machines: ["worker"]}}')" |
 		(umask 077 && jq -r .token >/home/submitter/key)
 	chown submitter: /home/submitter/key
+	[ -z "${FAILED:-}" ] || finish
 }
-start() { # the job's command; its mounts in M, other options of the submitter in S
-	: >$OUT && chown submitter: $OUT
+start() { # the job's command; its mounts in M, other options in S. With LAB, driftwatch-lab is the submitter, with these options
+	local m by mounts=${M:-$HOME_DIR:/data}
+	systemctl stop lab-submitter 2>/dev/null
 	systemctl reset-failed lab-submitter 2>/dev/null
-	systemd-run -q --collect --expand-environment=no --unit=lab-submitter --uid=1000 --gid=1000 -p LimitNOFILE=1024 -p StandardOutput=append:$OUT \
-		-p StandardError=append:$OUT ${WRAP:-} /usr/local/bin/driftwatch-lab submit key=/home/submitter/key on=worker \
-		image=localhost/lab:1 "mounts=${M:-$HOME_DIR:/data}" scratch=/scratch ${S:-} -- "$@"
-	eventually 30 grep -q '^job ' $OUT || fail "the job wasn't accepted: $(tail -1 $OUT)"
-	ID=$(sed -n 's/^job //p' $OUT)
+	: >$OUT && : >$OUT.err && chown submitter: $OUT $OUT.err
+	if [ -n "${LAB:-}" ]; then
+		by=(driftwatch-lab submit key=/home/submitter/key on=worker image=localhost/lab:1 "mounts=$mounts" scratch=/scratch $LAB --)
+	else
+		by=(dw run --on worker --network none --scratch /scratch -e LAB ${S:-})
+		for m in ${mounts//,/ }; do by+=(-v "$m"); done
+		by+=(localhost/lab:1)
+	fi
+	systemd-run -q --remain-after-exit --expand-environment=no --unit=lab-submitter --uid=1000 --gid=1000 -p LimitNOFILE=1024 \
+		-p StandardOutput=append:$OUT -p StandardError=append:$OUT.err --setenv=DRIFTWATCH_JOB_KEY_FILE=/home/submitter/key \
+		--setenv="LAB=a value with spaces" ${WRAP:-} "/usr/local/bin/${by[0]}" "${by[@]:1}" "$@"
+	eventually 30 accepted || fail "the job wasn't accepted: $(tail -1 $OUT.err)"
+	ID=$(job_id)
 }
-logs() { sed -n 's/^log //p' $OUT; }
+job_id() { sed -n 's/^\(dw: \)\?job \([0-9a-f]*\)$/\2/p' $OUT $OUT.err; }
+accepted() { [ -n "$(job_id)" ]; }
+logs() { if [ -n "${LAB:-}" ]; then sed -n 's/^log //p' $OUT; else cat $OUT; fi; }
 is_running() { [ "$(docker inspect -f '{{.State.Status}}' "driftwatch-job-$ID")" = running ]; }
 running() {
-	eventually 60 is_running || fail "it never ran: $(grep -v '^log' $OUT | tail -1)"
+	eventually 60 is_running || fail "it never ran: $(grep '^dw: ' $OUT.err | tail -1)"
 	docker ps -aq --no-trunc --filter "name=driftwatch-job-$ID" >/tmp/ids
 }
-code() { sed -n 's/^exit [A-Za-z]* \([^ ]*\).*/\1/p' $OUT; }
-ended() { # waits for the end, which has to be a good one, or have the reason given. Then nothing may be left.
-	eventually "${2:-90}" grep -q '^exit ' $OUT || fail "no end after ${2:-90} s: $(grep -v '^log' $OUT | tail -2)"
-	say "$(grep '^exit ' $OUT)"
-	[ "$(sed -n 's/^exit [A-Za-z]* [^ ]* \([^ ]*\).*/\1/p' $OUT)" = "${1:-none}" ] || fail "expected the reason ${1:-none}"
+code() { # the submitter's exit code, which is the container's if all is well
+	if [ -n "${LAB:-}" ]; then sed -n 's/^exit [A-Za-z]* \([^ ]*\).*/\1/p' $OUT; else systemctl show -P ExecMainStatus lab-submitter; fi
+}
+is_over() { [ "$(systemctl show -P SubState lab-submitter)" != running ]; }
+last() { if [ -n "${LAB:-}" ]; then grep '^exit ' $OUT; else grep '^dw: ' $OUT.err | tail -1; fi; }
+ended() { # waits for the end: `done`, or what is given, such as `cancelled` or `failed (timeout)`. Then nothing may be left.
+	eventually "${2:-90}" is_over || fail "no end after ${2:-90} s: $(last)"
+	say "$(last) [$(code)]"
+	case "$(last)" in
+	"dw: ${1:-done}"* | "exit ${LAB:+Done}"*) ;;
+	*) fail "expected ${1:-done}" ;;
+	esac
 	sleep 0.5
 	[ "$(stuck)" = "$NOTHING" ] || fail "left over: $(stuck)"
 }

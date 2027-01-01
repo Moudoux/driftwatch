@@ -1,4 +1,4 @@
-//! A submitter: a job through the real library and the real Driftwatch.
+//! A submitter for the controls: `dw run` has no switch that breaks it.
 //!
 //! `submit key=<file> on=<machine> image=<image> mounts=/a:/in:ro,/b:/out [scratch=/x] [timeout=<s>] -- <command…>`. With
 //! `answers=0` repeated calls run again, which has to show errors: without that, a test without errors proves nothing.

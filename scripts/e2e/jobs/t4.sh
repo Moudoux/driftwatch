@@ -39,7 +39,7 @@ timeout 5 docker kill "driftwatch-job-$ID" >/dev/null 2>&1
 systemctl kill -s TERM lab-submitter # cancels the job
 docker start lab-agent >/dev/null
 s=$(ms)
-ended none
+ended cancelled
 say "gone $(($(ms) - s)) ms after the agent was back"
-grep -q '^exit Cancelled' $OUT || fail "it wasn't cancelled"
+[ "$(code)" = 143 ] || fail "another exit code"
 finish

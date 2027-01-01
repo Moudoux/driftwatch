@@ -49,9 +49,19 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --release --locked -p driftwatch --target "$(cat /triple)" \
     && cp "target/$(cat /triple)/release/driftwatch" /driftwatch
 
-# ---- just the binary (used to attach binaries to GitHub releases) ----
+# ---- dw, the command for submitting jobs ----
+# Not in the image: it is for the machines and containers that submit jobs. A stage of its own, so that the image doesn't wait
+# for it.
+FROM build AS cli
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,id=driftwatch-target-$TARGETARCH \
+    cargo build --release --locked -p driftwatch-cli --target "$(cat /triple)" \
+    && cp "target/$(cat /triple)/release/dw" /dw
+
+# ---- just the binaries (used to attach them to GitHub releases) ----
 FROM scratch AS binary
 COPY --from=build /driftwatch /driftwatch
+COPY --from=cli /dw /dw
 
 # ---- runtime ----
 # Debian 13, like the build stage, so the glibc matches.

@@ -13,6 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 
 /// Every key starts with this, so it is easy to spot (and to scan for).
 pub const PREFIX: &str = "dwjob_";
@@ -21,6 +22,27 @@ pub const PREFIX: &str = "dwjob_";
 pub const MAX_LEN: usize = 512;
 
 const VERSION: u8 = 1;
+
+/// What a key is good for: the answer to `GET /api/v1/jobs/key`, for whoever has the key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyInfo {
+    /// The name it got in the web UI.
+    pub name: String,
+    /// The ids of the machines it is for; `None` for all.
+    pub machines: Option<Vec<String>>,
+    /// Unix seconds.
+    pub expires_at: i64,
+    /// It can't submit anything new.
+    pub expired: bool,
+}
+
+impl KeyInfo {
+    /// `None` if it isn't one.
+    pub fn parse(json: &[u8]) -> Option<Self> {
+        serde_json::from_slice(json).ok()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct JobKey {

@@ -22,4 +22,14 @@ logs | sed 's/^/  /'
 [ "$(code)" = 7 ] || fail "wrong exit code"
 [ "$(cat $HOME_DIR/copy)" = input ] && [ "$(stat -c %U $HOME_DIR/copy)" = submitter ] || fail "the copy is wrong"
 [ "$(ls /home/submitter/in)" = a ] || fail "the read-only folder changed"
+
+say "the submitter is in a container itself"
+FILES=/srv/from-container
+rm -rf $FILES && install -d -o 201000 -g 201000 $FILES && install -o 201000 -g 201000 -m 400 /home/submitter/key /root/run/key
+docker run --rm --name lab-app -u 1000:1000 "${SAFE[@]}" -v $FILES:/files -v /root/run/key:/key:ro -e DRIFTWATCH_JOB_KEY_FILE=/key \
+	localhost/lab:1 dw run --on worker --network none -v /files:/data localhost/lab:1 sh -c 'id -u && id -u >/data/id; exit 3' >/tmp/app 2>/tmp/app.err
+code=$?
+say "$(tail -1 /tmp/app.err) [$code]"
+[ $code = 3 ] && [ "$(cat /tmp/app)" = 1000 ] && [ "$(cat $FILES/id)" = 1000 ] && [ "$(stat -c %u $FILES/id)" = 201000 ] || fail "it went wrong: $(cat /tmp/app.err)"
+rm -rf $FILES /root/run/key
 finish

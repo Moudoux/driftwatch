@@ -14,7 +14,7 @@ fi
 ID=$(cat /root/crashed)
 say "Docker says: $(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}, started {{.State.StartedAt}}' "driftwatch-job-$ID"); up since $(uptime -s)"
 is_running && fail "the job survived, so this tests nothing"
-docker start lab-docker-jobs lab-docker-api lab-control lab-front lab-agent >/dev/null
+docker start lab-docker-jobs lab-docker-api lab-control lab-nginx lab-agent >/dev/null
 # The submitter is gone too, but 2 minutes are much longer than this takes.
 says() { docker logs lab-control 2>&1 | grep "job $ID: Failed"; }
 eventually 60 says || fail "nothing was decided"

@@ -153,6 +153,7 @@ pub fn router(app: App) -> Router {
     let programs = Router::new()
         .route("/v1/ca", get(jobs::keys::ca))
         .route("/v1/self/{nonce}", get(jobs::lan::arrived))
+        .route("/v1/jobs/key", get(jobs::keys::own))
         .route("/v1/jobs/attach", get(jobs::streams::attach))
         .route(
             "/v1/jobs/{id}/data/{conn}",

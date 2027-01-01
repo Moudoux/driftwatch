@@ -12,3 +12,4 @@ publish = false
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+time = { version = "0.3.55", default-features = false, features = ["std", "parsing", "formatting"] }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use driftwatch_proto::log::{self, Seen};
 use driftwatch_proto::{
     FromSubmitter, LogStream, PROTOCOL, Reason, Secret, State as JobState, TOKEN_HEADER,
     ToSubmitter, VERSION, parse, to_line,
@@ -18,7 +19,7 @@ use futures_util::StreamExt;
 use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use super::keys::{Caller, authenticate, bearer, refusal};
@@ -334,7 +335,7 @@ async fn control(app: &App, caller: Caller, token: Option<Vec<u8>>, stream: Upgr
                 |key: i64, hash: &[u8]| key == caller.key_id && token.as_deref() == Some(hash);
             let live = id.as_ref().and_then(|id| app.jobs.get(id));
             if let Some(live) = live.filter(|j| mine(j.key_id, &j.resume_hash)) {
-                let after = logs_after.and_then(|t| crate::docker::parse_ts(t.as_bytes()));
+                let after = logs_after.and_then(|t| log::micros(&t));
                 return session(app, &live, lines, to, after).await;
             }
             // It may have ended while the submitter was away. The token is good for that only.
@@ -462,11 +463,18 @@ async fn session(
     let mut view = live.view.subscribe();
     let mut said: Option<View> = None;
     let mut logs: Option<Logs> = None;
+    // Its whole log is in `queue`, and until when to wait for that.
+    let (whole, mut logged) = watch::channel(false);
+    let mut last_lines: Option<Instant> = None;
     let mut tick = tokio::time::interval(times.ping_every);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut heard = Instant::now();
     loop {
-        let now = view.borrow_and_update().clone();
+        let mut now = view.borrow_and_update().clone();
+        let complete = *logged.borrow_and_update() && queue.is_empty();
+        if complete && *live.attached.borrow() == Some(number) {
+            live.logged.send_replace(true);
+        }
         if let Some(outcome) = now.exit {
             // Log lines that are already here come first.
             while let Ok(message) = queue.try_recv() {
@@ -489,6 +497,13 @@ async fn session(
             }
         }
         let asked = said.as_ref().and_then(|s| s.ask);
+        // After its last log line: the answer then says that the submitter has those too, before the container is removed.
+        if now.ask == Some(Ask::Sync) && asked != Some(Ask::Sync) {
+            let limit = *last_lines.get_or_insert_with(|| Instant::now() + times.answer);
+            if !complete && Instant::now() < limit {
+                now.ask = None;
+            }
+        }
         if let Some(ask) = now.ask.filter(|a| asked != Some(*a)) {
             let ask = match ask {
                 Ask::Env => ToSubmitter::SendEnv,
@@ -499,12 +514,20 @@ async fn session(
             }
         }
         if let (None, Some(started)) = (&logs, now.started_at) {
-            logs = Some(Logs::follow(app, live, out.clone(), logs_after, started));
+            logs = Some(Logs::follow(
+                app,
+                live,
+                (out.clone(), whole.clone()),
+                logs_after,
+                started,
+            ));
         }
         said = Some(now);
 
         tokio::select! {
             _ = view.changed() => {}
+            _ = logged.changed() => {}
+            () = tokio::time::sleep_until(last_lines.unwrap_or(heard)), if last_lines.is_some_and(|l| l > Instant::now()) => {}
             message = queue.recv() => {
                 // `out` is still here, so there always is one.
                 let Some(message) = message else { return };
@@ -554,63 +577,68 @@ impl Drop for Logs {
 }
 
 impl Logs {
+    /// `whole` becomes true once the last line is in `out`.
     fn follow(
         app: &App,
         live: &Arc<Live>,
-        out: mpsc::Sender<ToSubmitter>,
+        (out, whole): (mpsc::Sender<ToSubmitter>, watch::Sender<bool>),
         after: Option<i64>,
         started: i64,
     ) -> Self {
         // Docker notes the start a little after the container's first lines may have come.
-        let since = after.map_or(started - 60_000_000, |t| t + 1);
+        let first = after.map_or(started - 60_000_000, |t| t + 1);
         let (app, live) = (app.clone(), Arc::clone(live));
         let task = tokio::spawn(async move {
             let Some(machine) = app.registry.get(&live.machine).await else {
                 return;
             };
             let name = crate::jobs::docker_jobs::container_name(&live.id);
-            let mut events = pin!(machine.logs(vec![name], 0, Some(since)));
-            // The container's state comes first, and again once its log has ended.
-            let mut began = false;
-            while let Some(event) = events.next().await {
-                match event {
-                    LogEvent::Line { s, t, m, .. } => {
-                        let line = ToSubmitter::Log {
-                            stream: match s {
-                                StreamKind::Stdout => LogStream::Stdout,
-                                StreamKind::Stderr => LogStream::Stderr,
-                            },
-                            at: at(t),
-                            text: m,
-                        };
-                        if out.send(line).await.is_err() {
-                            return;
+            let mut seen = Seen::default();
+            'connected: loop {
+                // Never before the first one: the submitter has counted from there.
+                let since = seen.go_on().map_or(first, |t| first.max(t + 1));
+                let machine = Arc::clone(&machine);
+                let mut events = pin!(machine.logs(vec![name.clone()], 0, Some(since)));
+                // The container's state comes first, and again once its log has ended.
+                let mut began = false;
+                while let Some(event) = events.next().await {
+                    match event {
+                        LogEvent::Line { s, t, m, .. } => {
+                            if !seen.is_new(t) {
+                                continue;
+                            }
+                            let line = ToSubmitter::Log {
+                                stream: match s {
+                                    StreamKind::Stdout => LogStream::Stdout,
+                                    StreamKind::Stderr => LogStream::Stderr,
+                                },
+                                at: log::text(t),
+                                text: m,
+                            };
+                            if out.send(line).await.is_err() {
+                                return;
+                            }
                         }
-                    }
-                    // The agent was away, and starts from the beginning.
-                    LogEvent::State { c, .. } if c == "*" => began = false,
-                    LogEvent::State { state, .. } if state == "ping" || state == "error" => {}
-                    LogEvent::State { state, .. } => {
-                        if began && state != "running" {
-                            break;
+                        // By itself it would go on after the last line's time, which isn't exact enough.
+                        LogEvent::State { c, state, .. } if c == "*" && state == "disconnected" => {
+                            tokio::time::sleep(app.jobs.times.retry).await;
+                            continue 'connected;
                         }
-                        began = true;
+                        // The agent was away, and starts from the beginning.
+                        LogEvent::State { c, .. } if c == "*" => began = false,
+                        LogEvent::State { state, .. } if state == "ping" || state == "error" => {}
+                        LogEvent::State { state, .. } => {
+                            if began && state != "running" {
+                                break;
+                            }
+                            began = true;
+                        }
                     }
                 }
+                break;
             }
-            live.logged.send_replace(true);
+            whole.send_replace(true);
         });
         Self(task.abort_handle())
     }
-}
-
-/// RFC 3339, with microseconds.
-fn at(micros: i64) -> String {
-    let time = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1000);
-    time.ok()
-        .and_then(|t| {
-            t.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_default()
 }

@@ -1,0 +1,27 @@
+[package]
+name = "driftwatch-cli"
+version = "0.1.0"
+edition = "2024"
+description = "dw: runs a container on another machine, with files from this one"
+rust-version = "1.101"
+license = "MIT"
+repository = "https://github.com/Moudoux/driftwatch"
+publish = false
+
+[[bin]]
+name = "dw"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "color", "help", "usage", "error-context", "suggestions", "derive"] }
+driftwatch-client = { path = "../driftwatch-client" }
+# Asking for the key without showing it.
+rustix = { version = "1.1.7", default-features = false, features = ["std", "termios"] }
+time = { version = "0.3.55", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false, features = ["macros", "rt-multi-thread", "signal", "sync"] }
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std"] }
+
+[dev-dependencies]
+driftwatch-proto = { path = "../driftwatch-proto" }
+# Signals, and a terminal for `dw login`.
+rustix = { version = "1.1.7", default-features = false, features = ["std", "process", "pty", "termios"] }

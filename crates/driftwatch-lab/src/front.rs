@@ -1,21 +1,17 @@
-//! The reverse proxy in front of the real Driftwatch: it takes TLS off, and can cut the streams of jobs, which it finds by
-//! their `Upgrade` header.
+//! Cuts the streams of jobs, which it finds by their `Upgrade` header. It is between nginx and the real Driftwatch.
 //!
-//! `tls=<listen> to=<host:port> cert= key=`. `cut=<ms>` breaks streams at random times, on average this often: all of them
-//! at once, or with `one=1` each with a chance of one in four. Control streams are cut too, but not with `data=1`, and only
-//! data streams are counted.
+//! `listen=<address> to=<host:port>`. `cut=<ms>` breaks streams at random times, on average this often: all of them at once,
+//! or with `one=1` each with a chance of one in four. Control streams are cut too, but not with `data=1`, and only data
+//! streams are counted.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
-use tokio_rustls::TlsAcceptor;
 
 use crate::Args;
 use crate::wire::{Stream, read_head, splice};
@@ -27,16 +23,6 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 pub async fn run(args: &Args) -> Result<()> {
-    let chain = CertificateDer::pem_file_iter(args.need("cert")?)?.collect::<Result<_, _>>()?;
-    let key = PrivateKeyDer::from_pem_file(args.need("key")?)?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)?;
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(config));
-
     let cut = broadcast::channel(1).0;
     let cuts = Arc::new(AtomicU64::new(0));
     if let Some(ms) = args.get("cut").map(str::parse::<u64>).transpose()? {
@@ -51,26 +37,19 @@ pub async fn run(args: &Args) -> Result<()> {
             }
         });
     }
-    let listener = TcpListener::bind(args.need("tls")?).await?;
+    let listener = TcpListener::bind(args.need("listen")?).await?;
     let to: Arc<str> = args.need("to")?.into();
     let only_data = args.get("data").is_some();
     loop {
         let (tcp, _) = listener.accept().await?;
         tcp.set_nodelay(true)?;
-        let (acceptor, to, cut, cuts) = (
-            acceptor.clone(),
-            Arc::clone(&to),
-            cut.subscribe(),
-            Arc::clone(&cuts),
-        );
-        tokio::spawn(
-            async move { pass(acceptor.accept(tcp).await?, &to, cut, &cuts, only_data).await },
-        );
+        let (to, cut, cuts) = (Arc::clone(&to), cut.subscribe(), Arc::clone(&cuts));
+        tokio::spawn(async move { pass(tcp, &to, cut, &cuts, only_data).await });
     }
 }
 
 async fn pass(
-    mut io: impl crate::wire::Io + 'static,
+    mut io: TcpStream,
     to: &str,
     mut cut: broadcast::Receiver<bool>,
     cuts: &AtomicU64,

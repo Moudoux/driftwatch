@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use driftwatch_proto::key::{JobKey, MAX_LEN, PREFIX};
+use driftwatch_proto::key::{JobKey, KeyInfo as OwnInfo, MAX_LEN, PREFIX};
 use driftwatch_proto::{Reason, State as JobState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -218,8 +218,23 @@ pub struct Caller {
     pub key_id: i64,
     pub name: String,
     pub permissions: Permissions,
+    pub expires_at: i64,
     /// It can't submit anything new.
     pub expired: bool,
+}
+
+/// `GET /api/v1/jobs/key`: what the key in the request is good for. An expired one may ask too.
+pub async fn own(State(app): State<App>, headers: HeaderMap) -> Response {
+    match authenticate(&app, &headers).await {
+        Ok(caller) => Json(OwnInfo {
+            name: caller.name,
+            machines: caller.permissions.machines,
+            expires_at: caller.expires_at,
+            expired: caller.expired,
+        })
+        .into_response(),
+        Err(refused) => refused,
+    }
 }
 
 pub(super) fn refusal(status: StatusCode, message: &str) -> Response {
@@ -275,6 +290,7 @@ pub(super) async fn authenticate(app: &App, headers: &HeaderMap) -> Result<Calle
     Ok(Caller {
         key_id: key.id,
         permissions: Permissions::parse(&key.permissions),
+        expires_at: key.expires_at,
         expired: key.expires_at <= now(),
         name: key.name,
     })

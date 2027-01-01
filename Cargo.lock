@@ -802,6 +802,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "driftwatch-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "driftwatch-client",
+ "driftwatch-proto",
+ "rustix",
+ "time",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "driftwatch-client"
 version = "0.1.0"
 dependencies = [
@@ -854,6 +867,7 @@ dependencies = [
  "base64 0.23.1",
  "serde",
  "serde_json",
+ "time",
 ]
 
 [[package]]

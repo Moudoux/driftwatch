@@ -6,6 +6,7 @@
 //! job would otherwise run differently from what was asked for.
 
 pub mod key;
+pub mod log;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,7 +48,7 @@ pub enum FromSubmitter {
     Resume {
         version: u32,
         job: String,
-        /// The `at` of the last log line that came. Only newer ones are sent then, otherwise all.
+        /// Only log lines with a later time are sent then, otherwise all. See [`log::Seen`] for which time that has to be.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logs_after: Option<String>,
     },

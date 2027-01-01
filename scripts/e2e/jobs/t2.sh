@@ -14,7 +14,8 @@ mount -t tmpfs -o size=64m tmpfs $HOME_DIR
 trap 'umount -l $HOME_DIR 2>/dev/null' EXIT
 chown submitter: $HOME_DIR
 start driftwatch-lab mmap-write path=/data/out size=$size idle=0
-ended WritesUnconfirmed
-[ "$(code)" = 0 ] || fail "the job itself should have seen nothing"
+ended "failed (writesUnconfirmed)"
+# The container itself saw nothing and ended with 0.
+[ "$(code)" = 125 ] || fail "dw says that all is well"
 umount $HOME_DIR
 finish

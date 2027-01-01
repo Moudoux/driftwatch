@@ -639,6 +639,55 @@ async fn streams_that_break_lose_nothing() {
     assert!(rig.is_clean());
 }
 
+/// Docker notes the time of a line before it stores it, separately for stdout and stderr. So several lines can have the same
+/// time, and one can come after a later one.
+#[tokio::test]
+async fn log_lines_with_nearly_the_same_time() {
+    let mut rig = Rig::new().await;
+    let mut job = rig.submit().await;
+    let id = job.id().to_string();
+    rig.until(&id, State::Running).await;
+    let mut events = vec![];
+    let mut expected = vec!["one", "two"];
+    for (n, [first, same, earlier]) in [["a", "b", "c"], ["d", "e", "f"], ["g", "h", "i"]]
+        .into_iter()
+        .enumerate()
+    {
+        rig.docker.with(|w| w.log.push((3000 + n as u32, first)));
+        expected.push(first);
+        while log(&events).last() != Some(&first) {
+            let event = timeout(LONG, job.next()).await.expect("no line");
+            events.push(event.unwrap());
+        }
+        match n {
+            0 => rig.front.cut(),
+            1 => rig.kill_agent().await,
+            _ => rig.kill_control().await,
+        }
+        rig.docker.with(|w| {
+            w.log.push((3000 + n as u32, same));
+            w.log.push((2999, earlier));
+        });
+        expected.extend([same, earlier]);
+        match n {
+            0 => {}
+            1 => rig.start_agent().await,
+            _ => rig.start_control().await,
+        }
+        while log(&events).len() < expected.len() {
+            let Ok(event) = timeout(Duration::from_secs(8), job.next()).await else {
+                break;
+            };
+            events.push(event.unwrap());
+        }
+        assert_eq!(log(&events), expected, "case {n}");
+    }
+    rig.docker.end(&container(&id), 0);
+    let (rest, exit) = finish(job).await;
+    assert!(exit.success());
+    assert!(log(&rest).is_empty(), "{rest:?}");
+}
+
 /// Runs a job through a restart of the control server in one state, and checks that nobody notices.
 async fn restart_in(state: State) {
     let mut rig = Rig::new().await;
@@ -908,12 +957,18 @@ async fn keys_and_what_they_allow() {
     other.secret = rand::random();
     let good = std::mem::replace(&mut rig.key, other.encode());
     assert_eq!(refused(rig.job().submit().await), Error::KeyRefused);
+    assert_eq!(rig.client().key().await, Err(Error::KeyRefused));
 
     let (_, elsewhere) = rig.new_key(Some(vec!["pi".into()])).await;
     rig.key = elsewhere;
     let not_allowed =
         |e: Error| matches!(e, Error::Refused { reason, .. } if reason == Reason::NotAllowed);
     assert!(not_allowed(refused(rig.job().submit().await)));
+    let about = rig.client().key().await.unwrap();
+    assert_eq!(
+        (about.name.as_str(), about.expired, about.machines),
+        ("tests", false, Some(vec!["pi".into()]))
+    );
 
     rig.key = good;
     rig.accept(false).await;
@@ -928,6 +983,8 @@ async fn keys_and_what_they_allow() {
     rig.app().db.expire_job_keys();
     rig.restart_control().await;
     assert!(not_allowed(refused(rig.job().submit().await)));
+    let about = rig.client().key().await.unwrap();
+    assert!(about.expired && about.machines.is_none());
     let mut kernel = rig.kernel(&id).await;
     let file = kernel.create("result").await;
     assert_eq!(kernel.write(&file, 0, "still here").await, Some(0));
@@ -1024,6 +1081,11 @@ async fn who_gets_a_stream() {
         assert_eq!(ask(&page).await, 403, "{path}");
     }
     let auth = ("Authorization", key.as_str());
+    let about = "/api/v1/jobs/key";
+    assert_eq!(status(&rig, about, &[("Cookie", cookie)]).await, 401);
+    let page = [auth, ("Origin", "https://evil.example")];
+    assert_eq!(status(&rig, about, &page).await, 403);
+    assert_eq!(status(&rig, about, &[auth]).await, 200);
     // The key alone doesn't open another submitter's files, nor is it the agent's token.
     let with_key = [UPGRADE[0], UPGRADE[1], auth];
     assert_eq!(status(&rig, &submitter, &with_key).await, 401);
@@ -1066,15 +1128,18 @@ impl ByHand {
         self.0.get_mut().write_all(line.as_bytes()).await.unwrap();
     }
 
+    /// `None` at the end of the stream.
+    async fn next(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        let read = timeout(LONG, self.0.read_line(&mut line)).await;
+        let any = read.expect("nothing came").unwrap_or(0) > 0;
+        any.then(|| serde_json::from_str(&line).unwrap())
+    }
+
     /// The next message of a type, or `None` if the stream ends before.
     async fn hear(&mut self, kind: &str) -> Option<Value> {
         loop {
-            let mut line = String::new();
-            let read = timeout(LONG, self.0.read_line(&mut line)).await;
-            if read.expect("nothing came").unwrap_or(0) == 0 {
-                return None;
-            }
-            let message: Value = serde_json::from_str(&line).unwrap();
+            let message = self.next().await?;
             if message["type"] == kind {
                 return Some(message);
             }
@@ -1116,6 +1181,30 @@ async fn files_that_never_got_to_the_disk() {
     assert_eq!({ exit }.hear("exit").await.unwrap()["state"], "failed");
     let mut wrong = ByHand::attach(&rig, Some("x"), resume).await;
     assert_eq!(wrong.hear("exit").await.unwrap()["reason"], "notAllowed");
+}
+
+/// The container goes right after the answer to `sync`, and its log with it.
+#[tokio::test]
+async fn the_whole_log_comes_before_the_question_whether_all_is_there() {
+    let rig = Rig::new().await;
+    let mut it = ByHand::attach(&rig, None, by_hand()).await;
+    let accepted = it.hear("accepted").await.unwrap();
+    let id = accepted["job"].as_str().unwrap().to_string();
+    it.hear("sendEnv").await.unwrap();
+    it.say(json!({"type": "env", "variables": {}})).await;
+    rig.until(&id, State::Running).await;
+    rig.docker.with(|w| w.log.extend([(3, "x"); 5000]));
+    rig.docker.end(&container(&id), 0);
+    let mut lines = 0;
+    loop {
+        let message = it.next().await.expect("it closed");
+        match message["type"].as_str().unwrap() {
+            "log" => lines += 1,
+            "sync" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(lines, 5002);
 }
 
 #[tokio::test]

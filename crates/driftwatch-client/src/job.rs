@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use driftwatch_proto::log::{self, Seen};
 use driftwatch_proto::{
     FromSubmitter, LogStream, PING_EVERY, PING_LIMIT, Reason, Secret, State, Submit, ToSubmitter,
     VERSION, parse, to_line,
@@ -140,7 +141,8 @@ struct Run {
     events: Arc<Events>,
     /// The job's id and token.
     job: Option<(String, Secret)>,
-    last_log: Option<String>,
+    /// The log lines that came.
+    seen: Seen,
     accepted: Option<oneshot::Sender<Result<String, Error>>>,
     /// A sync can take long, and pings have to go on.
     syncing: Option<JoinHandle<Option<String>>>,
@@ -179,7 +181,7 @@ pub async fn submit(
         streams: JoinSet::new(),
         events: Arc::clone(&events),
         job: None,
-        last_log: None,
+        seen: Seen::default(),
         accepted: Some(accepted),
         syncing: None,
         synced: None,
@@ -289,7 +291,7 @@ impl Run {
             Some((job, _)) => FromSubmitter::Resume {
                 version: VERSION,
                 job: job.clone(),
-                logs_after: self.last_log.clone(),
+                logs_after: self.seen.go_on().map(log::text),
             },
         };
         let (from, to) = tokio::io::split(stream);
@@ -364,8 +366,9 @@ impl Run {
                 self.events.push(Event::State { state, detail });
             }
             ToSubmitter::Log { stream, at, text } => {
-                self.last_log = Some(at.clone());
-                self.events.push(Event::Log { stream, at, text });
+                if self.seen.is_new(log::micros(&at).unwrap_or_default()) {
+                    self.events.push(Event::Log { stream, at, text });
+                }
             }
             ToSubmitter::SendEnv => {
                 let variables = self.env.clone();

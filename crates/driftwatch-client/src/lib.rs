@@ -38,6 +38,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use driftwatch_proto::key::KeyInfo;
 pub use driftwatch_proto::{LogStream, Network, Reason, State};
 pub use files::Files;
 pub use job::{Event, Job};
@@ -133,6 +134,11 @@ impl Client {
             }
         };
         Self::new(&key)
+    }
+
+    /// Asks Driftwatch what the key is good for. It tries once.
+    pub async fn key(&self) -> Result<KeyInfo, Error> {
+        self.0.key().await
     }
 
     /// A job from this image, with its tag or digest. It runs as this process's user.
