@@ -8,7 +8,8 @@ use bytes::Bytes;
 use driftwatch_proto::Reason;
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::{Method, Request, Response, StatusCode, header};
+use hyper::header::{self, HeaderName, HeaderValue};
+use hyper::{Method, Request, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
@@ -118,6 +119,17 @@ impl Client {
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<Response<Incoming>, Refused> {
+        self.send_with(method, path, body, None).await
+    }
+
+    /// With one more header.
+    pub async fn send_with(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        more: Option<(HeaderName, HeaderValue)>,
+    ) -> Result<Response<Incoming>, Refused> {
         let io = UnixStream::connect(&self.socket).await.map_err(|e| {
             Refused::silent(format!(
                 "connect to {} at {}: {e}",
@@ -129,6 +141,9 @@ impl Client {
             .method(method)
             .uri(path)
             .header(header::HOST, "localhost");
+        if let Some((name, value)) = more {
+            request = request.header(name, value);
+        }
         let body = match body {
             None => Bytes::new(),
             Some(body) => {
@@ -184,7 +199,14 @@ impl Client {
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Refused> {
-        self.json(Method::GET, path, None::<&()>, Some(self.quick))
-            .await
+        self.get_within(path, self.quick).await
+    }
+
+    pub async fn get_within<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        limit: Duration,
+    ) -> Result<T, Refused> {
+        self.json(Method::GET, path, None::<&()>, Some(limit)).await
     }
 }

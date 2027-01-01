@@ -216,7 +216,7 @@ dw run --on desktop -v ./videos:/data ghcr.io/example/worker process /data
 - One job at a time runs on a machine, the oldest first. A machine with [power control](#power-control) can be [turned on for jobs](#turning-the-machine-on-and-off) and turned off again after them.
 - Files go over the LAN only, never over Tailscale, and they are encrypted on the way. Through a Raspberry Pi 4 as the control machine, that is 40 to 60 MB/s. It suits jobs that compute a lot for each byte, and less so ones that open many small files.
 - It runs with your uid and gid, so it can use the same files as you. An image that needs its own user can [have it](#which-user-a-job-runs-as).
-- Images have to be public, or already on the machine.
+- Images can be public, already on the machine, or private with a [login](#private-images) that the key may use.
 
 How it works, and what happens when a part of it fails: [docs/JOBS.md](docs/JOBS.md).
 
@@ -274,6 +274,17 @@ Going back to an agent without jobs: Tailscale remembers the port it passes on. 
 #### Limits
 
 A machine and a key can each have limits for the CPUs, memory and run time of a job, and the lower one counts. A job that asks for more is refused. One that asks for nothing gets all CPUs, 80% of the machine's memory and 24 hours, or the limit if that is lower. A key can have 20 jobs that wait or run, unless you change that; all keys together 200. Jobs that wait keep what they asked for when a limit changes.
+
+#### Private images
+
+*Settings → Job keys → Registry logins* stores logins, each for a registry and a path, such as `ghcr.io/example`, or `docker.io/example` for Docker Hub. Then tick the login in each key that may use it. No key has one by itself.
+
+- **Use a token that can only read packages**, such as a classic GitHub token with just `read:packages`. Logins are stored as plain text in Driftwatch's database, and the machine sees one while it pulls an image.
+- **A key without the login can't use any image below its path**, also not a public one, and not one that is on the machine already. If two logins fit an image, only the one with the longer path counts. What an image is called decides: one that you tag by hand under another name isn't covered.
+- **To change a token, replace the login** instead of deleting it: its keys keep it. Once a login is deleted, every key can run those of its images that are still on its machines.
+- A job that waits needs the login when it starts. If its key has lost it by then, the job fails.
+- A login is stored without trying it. If the registry doesn't take it, the job fails and says so, or uses the image that is on the machine and says that.
+- Both the agent and `docker-jobs` have to be new enough. Otherwise the job fails and says so, and the login isn't sent.
 
 #### Turning the machine on and off
 

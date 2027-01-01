@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 
+use super::registry::{self, Login};
 use super::unix::{Client, QUICK, Refused};
 use super::{Failure, Job, JobId, PortRange, full_reference, keeper, tester};
 use crate::docker::{Decoder, parse_ts};
@@ -75,6 +76,9 @@ pub struct Overview {
     /// It knows `Job::test`.
     #[serde(default)]
     pub tests: bool,
+    /// It knows `Pull::login`.
+    #[serde(default)]
+    pub logins: bool,
     pub jobs: Vec<Found>,
 }
 
@@ -108,6 +112,9 @@ impl Container {
 #[serde(deny_unknown_fields)]
 pub struct Pull {
     pub image: String,
+    /// Left out without one, or an older `docker-jobs` refuses every pull.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -569,13 +576,18 @@ async fn overview(State(s): State<Shared>) -> Result<Json<Overview>, Problem> {
         memory_mb: machine.memory >> 20,
         remapped: machine.remapped,
         tests: true,
+        logins: true,
         jobs: s.jobs().await?,
     }))
 }
 
 async fn pull(State(s): State<Shared>, body: Bytes) -> Result<Json<Pulled>, Problem> {
     let wanted: Pull = read_body(&body)?;
-    Ok(Json(s.pull(&full_reference(&wanted.image)?).await?))
+    let image = full_reference(&wanted.image)?;
+    if let Some(login) = &wanted.login {
+        login.check(&image)?;
+    }
+    Ok(Json(s.pull(&image, wanted.login.as_ref()).await?))
 }
 
 async fn create(
@@ -879,7 +891,7 @@ impl Server {
         ))
     }
 
-    async fn pull(&self, reference: &str) -> Result<Pulled, Failure> {
+    async fn pull(&self, reference: &str, login: Option<&Login>) -> Result<Pulled, Failure> {
         let mut note = None;
         let mut image = None;
         if reference.contains('@') {
@@ -887,7 +899,7 @@ impl Server {
             image = self.image(reference).await?;
         }
         if image.is_none() {
-            let pulled = self.fetch(reference).await;
+            let pulled = self.fetch(reference, login).await;
             image = self.image(reference).await?;
             match (pulled, &image) {
                 (Ok(()), _) => {}
@@ -911,8 +923,11 @@ impl Server {
     }
 
     /// Docker reports errors after the first progress message inside an answer with status 200.
-    async fn fetch(&self, reference: &str) -> Result<(), Failure> {
+    async fn fetch(&self, reference: &str, login: Option<&Login>) -> Result<(), Failure> {
         let failed = |message: String| {
+            if login.is_some() {
+                return refused_with_login(&message);
+            }
             let reason = if message.contains("no matching manifest") {
                 Reason::ImageArchitecture
             } else {
@@ -921,9 +936,13 @@ impl Server {
             Failure::new(reason, message)
         };
         let path = format!("/images/create?fromImage={}", encode(reference));
+        let header = match login {
+            Some(login) => Some((registry::HEADER, login.header(reference)?)),
+            None => None,
+        };
         let response = self
             .docker
-            .send(Method::POST, &path, None::<&()>)
+            .send_with(Method::POST, &path, None::<&()>, header)
             .await
             .map_err(|e| match e.status {
                 Some(_) => failed(e.to_string()),
@@ -1141,6 +1160,31 @@ impl Server {
         }
         Ok(())
     }
+}
+
+/// Why a pull with a login failed, never in Docker's words: they can have what a registry says, and that could be anything.
+fn refused_with_login(error: &str) -> Failure {
+    let error = error.to_lowercase();
+    if error.contains("no matching manifest") {
+        let message = "the image isn't there for this machine's architecture";
+        return Failure::new(Reason::ImageArchitecture, message);
+    }
+    let refused = [
+        "unauthorized",
+        "denied",
+        "authentication",
+        "credentials",
+        "forbidden",
+        "not found",
+        "unknown",
+        "does not exist",
+    ];
+    let message = if refused.iter().any(|r| error.contains(r)) {
+        "the registry didn't take the login that Driftwatch has for this image, or there is no such image"
+    } else {
+        "Docker couldn't pull the image with the login that Driftwatch has for it. Docker's own log on that machine says why"
+    };
+    Failure::new(Reason::ImageNotFound, message)
 }
 
 fn is_image_id(id: &str) -> bool {

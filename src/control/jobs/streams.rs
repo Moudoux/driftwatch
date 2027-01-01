@@ -25,7 +25,8 @@ use tokio::time::{Instant, MissedTickBehavior, timeout};
 use super::keys::{Caller, authenticate, bearer, refusal};
 use super::probe::{BUSY, Part};
 use super::{
-    Answer, Ask, Live, MAX_OPEN, Outcome, Spec, View, add, check, decide, limits, random_id, until,
+    Answer, Ask, Live, MAX_OPEN, Outcome, Spec, View, add, check, decide, limits, logins,
+    random_id, until,
 };
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
@@ -444,6 +445,8 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
     }
     let allowed = &caller.permissions;
     limits::check(&spec, settings.limits, allowed.limits)?;
+    // Again at its start, when it gets the login.
+    logins::for_job(&app.db, allowed, &spec.image).map_err(internal)??;
     let _alone = app.jobs.submitting.lock().unwrap();
     let (all, own) = {
         let live = app.jobs.live.lock().unwrap();

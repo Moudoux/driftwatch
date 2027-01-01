@@ -2,7 +2,7 @@
 
 Status (2027-01-01): **phases 1 and 2 are built**, and everything below describes them unless it says that it comes later ("Build
 order"). The README has the guide for setting it up. Everything was tested in virtual machines, and the main parts also on real machines: see "Prototype
-results" and the sections after it. Phase 3 has begun with two corrections ("A restart during a mount"). Not built yet, all of it phase 3: files over Tailscale, files in memory or encrypted ones, and logins for private registries.
+results" and the sections after it. Phase 3 has begun with two corrections ("A restart during a mount") and logins for private registries. Not built yet, all of it phase 3: files over Tailscale, and files in memory or encrypted ones.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -392,6 +392,7 @@ Docker's requests itself**:
 - It pulls images, and refuses one for another architecture with a clear reason. Docker itself only warns. If a tag can't be
   pulled but the image is there, the job uses that one and says so in `detail`. A digest that is there isn't pulled.
 - It refuses fields that it doesn't know, since the job would otherwise run differently from what was asked for.
+- It passes a login on only to the registry of the job's own image ("Logins for private registries").
 
 `DRIFTWATCH_JOBS_DOCKER` points the agent at its socket. Without it, an agent can't run jobs, and the switch in the web UI says
 why. Workers need rootful Docker: a rootless one can't mount NFS.
@@ -458,6 +459,27 @@ or run at the same time, 20 unless it is changed. A limit that isn't set is none
 - Driftwatch applies the limits and fills in the values, so agents need no update.
 - Keys and machines from before limits have none, and their keys 20 open jobs. A key whose limits can't be read, such as after going back to an older
   version, may do nothing. A machine's limits would be ignored by that version.
+
+### Logins for private registries
+
+Stored in the web UI, for a registry and a path, such as `ghcr.io/example`. Each key lists the logins that its jobs may use, and has none by default.
+
+- **An image under a login's path needs a key with that login**, or it is refused (`notAllowed`), also if the image is on the worker already or is a public one. An image under no
+  login's path needs none. The refusal doesn't say which login it is.
+- **Whole parts of the path count**: `ghcr.io/example` is for `ghcr.io/example/app:1`, and not for `ghcr.io/example2/app`. Names are read as Docker reads them, so `example/app` is
+  `docker.io/example/app`, and `debian` is `docker.io/library/debian`. A login has to have a path: one for all of Docker Hub would keep every other key from `debian`.
+- **If two logins fit, only the longer path counts.** So a login for `ghcr.io/example/secret` takes that image away from keys that only have `ghcr.io/example`.
+- **It is checked twice**: when the job is submitted, and at its start with the logins and the key as they are then. Unlike with limits, a job that waits loses what its key has lost.
+- **Only the pull gets the login.** It goes to the agent in `StartJob`, from there to `docker-jobs` in `Pull`, and from there to Docker in `X-Registry-Auth`. Each of them checks that it is for this
+  image: Docker itself compares only the registry, and that only in one of its two image stores. It isn't in what makes the container, and isn't stored on the worker.
+- **It is never sent to an agent or `docker-jobs` that doesn't know it** (`logins` in `GET /v1/jobs`). The job fails at once with `machineNotAccepting`. It doesn't wait, so that those after it can run.
+- **Docker's error for a pull with a login isn't passed on**, since a registry can write anything into it. There are three texts instead: no image for this architecture, the login wasn't taken or there
+  is no such image, and another reason, which is in Docker's own log on the worker.
+- **Stored as plain text**, like the power button's login: the same database has the CA's private key. Neither the user name nor the password goes back to the browser, into a log or to MCP.
+- **Deleting a login takes it from every key**, and its images are then like any others: every key can run those that are still on its machines. Replacing it keeps the keys.
+- **Not caught**: an image that somebody has tagged by hand under another name. And from containerd's source, not tried: Docker doesn't fetch again what it has. So somebody with a key, a registry of their own and the
+  digest of a private image could probably run that image under another name, if it is on the worker.
+- After going back to an older Driftwatch, keys with logins can't be read, so they may do nothing. That version doesn't check any path either.
 
 ## Power
 
@@ -583,6 +605,8 @@ New tables (the schema only grows):
   their jobs stay in the list. Whatever a job prints is in there, and can be read by everybody who is signed in to the web UI. MCP and job
   keys don't get it, except for a job's own submitter as above.
 
+- `registry_logins`: registry and path, the login as plain text, and when it was added and last replaced. Keys have the ids, which are never used again.
+
 Old jobs and logs are deleted once a day, and when Driftwatch starts. A job of which something may be left on its machine stays, but isn't
 shown any more.
 
@@ -599,7 +623,7 @@ removed.
 - **When a machine is turned off, or why it stays on** is on the Jobs page, on the machine's own page and beside the switch. That no job turned it on is said only
   beside the switch.
 - **Settings → Job keys**: the keys with their limits, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
-  command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
+  command that has the key in it. Below are the registry logins: their paths, how many keys may use each, and never what is in them. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
 - **Jobs**: what waits and runs, and what ended in the last 30 days, in pages. The page asks again every 3 seconds while it is open and its tab
   is visible. A job that waits says why: its machine is starting, can't be reached or isn't ready, or why it isn't turned on, how many jobs are before it, or its submitter is away. Each
@@ -646,11 +670,11 @@ and writes each second. If something doesn't work, it says which part: Driftwatc
 
 | Who is compromised | What they get |
 |---|---|
-| A job key | Containers on that key's machines, with internet access, from any image, also private ones that are already there. It also answers the worker's **kernel** as an NFS server, which is a way to attack it. Nobody's files. |
+| A job key | Containers on that key's machines, with internet access, from any image, also private ones that are already there, unless there is a login for their path that the key doesn't have. It also answers the worker's **kernel** as an NFS server, which is a way to attack it. Nobody's files. |
 | A job's container | The job's folders, with the submitter's rights. The internet, no private addresses. |
-| The worker | The folders of jobs running on it, while they run. |
-| Driftwatch or nginx | Can read **and change** the folders of running jobs, since the data passes through them unencrypted. Job containers, through the agents. |
-| The agent | Job containers, within what `docker-jobs` allows, and the folders of running jobs. Not root on the worker. |
+| The worker | The folders of jobs running on it, while they run. The registry logins of the images that it pulls. |
+| Driftwatch or nginx | Can read **and change** the folders of running jobs, since the data passes through them unencrypted. Job containers, through the agents. Driftwatch also has every registry login. |
+| The agent | Job containers, within what `docker-jobs` allows, and the folders of running jobs. The registry logins of the images that jobs pull from then on. Not root on the worker. |
 
 ## Speed
 
@@ -691,7 +715,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
    `user = image`. **Done** on 2027-01-01.
-3. **Later**, in this order: a restart during a mount (**done** on 2027-01-01), logins for private registries, `Files` for memory and encrypted data. Tailscale waits until it is needed.
+3. **Later**, in this order: a restart during a mount (**done** on 2027-01-01), logins for private registries (**done** on 2027-01-01), `Files` for memory and encrypted data. Tailscale waits until it is needed.
 
 ## Prototype results
 
@@ -1052,6 +1076,25 @@ There were two mistakes, both in Driftwatch:
 
 With a fake Docker, each correction alone still fails: no stream without the first, and a refused mount without the second.
 
+Most of the 33 seconds were the agent waiting for Docker. Since the next step it waits 10 seconds there instead of 30, see below.
+
+### Logins for private registries (phase 3, 2027-01-01)
+
+Virtual machines with a private registry (`registry:3.1.5` behind nginx, which wants a made-up login) and the real Docker (`t15.sh`). One with `userns-remap` and the older image store, one
+without it and with containerd's. One run each, all **[measured]**.
+
+| | Result |
+|---|---|
+| A key with the login, in both image stores | The image is pulled, and the job ends well |
+| A key without it, before and after the image is on the worker | `notAllowed`, before the agent gets the job |
+| An agent or a `docker-jobs` from before | Jobs with a login fail with `machineNotAccepting`, and the login is never sent. Other jobs run |
+| A Driftwatch from before, with the database of the new one | A key with a login is refused, and one without works |
+| A restart during a mount (`t4.sh mount`), with an agent from before and the new one | The job goes on and ends well, 32 s and 13 s after the restart |
+
+With a fake Docker, where its requests can be read: the login is in the header of the pull, and in no other request, table, log, error or answer.
+
+A mistake from before was found on the way: if the database failed just as a job was given to the agent, the job kept its place, never started and never ended. Now it is given back.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -1102,7 +1145,7 @@ Reasons: `badRequest`, `notAllowed`, `machineNotAccepting`, `machineDidNotStart`
 
 ### The agent's routes
 
-`GET` and `PUT /v1/jobs` answer after the agent has asked Docker, or after 30 seconds if Docker says nothing, as while a mount hangs. Driftwatch waits 45 seconds
+`GET` and `PUT /v1/jobs` answer after the agent has asked Docker, or after 10 seconds if Docker says nothing, as while a mount hangs (30 before 2027-01-01). Driftwatch waits 45 seconds
 for them. `PUT` has taken effect before its answer: streams with the new token can come first.
 
 A job's id is 16 to 64 lowercase letters and digits. A failure is `{"reason": …, "message": …}`. The agent and `docker-jobs`
@@ -1110,9 +1153,9 @@ refuse unknown fields in what they are sent, so a new field has to be left out w
 
 | Request | Body, answer |
 |---|---|
-| `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `tests` (it and `docker-jobs` know `test`), `jobs` (each with `id`, `port` and the fields of an event) |
+| `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `tests` (it and `docker-jobs` know `test`), `logins` (they know `login`), `jobs` (each with `id`, `port` and the fields of an event) |
 | `PUT /v1/jobs` | `{"jobs": {"<id>": {"port", "timeout", "data"}}}`: every job that exists on this machine. The agent goes on with these from what Docker has, takes the new `data` for those it runs already, and removes all others. Needed while `holding` is true. Answers like `GET` |
-| `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`, and `test` for the Test button: the image is then the agent's own, and there is one mount at `/files` and no `args`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
+| `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`, and `test` for the Test button: the image is then the agent's own, and there is one mount at `/files` and no `args`. `login` only if the image needs one: `scope` (such as `ghcr.io/example`), `username`, `password`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
 | `GET /v1/jobs/{id}/events` | NDJSON. Each line is the whole state, the first one at once: `phase`, `detail`, `imageId`, `startedAt` (Unix microseconds), `exitCode`, `oomKilled`, `reason`, `message`. In between, `{"type": "ping"}` every 15 s. 410 for a job that the agent doesn't have |
 | `GET /v1/jobs/ping` | 204 at once, to measure the response time |
 | `DELETE /v1/jobs/{id}` | Port dead, containers killed and removed, then the volumes. 204 when all of it is gone, also if there was nothing. 409 while `holding` |
@@ -1130,8 +1173,11 @@ Signed in, as for all of the web UI's API:
 | Request | Body, answer |
 |---|---|
 | `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`, `defaultOpen`, `maxOpen`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
-| `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
+| `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20; `logins`, a list of ids, left out if it is empty). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
+| `GET /api/jobs/logins` | `logins` (each with `id`, `scope`, `createdAt`, `changedAt`, and `keys`: how many may use it), `maxLogins`. Never what is in them |
+| `POST /api/jobs/logins` | `scope`, `username`, `password`. Answers `id` and `scope` as it is stored. 409 if there is one for that path |
+| `PUT`, `DELETE /api/jobs/logins/{id}` | `username` and `password`, for the same path; deletes it, also from every key |
 | `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `turnOff`, `hostData` (it says who logs in), `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`, `tests`: it is new enough for a test), `problem` (why it can't run jobs) |
 | `POST /api/machines/{id}/jobs/test` | Begins a test. 202, or 409 with the reason |
 | `GET /api/machines/{id}/jobs/test` | The last test since Driftwatch started, or `null`: `startedAt`, `running` (something of it is left), `decided`, `lan`, `response` (microseconds), `read` and `write` (bytes each second), `smallRead` and `smallWrite` (files each second), each `null` until it is known, and `failed` with its `part` (`driftwatch`, `machine`, `lan`, `mount`, `read`, `write`, `smallFiles`) and `message` |
@@ -1164,8 +1210,8 @@ On its Unix socket, for the agent only:
 
 | Request | Body, answer |
 |---|---|
-| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `remapped` (Docker shifts ids), `tests` (it knows `test`), `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
-| `POST /images/pull` | `image`. Answers `imageId` and `note` |
+| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `remapped` (Docker shifts ids), `tests` (it knows `test`), `logins` (it knows `login`), `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
+| `POST /images/pull` | `image`, and `login` as above if there is one. Answers `imageId` and `note` |
 | `PUT /jobs/{id}` | As `POST /v1/jobs/{id}`, without `timeout` and `data`, with `imageId`. Makes the volumes, the keeper and the container. 409 if something with the job's names exists |
 | `POST /jobs/{id}/start` | |
 | `GET /jobs/{id}/wait` | Answers when the container has ended |
@@ -1186,7 +1232,8 @@ On its Unix socket, for the agent only:
 | Jobs at once on a machine | 1, the oldest first |
 | Jobs that wait or run | At most 20 for each key, which can be changed, and 200 in total |
 | A control stream without an answer | 45 seconds |
-| The agent's answer about its jobs | 45 seconds: it waits 30 for Docker itself |
+| The agent's answer about its jobs | 45 seconds: it waits 10 for Docker itself, and 30 before 2027-01-01 |
+| Registry logins | At most 50 |
 | Stored logs | The last 1 MiB of each job, 30 days, 100 MiB in total |
 | Ports of an agent | 16, from 20490 |
 | A test | 3 minutes at most, 45 seconds until the first stream arrives |
@@ -1199,6 +1246,4 @@ The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOB
 
 ## Open questions
 
-- **Private images.** Docker's API wants the registry login with each pull, and the agent has none. So far images have to be public or
-  already on the worker. Phase 3: logins in the web UI.
 - **Old images** pile up on the worker.

@@ -12,6 +12,7 @@
 //! - `probe.rs`: the Test button of a machine, a small job by Driftwatch itself.
 //! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
 //! - `limits.rs`: how much a job may use, for each machine and each key.
+//! - `logins.rs`: logins for private registries, and which job gets one.
 //! - `lan.rs`: where agents and submitters reach Driftwatch on the LAN.
 //! - `settings.rs`: which machines accept jobs, and their limits, for the web UI.
 //!
@@ -21,6 +22,7 @@
 pub mod keys;
 pub mod lan;
 pub mod limits;
+pub mod logins;
 pub mod logs;
 pub mod probe;
 mod run;
@@ -97,7 +99,8 @@ impl Default for Times {
             away: Duration::from_secs(120),
             machine_lost: Duration::from_secs(600),
             stream: Duration::from_secs(10),
-            // The agent itself waits this long for `docker-jobs`, and an answer that says so is worth more than none.
+            // Older agents wait for `docker-jobs` as long as `QUICK` themselves, and newer ones 10 seconds. An answer that says so is
+            // worth more than none.
             agent: QUICK + Duration::from_secs(15),
             retry: Duration::from_secs(2),
             idle: Duration::from_secs(30),

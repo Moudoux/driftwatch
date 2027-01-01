@@ -345,6 +345,16 @@ CREATE TABLE IF NOT EXISTS job_logs (
     stored_at   INTEGER NOT NULL,
     text        BLOB
 );
+-- Logins for private registries. scope: a registry and a path, such as
+-- ghcr.io/example. login: user name and password as JSON, which go to the
+-- agent with a job and nowhere else. AUTOINCREMENT: keys have the ids.
+CREATE TABLE IF NOT EXISTS registry_logins (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT NOT NULL UNIQUE,
+    login      TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+);
 "#;
 
 /// Without the reason: it could quote the credentials.

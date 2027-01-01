@@ -4,6 +4,7 @@
 
 mod history;
 mod limits;
+mod logins;
 mod probe;
 mod turn_off;
 mod turn_on;

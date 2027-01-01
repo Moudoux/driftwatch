@@ -140,6 +140,14 @@ pub fn router(app: App) -> Router {
             patch(jobs::keys::update).delete(jobs::keys::revoke),
         )
         .route(
+            "/jobs/logins",
+            get(jobs::logins::list).post(jobs::logins::create),
+        )
+        .route(
+            "/jobs/logins/{id}",
+            put(jobs::logins::replace).delete(jobs::logins::delete),
+        )
+        .route(
             "/jobs/lan",
             get(jobs::settings::lan).put(jobs::settings::set_lan),
         )

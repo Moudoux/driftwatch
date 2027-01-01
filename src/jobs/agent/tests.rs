@@ -37,6 +37,7 @@ pub async fn routes(docker: &FakeDocker, quick: Duration) -> (Router, Vec<std::n
     let times = Times {
         stall: Duration::from_secs(30),
         retry: Duration::from_millis(20),
+        answer: quick,
     };
     let (jobs, at) = build(docker, None, times, quick).await;
     (router(jobs), at)
@@ -47,6 +48,7 @@ async fn agent_since(docker: &FakeDocker, booted_at: Option<i64>) -> Agent {
     let times = Times {
         stall: Duration::from_millis(600),
         retry: Duration::from_millis(20),
+        answer: Duration::from_secs(1),
     };
     let (jobs, at) = build(docker, booted_at, times, QUICK).await;
     let socket = docker
@@ -255,6 +257,7 @@ async fn an_agent_outside_the_user_namespace_says_so() {
     let times = Times {
         stall: LONG,
         retry: LONG,
+        answer: LONG,
     };
     let jobs = Jobs::new(
         settings,
@@ -611,4 +614,56 @@ async fn a_test_pulls_nothing() {
     assert_eq!(request["Cmd"], json!(["job-test"]));
     agent.delete(ID).await.unwrap();
     assert!(is_gone(&docker));
+}
+
+/// While a mount hangs, Docker says nothing. The control server waits for this answer before it goes on with a job.
+#[tokio::test]
+async fn it_answers_soon_while_docker_says_nothing() {
+    let (docker, agent) = ready().await;
+    docker.with(|w| w.mount_hangs = true);
+    agent.post(ID, &job()).await.unwrap();
+    let keeper = format!("/containers/{}-keeper/start", name());
+    eventually("no mount", async || !docker.bodies(&keeper).is_empty()).await;
+    let start = Instant::now();
+    let worker = agent.worker().await;
+    assert!(start.elapsed() < LONG / 2, "{:?}", start.elapsed());
+    assert!(!worker.ready && worker.problem.unwrap().contains("in time"));
+    assert_eq!(worker.jobs.len(), 1);
+    docker.with(|w| w.mount_hangs = false);
+}
+
+#[tokio::test]
+async fn a_login_is_for_the_pull_only() {
+    let (docker, agent) = ready().await;
+    assert!(agent.worker().await.logins);
+    let login = |scope: &str| json!({"scope": scope, "username": "made-up-user", "password": "made-up-password"});
+    let mut job = job();
+    for (scope, field) in [
+        ("ghcr.io/other", None),
+        ("ghcr.io/example", Some("identitytoken")),
+    ] {
+        job["login"] = login(scope);
+        if let Some(field) = field {
+            job["login"][field] = json!("made-up-password");
+        }
+        let refused = agent.post(ID, &job).await.unwrap_err();
+        assert!(refused.is(StatusCode::BAD_REQUEST));
+        assert!(!refused.message.contains("made-up"), "{refused}");
+    }
+    job["login"] = login("ghcr.io/example");
+    agent.post(ID, &job).await.unwrap();
+    agent.events(ID).await.until(Phase::Running).await;
+    docker.with(|w| {
+        assert_eq!(w.logins.len(), 1);
+        let sent = crate::jobs::registry::tests::read(w.logins[0].as_deref().unwrap());
+        assert_eq!(sent["password"], "made-up-password");
+        // Nothing else that Docker was asked for has it.
+        assert!(!format!("{:?}", w.changes).contains("made-up"));
+    });
+    agent.delete(ID).await.unwrap();
+
+    // One without a login reads as it always did for an older agent.
+    job.as_object_mut().unwrap().remove("login");
+    let start: StartJob = serde_json::from_value(job).unwrap();
+    assert!(serde_json::to_value(&start).unwrap().get("login").is_none());
 }

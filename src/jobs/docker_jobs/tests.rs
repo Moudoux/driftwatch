@@ -21,18 +21,21 @@ pub fn serve(docker: &FakeDocker) -> Client {
     let listener = UnixListener::bind(&listen).unwrap();
     let docker = docker.clone();
     let older = move |answer: Response| {
-        let older = docker.with(|w| w.before_tests);
+        let left_out = docker.with(|w| {
+            let older = [(w.before_tests, "tests"), (w.before_logins, "logins")];
+            older.map(|(is, field)| is.then(|| format!(r#""{field}":true,"#)))
+        });
         async move {
             let (head, body) = answer.into_parts();
             let body = body.collect().await.unwrap().to_bytes();
-            let text = String::from_utf8_lossy(&body);
-            match older {
-                true => Response::from_parts(
-                    head,
-                    axum::body::Body::from(text.replace(r#""tests":true,"#, "")),
-                ),
-                false => Response::from_parts(head, axum::body::Body::from(body)),
+            if left_out.iter().all(Option::is_none) {
+                return Response::from_parts(head, axum::body::Body::from(body));
             }
+            let mut text = String::from_utf8_lossy(&body).into_owned();
+            for field in left_out.iter().flatten() {
+                text = text.replace(field, "");
+            }
+            Response::from_parts(head, axum::body::Body::from(text))
         }
     };
     let routes = router(server).layer(axum::middleware::map_response(older));
@@ -457,8 +460,13 @@ async fn a_container_that_does_not_start_says_so() {
 }
 
 async fn pull(jobs: &Client, image: &str) -> Result<Pulled, Refused> {
+    pull_as(jobs, image, None).await
+}
+
+async fn pull_as(jobs: &Client, image: &str, login: Option<Login>) -> Result<Pulled, Refused> {
     let body = Pull {
         image: image.into(),
+        login,
     };
     jobs.json(Method::POST, "/images/pull", Some(&body), Some(QUICK))
         .await
@@ -502,6 +510,69 @@ async fn pulls() {
         assert_eq!(refused.reason, Some(Reason::BadRequest), "{bad}");
     }
     assert_eq!(pulls().len(), 3);
+}
+
+#[tokio::test]
+async fn pulls_with_a_login() {
+    let docker = FakeDocker::start();
+    let jobs = serve(&docker);
+    docker.with(|w| w.private = true);
+    let login = |scope| Some(registry::tests::login(scope));
+    let refused = pull(&jobs, "ghcr.io/a/b").await.unwrap_err();
+    assert!(refused.message.contains("denied"), "Docker's own words");
+    let pulled = pull_as(&jobs, "ghcr.io/a/b", login("ghcr.io/a")).await;
+    assert_eq!(pulled.unwrap().note, None);
+    docker.with(|w| {
+        assert_eq!(w.logins[0], None);
+        assert_eq!(
+            registry::tests::read(w.logins[1].as_deref().unwrap()),
+            json!({"username": "made-up-user", "password": "made-up-password", "serveraddress": "ghcr.io"})
+        );
+    });
+
+    // It never gets to Docker with an image that it isn't for.
+    for image in ["ghcr.io/ab/c", "a/b", "example.com/a/b"] {
+        let refused = pull_as(&jobs, image, login("ghcr.io/a")).await.unwrap_err();
+        assert_eq!(refused.reason, Some(Reason::BadRequest), "{image}");
+    }
+    assert_eq!(docker.with(|w| w.logins.len()), 2);
+
+    // A wrong one, which Docker quotes here.
+    let mut wrong = registry::tests::login("ghcr.io/a");
+    wrong.password = Secret("hunter2".into());
+    let refused = pull_as(&jobs, "ghcr.io/a/c", Some(wrong.clone())).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.reason, Some(Reason::ImageNotFound));
+    assert!(refused.message.contains("didn't take the login"));
+    // The image that is there still does.
+    let note = pull_as(&jobs, "ghcr.io/a/b", Some(wrong)).await.unwrap();
+    let note = note.note.unwrap();
+    assert!(note.starts_with("using the image that is already here: the registry"));
+    docker.with(|w| w.private = false);
+    for (docker_says, reason, we_say) in [
+        (
+            "no matching manifest for linux/amd64 hunter2",
+            Reason::ImageArchitecture,
+            "architecture",
+        ),
+        (
+            "unauthorized: hunter2",
+            Reason::ImageNotFound,
+            "didn't take the login",
+        ),
+        (
+            "dial tcp: hunter2",
+            Reason::ImageNotFound,
+            "Docker's own log",
+        ),
+    ] {
+        docker.with(|w| w.pull = Err(docker_says));
+        let refused = pull_as(&jobs, "ghcr.io/a/c", login("ghcr.io/a")).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.reason, Some(reason));
+        assert!(refused.message.contains(we_say), "{refused}");
+        assert!(!refused.message.contains("hunter2"), "{refused}");
+    }
 }
 
 #[tokio::test]

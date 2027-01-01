@@ -26,8 +26,9 @@ use tokio::time::Instant;
 use super::dial::{Dial, Target};
 use super::docker_jobs::{Container, Overview, Pull, Pulled, Synced, read_body};
 use super::ports::{Live, Ports};
+use super::registry::Login;
 use super::unix::{Client, QUICK, Refused};
-use super::{Failure, Job, JobId, Mount, PortRange};
+use super::{Failure, Job, JobId, Mount, PortRange, full_reference};
 use crate::docker::now_micros;
 
 /// Making the volumes and containers: `docker-jobs` has shorter limits for each of its steps.
@@ -48,6 +49,8 @@ struct Times {
     stall: Duration,
     /// Before something that failed is tried again.
     retry: Duration,
+    /// For what `docker-jobs` says about the machine: while a mount hangs, it says nothing, and the control server waits.
+    answer: Duration,
 }
 
 // ---- bodies ----
@@ -83,6 +86,9 @@ pub struct StartJob {
     /// See [`Job::test`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub test: bool,
+    /// For the pull only: nothing that makes a container gets it. Only for agents that know it (`Worker::logins`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<Login>,
 }
 
 /// A job that exists, in `PUT /v1/jobs`.
@@ -119,6 +125,9 @@ pub struct Worker {
     /// It and its `docker-jobs` can run a test.
     #[serde(default)]
     pub tests: bool,
+    /// Both know `StartJob::login`.
+    #[serde(default)]
+    pub logins: bool,
     pub jobs: Vec<Listed>,
 }
 
@@ -289,6 +298,7 @@ pub fn routes(settings: Settings) -> Router {
     let times = Times {
         stall: Duration::from_secs(60),
         retry: Duration::from_secs(2),
+        answer: Duration::from_secs(10),
     };
     let jobs = Arc::new(Jobs::new(settings, Ids::read(), times));
     tokio::spawn(Arc::clone(&jobs).listen());
@@ -445,7 +455,10 @@ impl Jobs {
     }
 
     async fn overview(&self) -> Worker {
-        let docker = self.docker.get::<Overview>("/jobs").await;
+        let docker = self
+            .docker
+            .get_within::<Overview>("/jobs", self.times.answer)
+            .await;
         let deaf = self.deaf.lock().unwrap().clone();
         let problem = deaf
             .or_else(|| self.ids.clone().err())
@@ -472,9 +485,9 @@ impl Jobs {
             })
             .collect();
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
-        let (arch, cpus, memory_mb, tests) = docker.map_or_else(
+        let (arch, cpus, memory_mb, tests, logins) = docker.map_or_else(
             |_| Default::default(),
-            |d| (d.arch, d.cpus, d.memory_mb, d.tests),
+            |d| (d.arch, d.cpus, d.memory_mb, d.tests, d.logins),
         );
         Worker {
             ready: problem.is_none(),
@@ -486,6 +499,7 @@ impl Jobs {
             cpus,
             memory_mb,
             tests,
+            logins,
             jobs,
         }
     }
@@ -493,7 +507,7 @@ impl Jobs {
     fn start(self: &Arc<Self>, id: JobId, job: StartJob) -> Result<(), Problem> {
         check_timeout(job.timeout)?;
         let streams = Arc::new(Dial::new(id.clone(), &job.data)?);
-        let (timeout, port) = (Duration::from_secs(job.timeout), job.port);
+        let (timeout, port, login) = (Duration::from_secs(job.timeout), job.port, job.login);
         let job = Job {
             image: job.image,
             // Known after the pull.
@@ -512,6 +526,12 @@ impl Jobs {
             test: job.test,
         };
         job.check(self.range)?;
+        if let Some(login) = &login {
+            if job.test {
+                return Err(Failure::bad("a test pulls nothing, so it has no login").into());
+            }
+            login.check(&full_reference(&job.image)?)?;
+        }
         let deaf = self.deaf.lock().unwrap().clone();
         let ids = match deaf {
             Some(problem) => Err(problem),
@@ -538,7 +558,12 @@ impl Jobs {
             return Err(conflict(format!("another job has port {port}")));
         }
         tracing::info!("job {id}: starting {}", job.image);
-        self.add(&mut state, id, port, live, Some((job, streams)), timeout);
+        let new = New {
+            job,
+            login,
+            streams,
+        };
+        self.add(&mut state, id, port, live, Some(new), timeout);
         Ok(())
     }
 
@@ -646,7 +671,7 @@ impl Jobs {
         id: JobId,
         port: u16,
         live: Arc<Live>,
-        job: Option<(Job, Arc<Dial>)>,
+        job: Option<New>,
         timeout: Duration,
     ) {
         let status = watch::Sender::new(Status {
@@ -678,6 +703,13 @@ impl Jobs {
     }
 }
 
+/// A job that Docker has nothing of yet.
+struct New {
+    job: Job,
+    login: Option<Login>,
+    streams: Arc<Dial>,
+}
+
 /// The task of one job.
 struct Run {
     jobs: Shared,
@@ -689,9 +721,9 @@ struct Run {
 }
 
 impl Run {
-    async fn run(self, job: Option<(Job, Arc<Dial>)>) {
+    async fn run(self, job: Option<New>) {
         let ended = match job {
-            Some((job, streams)) => self.begin(job, &streams).await,
+            Some(new) => self.begin(new).await,
             None => self.resume().await,
         };
         let failure = match ended {
@@ -731,7 +763,12 @@ impl Run {
         tokio::time::sleep(self.jobs.times.retry).await;
     }
 
-    async fn begin(&self, mut job: Job, streams: &Dial) -> Result<(), Failure> {
+    async fn begin(&self, new: New) -> Result<(), Failure> {
+        let New {
+            mut job,
+            login,
+            streams,
+        } = new;
         let docker = &self.jobs.docker;
         if !job.mounts.is_empty() {
             streams.check().await?;
@@ -740,8 +777,10 @@ impl Run {
             self.set(|s| s.detail = Some("mounting the files".into()));
         } else {
             self.set(|s| s.detail = Some("pulling the image".into()));
+            // Gone with the end of the pull.
             let pull = Pull {
                 image: job.image.clone(),
+                login,
             };
             let pulled: Pulled = docker
                 .json(Method::POST, "/images/pull", Some(&pull), None)

@@ -25,7 +25,8 @@ use super::probe::Part;
 use super::turn_off;
 use super::turn_on::{self, Why};
 use super::{
-    Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, probe, until,
+    Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logins, logs, mounts, probe,
+    until,
 };
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
@@ -36,6 +37,7 @@ use crate::http;
 use crate::jobs::JobId;
 use crate::jobs::agent::{KnownJob, KnownJobs, Phase, StartJob, Status, Worker};
 use crate::jobs::dial::Target as Data;
+use crate::jobs::registry::Login;
 use crate::jobs::unix::Refused;
 
 /// For what the agent answers from memory. What it asks Docker about first has `Times::agent`.
@@ -46,6 +48,9 @@ const REMOVE: Duration = Duration::from_secs(310);
 /// For people: the agent refuses a test that it doesn't know only after it was sent, and without these words.
 pub const TOO_OLD: &str =
     "its agent or docker-jobs is too old for a test. Update both to this version";
+
+/// The same for a login. An agent that doesn't know it is never sent one.
+const NO_LOGINS: &str = "this image needs a login, and the machine's agent or docker-jobs is too old for that. Update both to this version";
 
 /// Starts the task of a machine, or wakes it.
 pub fn ensure(app: &App, machine: &str) {
@@ -141,6 +146,13 @@ enum Turn {
     /// Until something happens, or this time is over.
     Idle(Option<Duration>),
     Waits(Why),
+}
+
+/// What a job gets at its start, besides what it asked for.
+struct Share {
+    limits: limits::Limits,
+    login: Option<Login>,
+    port: u16,
 }
 
 /// How a job's stay with its agent ended.
@@ -373,22 +385,50 @@ impl Link {
             Err(outcome) => return self.over_before_it_began(live, outcome),
         };
 
+        match self.share(live, worker) {
+            Ok(Ok(share)) => self.give(live, worker, &way, env, share).await,
+            Ok(Err(outcome)) => self.over_before_it_began(live, outcome),
+            Err(e) => self.not_given(live, e),
+        }
+    }
+
+    /// What the job gets, as its key and machine are now, or why it may not run. An error is nothing of the job's.
+    fn share(&self, live: &Live, worker: &Worker) -> Result<Result<Share, Outcome>> {
+        let no = |reason, why: &str| Ok(Err(Outcome::failed(State::Failed, reason, why)));
         // Only revoking a key deletes it while it has jobs.
         let key = self.app.db.job_key(live.key_id)?;
         let Some(key) = key.and_then(|k| Permissions::read(&k.permissions)) else {
-            let gone = "the key was revoked, or can't be read";
-            let gone = Outcome::failed(State::Failed, Reason::KeyRevoked, gone);
-            return self.over_before_it_began(live, gone);
+            return no(Reason::KeyRevoked, "the key was revoked, or can't be read");
         };
+        // The key may have lost it since, or the image may need one now.
+        let login = match logins::for_job(&self.app.db, &key, &live.spec.image)? {
+            Ok(login) => login,
+            Err(refused) => return no(refused.reason, &refused.message),
+        };
+        if login.is_some() && !worker.logins {
+            // It doesn't wait: the jobs after it can run.
+            return no(Reason::MachineNotAccepting, NO_LOGINS);
+        }
         let machine = self.app.db.job_machine(&self.machine)?;
-        let limits = machine.limits.and(key.limits);
+        let port = self
+            .port(worker)?
+            .context("every port of the agent is in use")?;
+        Ok(Ok(Share {
+            limits: machine.limits.and(key.limits),
+            login,
+            port,
+        }))
+    }
 
-        let Some(port) = self.port(worker)? else {
-            live.change(|v| v.ask = None);
-            self.give_back(live);
-            return Err(anyhow!("every port of the agent is in use"));
-        };
-        self.give(live, worker, &way, env, limits, port).await
+    /// Something of Driftwatch's failed before the agent was told. A job waits again, and a test never waits.
+    fn not_given(&self, live: &Arc<Live>, e: anyhow::Error) -> Result<()> {
+        if live.test.is_some() {
+            let failed = Outcome::failed(State::Failed, Reason::Internal, format!("{e:#}"));
+            return self.over_before_it_began(live, failed);
+        }
+        live.change(|v| v.ask = None);
+        self.give_back(live);
+        Err(e)
     }
 
     /// The agent gets it now.
@@ -398,25 +438,31 @@ impl Link {
         worker: &Worker,
         way: &lan::Way,
         env: BTreeMap<String, Secret>,
-        limits: limits::Limits,
-        port: u16,
+        share: Share,
     ) -> Result<()> {
+        let Share {
+            limits,
+            login,
+            port,
+        } = share;
         let (cpus, memory_mb, got) = limits::at_start(&live.spec, limits, worker);
         let export_path = format!("/{}", random_token());
-        if let Some(test) = &live.test {
-            test.serve(worker.id_shift, &export_path)?;
+        if let Some(test) = &live.test
+            && let Err(e) = test.serve(worker.id_shift, &export_path)
+        {
+            return self.not_given(live, e.into());
         }
         let token = random_token();
         let agent_hash = hash(&token);
-        self.app.db.give_job(
-            &live.id,
-            &Given {
-                port,
-                export_path: &export_path,
-                agent_hash: &agent_hash,
-                got,
-            },
-        )?;
+        let given = Given {
+            port,
+            export_path: &export_path,
+            agent_hash: &agent_hash,
+            got,
+        };
+        if let Err(e) = self.app.db.give_job(&live.id, &given) {
+            return self.not_given(live, e);
+        }
         {
             let mut seat = live.seat.lock().unwrap();
             seat.given = Some((port, export_path.clone()));
@@ -448,6 +494,7 @@ impl Link {
             export_path: Secret(export_path),
             data: data(way, token),
             test: live.test.is_some(),
+            login,
         };
         self.carry_on(live, Some(job)).await
     }
@@ -460,8 +507,12 @@ impl Link {
         self.waiting(&Why::new(probe::BUSY));
         let done = match self.before_test(live).await {
             Ok((worker, way, port)) => {
-                let (env, limits) = (BTreeMap::new(), limits::Limits::default());
-                self.give(live, &worker, &way, env, limits, port).await
+                let share = Share {
+                    limits: limits::Limits::default(),
+                    login: None,
+                    port,
+                };
+                self.give(live, &worker, &way, BTreeMap::new(), share).await
             }
             Err((part, why)) => {
                 if let Some(test) = &live.test {

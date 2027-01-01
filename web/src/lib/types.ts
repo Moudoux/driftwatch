@@ -389,6 +389,24 @@ export interface JobPermissions {
   limits?: JobLimits;
   /** How many of its jobs may wait or run. Not there if it is the default. */
   maxOpen?: number;
+  /** Ids of the registry logins that its jobs may use. Not there if there are none. */
+  logins?: number[];
+}
+
+/** A login for private images, without what is in it. */
+export interface RegistryLogin {
+  id: number;
+  /** A registry and a path, such as ghcr.io/example. */
+  scope: string;
+  createdAt: number;
+  changedAt: number;
+  /** How many keys may use it. */
+  keys: number;
+}
+
+export interface RegistryLogins {
+  logins: RegistryLogin[];
+  maxLogins: number;
 }
 
 export interface JobKey {

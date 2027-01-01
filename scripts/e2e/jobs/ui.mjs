@@ -7,6 +7,7 @@
 //   state `stops`: what the web UI says while the machine is turned off after its jobs, together with `power.sh after`.
 //   state `takeover`: somebody shuts the machine down before Driftwatch does. Within 10 minutes after `power.sh off`, when nothing switches the VM.
 //   states `test`, `broken` and `untested`: the Test button, after `ui.sh empty`, `ui.sh broken` and `ui.sh untested`.
+//   state `logins`: logins for private registries and the keys that have them, after `ui.sh empty`.
 //   state `containers`: the log viewer with containers, right after `ui.sh containers`.
 // Chrome has to run already, with this debugging port, 9377 or CHROME_PORT without it (see README.md). A sandboxed node may not get the variable. It never prints a key.
 import fs from "node:fs";
@@ -515,6 +516,119 @@ async function testButton() {
   check("nor counts for a key", (await api("/jobs/keys")).keys.every((k) => k.jobs === 0));
   await open("/jobs");
   await until("the Jobs page knows nothing of them", "text().includes('No jobs yet')");
+}
+
+async function loginsPage() {
+  const SCOPE = "ghcr.io/made-up";
+  const [USER, TOKEN, NEXT] = ["some-user", "a made-up token", "another made-up token"];
+  const list = async () => (await api("/jobs/logins")).logins;
+  const keys = async () => (await api("/jobs/keys")).keys;
+  const box = "top_().querySelector('input[type=checkbox]')";
+  // Everything that the browser was ever sent, as far as the page can say, and what it shows.
+  const nowhere = async (what) => {
+    const all = JSON.stringify([await api("/jobs/logins"), await api("/jobs/keys")]) + (await js("document.documentElement.innerHTML"));
+    check(`${what}: neither the token nor the user name is on the page or in an answer`, ![USER, TOKEN, NEXT].some((t) => all.includes(t)));
+  };
+  const section = () => js("[...document.querySelectorAll('section')].find((s) => s.innerText.startsWith('Registry logins')).scrollIntoView()");
+
+  await open("/admin/jobs");
+  await until("the section is there", "text().includes('No logins yet')");
+  await click("New key", "button");
+  await until("a new key opens", "!!document.querySelector('[role=dialog]')");
+  check("without a login, a key has nothing to choose", !(await shows("Registry logins")));
+  await key("Escape", 27);
+  await section();
+  await looks("logins-empty");
+
+  await click("Add login", "button");
+  await until("the dialog opens", "!!document.querySelector('[role=dialog]')");
+  check("it can't be saved while it is empty", await js("find('Add login', 'button').disabled"));
+  await looks("login-new");
+  await fill("Registry and path", "ghcr.io");
+  await fill("User name", USER);
+  await fill("Token", TOKEN);
+  check("the token isn't readable", await js("top_().querySelectorAll('input[type=password]').length === 1"));
+  await click("Add login", "button");
+  await until("a registry without a path is refused", "text().includes('give the registry and a path')");
+  check("and nothing was stored", (await list()).length === 0);
+  await shot("login-refused");
+  await mouse(5, 5);
+  check("a click beside it keeps what was typed", await isOpen());
+  await fill("Registry and path", "ghcr.io/Made-Up/");
+  await key("Enter", 13);
+  await until("it is saved", "!document.querySelector('[role=dialog]') && text().includes('No key may use it')");
+  const [login] = await list();
+  check(`as it counts: ${login.scope}`, login.scope === SCOPE && !!(await js(`!!${row(SCOPE)}`)));
+  await nowhere("added");
+
+  await click("Add login", "button");
+  await fill("Registry and path", SCOPE);
+  await fill("User name", USER);
+  await fill("Token", TOKEN);
+  await click("Add login", "button");
+  await until("a second one for the same path is refused", "text().includes('already; replace that one')");
+  await click("Cancel", "button");
+  check("Cancel closes it", !(await isOpen()) && (await list()).length === 1);
+
+  // ---- a key with it ----
+
+  await click("New key", "button");
+  await until("there is something to choose now", "text().includes('Registry logins')");
+  check("nothing is chosen by itself", !(await js(`${box}.checked`)));
+  await fill("Name", "With a login");
+  await click(SCOPE, "label span");
+  check("a click on the path chooses it", await js(`${box}.checked`));
+  await looks("key-with-login");
+  await click("Create key", "button");
+  await until("the key is made", "text().includes('Your new key')");
+  await click("Done", "button");
+  const made = async () => (await keys()).find((k) => k.name === "With a login");
+  check("it has the login", JSON.stringify((await made()).permissions.logins) === `[${login.id}]`);
+  await until("the key says so", `${row("With a login")}.innerText.includes('Private images from ${SCOPE}')`);
+  await until("and the login", `${row(SCOPE)}.innerText.includes('1 key may use it')`);
+  check("other keys don't", (await keys()).filter((k) => k.permissions.logins).length === 1);
+  await section();
+  await looks("logins");
+
+  await menu("With a login", "Edit");
+  check("it is ticked in the dialog, which says what waiting jobs need", (await js(`${box}.checked`)) && (await shows("those that still wait need the registry login")));
+  await click(SCOPE, "label span");
+  await click("Save changes", "button");
+  await until("it is taken away", `!${row("With a login")}.innerText.includes('Private images')`);
+  check("also on the server", !(await made()).permissions.logins && (await list())[0].keys === 0);
+  await menu("With a login", "Edit");
+  await click(SCOPE, "label span");
+  await click("Save changes", "button");
+  await until("and given back", `${row("With a login")}.innerText.includes('Private images from ${SCOPE}')`);
+
+  // ---- replace and delete ----
+
+  await sleep(1100); // the times are in seconds
+  await menu(SCOPE, "Replace");
+  check("nothing of the old one is there", await js("[...top_().querySelectorAll('input')].every((i) => i.value === '')"));
+  check("and its path can't be changed", !(await shows("Registry and path")));
+  await fill("User name", USER);
+  await fill("Token", NEXT);
+  await shot("login-replace");
+  await click("Replace login", "button");
+  await until("it is replaced", `${row(SCOPE)}.innerText.includes('Replaced')`);
+  check("its key keeps it", (await list())[0].id === login.id && (await list())[0].keys === 1);
+  await nowhere("replaced");
+
+  await menu(SCOPE, "Delete");
+  check("it says what that opens", (await shows("1 key will lose it")) && (await shows("every key can run those that are still on its machines")));
+  await looks("login-delete");
+  await click("Cancel", "button");
+  check("Cancel keeps it", !(await isOpen()) && (await list()).length === 1);
+  await menu(SCOPE, "Delete");
+  await click("Delete login", "button");
+  await until("it is gone", "!document.querySelector('[role=dialog]') && text().includes('No logins yet')");
+  check("also from its key", !(await made()).permissions.logins && !(await js(`${row("With a login")}.innerText.includes('Private images')`)));
+}
+
+if (state === "logins") {
+  await loginsPage();
+  await done();
 }
 
 if (["test", "broken", "untested"].includes(state)) {

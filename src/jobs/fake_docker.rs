@@ -52,6 +52,10 @@ pub struct World {
     pub keeper_ends: Option<i64>,
     /// The job's own log: milliseconds after its start, and the line.
     pub log: Vec<(u32, &'static str)>,
+    /// The header with the login of each pull.
+    pub logins: Vec<Option<String>>,
+    /// A pull without the login of `registry::tests::login` fails. As bad as it gets, Docker's answer then quotes the login.
+    pub private: bool,
     /// Nothing is pulled while this is set.
     pub pull_waits: bool,
     /// Starting the job's container fails, with this message.
@@ -68,6 +72,8 @@ pub struct World {
     mounting: bool,
     /// `docker-jobs` is from before tests of a machine.
     pub before_tests: bool,
+    /// And from before logins for registries.
+    pub before_logins: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +116,8 @@ impl FakeDocker {
             keeper_says: "ready",
             keeper_ends: Some(0),
             log: vec![],
+            logins: vec![],
+            private: false,
             pull_waits: false,
             start_fails: None,
             logs_read: vec![],
@@ -118,6 +126,7 @@ impl FakeDocker {
             mounted: false,
             mounting: false,
             before_tests: false,
+            before_logins: false,
         };
         let fake = Self {
             world: Arc::new(Mutex::new(world)),
@@ -214,6 +223,14 @@ fn job_log(
     }
 }
 
+fn is_right(login: Option<&str>) -> bool {
+    let right = super::registry::tests::login("");
+    login.is_some_and(|l| {
+        let l = super::registry::tests::read(l);
+        l["username"] == right.username.0 && l["password"] == right.password.0
+    })
+}
+
 fn rfc3339(seconds: i64) -> String {
     let time = time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
     let format = &time::format_description::well_known::Rfc3339;
@@ -280,6 +297,11 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
     }
 
     let mut w = world.lock().unwrap();
+    if path == "/images/create" {
+        let login = head.headers.get(super::registry::HEADER);
+        w.logins
+            .push(login.map(|l| l.to_str().unwrap().to_string()));
+    }
     let gone = || no(StatusCode::NOT_FOUND, "No such thing");
     match (head.method.as_str(), &parts[..]) {
         ("GET", ["info"]) => {
@@ -399,6 +421,14 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             }
         }
         ("POST", ["images", "create"]) => match w.pull {
+            _ if w.private && !is_right(w.logins.last().and_then(Option::as_deref)) => {
+                let quotes = format!("denied: {:?}", w.logins.last());
+                format!(
+                    "{}\n",
+                    json!({"errorDetail": {"message": quotes}, "error": quotes})
+                )
+                .into_response()
+            }
             Ok(arch) => {
                 w.images.insert(query["fromImage"].clone(), arch);
                 w.images.insert(image_id('a'), arch);

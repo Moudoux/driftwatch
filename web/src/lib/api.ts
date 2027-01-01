@@ -24,6 +24,7 @@ import type {
   PowerAction,
   PowerSettings,
   PowerState,
+  RegistryLogins,
   RuleSpec,
   SentNotification,
   SsoInfo,
@@ -155,6 +156,11 @@ export const api = {
   updateJobKey: (id: number, k: { name: string; permissions: JobPermissions }) =>
     patch<{ ok: true }>(`/jobs/keys/${id}`, k),
   revokeJobKey: (id: number) => del<{ ok: true }>(`/jobs/keys/${id}`),
+  registryLogins: () => get<RegistryLogins>("/jobs/logins"),
+  addRegistryLogin: (l: { scope: string; username: string; password: string }) =>
+    post<{ id: number; scope: string }>("/jobs/logins", l),
+  replaceRegistryLogin: (id: number, l: { username: string; password: string }) => put<{ ok: true }>(`/jobs/logins/${id}`, l),
+  deleteRegistryLogin: (id: number) => del<{ ok: true }>(`/jobs/logins/${id}`),
   /** Asks the agent now. */
   machineJobs: (id: string) => get<MachineJobs>(`/machines/${encodeURIComponent(id)}/jobs`),
   /** Changes only what is given. */

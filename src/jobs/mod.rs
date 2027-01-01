@@ -1,5 +1,5 @@
 //! Running jobs on this machine: the agent's side (`agent.rs`, `ports.rs`, `dial.rs`), the process with Docker's socket
-//! (`docker_jobs.rs`), the small container next to each job (`keeper.rs`), and what a test of the machine runs instead of a job
+//! (`docker_jobs.rs`), logins for private images (`registry.rs`), the small container next to each job (`keeper.rs`), and what a test of the machine runs instead of a job
 //! (`tester.rs`). See docs/JOBS.md.
 
 pub mod agent;
@@ -9,6 +9,7 @@ pub mod docker_jobs;
 pub mod fake_docker;
 pub mod keeper;
 pub mod ports;
+pub mod registry;
 pub mod tester;
 pub mod unix;
 

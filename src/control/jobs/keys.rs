@@ -41,6 +41,9 @@ pub struct Permissions {
     /// How many of its jobs may wait or run.
     #[serde(default = "default_open", skip_serializing_if = "is_default_open")]
     pub max_open: usize,
+    /// Ids of `registry_logins`: its jobs may use the images that these are for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub logins: Vec<i64>,
 }
 
 fn default_open() -> usize {
@@ -63,6 +66,7 @@ impl Permissions {
             machines: Some(vec![]),
             limits: Limits::default(),
             max_open: 0,
+            logins: vec![],
         })
     }
 
@@ -78,6 +82,18 @@ impl Permissions {
             return Err(ApiError::bad_request(format!(
                 "a key can have between 1 and {MAX_OPEN} open jobs"
             )));
+        }
+        self.logins.sort_unstable();
+        self.logins.dedup();
+        if !self.logins.is_empty() {
+            let there = app.db.registry_logins()?;
+            if !self
+                .logins
+                .iter()
+                .all(|id| there.iter().any(|l| l.id == *id))
+            {
+                return Err(ApiError::bad_request("unknown registry login"));
+            }
         }
         let Some(list) = &mut self.machines else {
             return Ok(self);

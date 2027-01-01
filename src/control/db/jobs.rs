@@ -32,6 +32,24 @@ pub struct JobKeyRow {
     pub last_used_at: Option<i64>,
 }
 
+/// A login for a registry. Not `Debug`, so it can't end up in a log.
+pub struct LoginRow {
+    pub id: i64,
+    /// Such as `ghcr.io/example`.
+    pub scope: String,
+    /// `jobs::logins::Stored` as JSON.
+    pub login: String,
+    pub created_at: i64,
+    pub changed_at: i64,
+}
+
+/// Why a login can't be added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoLogin {
+    Exists,
+    Full,
+}
+
 #[derive(Debug, Clone)]
 pub struct JobRow {
     pub id: JobId,
@@ -293,6 +311,132 @@ impl Db {
             .conn()
             .execute("DELETE FROM job_keys WHERE id = ?1", [id])?
             > 0)
+    }
+
+    /// Every table but that of the logins, as text.
+    #[cfg(test)]
+    pub fn all_but_logins(&self) -> String {
+        let c = self.conn();
+        let tables =
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'registry_logins'";
+        let mut q = c.prepare(tables).unwrap();
+        let tables = q.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        let mut all = String::new();
+        for table in tables {
+            let table = table.unwrap();
+            let mut q = c.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+            let columns = q.column_count();
+            let mut rows = q.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                all.push_str(&table);
+                for column in 0..columns {
+                    use rusqlite::types::ValueRef::{Blob, Text};
+                    match row.get_ref(column).unwrap() {
+                        Text(t) | Blob(t) => all.push_str(&String::from_utf8_lossy(t)),
+                        other => all.push_str(&format!("{other:?}")),
+                    }
+                    all.push(' ');
+                }
+            }
+        }
+        all
+    }
+
+    #[cfg(test)]
+    pub fn execute(&self, sql: &str) {
+        self.conn().execute_batch(sql).unwrap();
+    }
+
+    // ---- logins for registries ----
+
+    pub fn registry_logins(&self) -> Result<Vec<LoginRow>> {
+        let c = self.conn();
+        let mut q = c.prepare(
+            "SELECT id, scope, login, created_at, changed_at FROM registry_logins ORDER BY scope",
+        )?;
+        let rows = q.query_map([], |r| {
+            Ok(LoginRow {
+                id: r.get(0)?,
+                scope: r.get(1)?,
+                login: r.get(2)?,
+                created_at: r.get(3)?,
+                changed_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn insert_registry_login(
+        &self,
+        scope: &str,
+        login: &str,
+        max: i64,
+    ) -> Result<Result<i64, NoLogin>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let (all, same): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COUNT(CASE WHEN scope = ?1 THEN 1 END) FROM registry_logins",
+            [scope],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if same > 0 {
+            return Ok(Err(NoLogin::Exists));
+        }
+        if all >= max {
+            return Ok(Err(NoLogin::Full));
+        }
+        tx.execute(
+            "INSERT INTO registry_logins (scope, login, created_at, changed_at) VALUES (?1, ?2, ?3, ?3)",
+            params![scope, login, now()],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Ok(id))
+    }
+
+    pub fn replace_registry_login(&self, id: i64, login: &str) -> Result<bool> {
+        Ok(self.conn().execute(
+            "UPDATE registry_logins SET login = ?2, changed_at = ?3 WHERE id = ?1",
+            params![id, login, now()],
+        )? > 0)
+    }
+
+    /// Also takes it from every key. What a later version has written there stays, and so does what can't be read.
+    pub fn delete_registry_login(&self, id: i64) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        if tx.execute("DELETE FROM registry_logins WHERE id = ?1", [id])? == 0 {
+            return Ok(false);
+        }
+        let keys: Vec<(i64, String)> = tx
+            .prepare("SELECT id, permissions FROM job_keys")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (key, permissions) in keys {
+            let Ok(mut all) = serde_json::from_str::<serde_json::Value>(&permissions) else {
+                continue;
+            };
+            let Some(logins) = all.get_mut("logins").and_then(|l| l.as_array_mut()) else {
+                continue;
+            };
+            let before = logins.len();
+            logins.retain(|l| l.as_i64() != Some(id));
+            if logins.len() == before {
+                continue;
+            }
+            if logins.is_empty()
+                && let Some(all) = all.as_object_mut()
+            {
+                // As if it never had one, so that an older version can read it again.
+                all.remove("logins");
+            }
+            tx.execute(
+                "UPDATE job_keys SET permissions = ?2 WHERE id = ?1",
+                params![key, all.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     pub fn touch_job_key(&self, id: i64) -> Result<()> {

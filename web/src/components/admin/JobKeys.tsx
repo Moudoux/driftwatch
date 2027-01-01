@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
 import { href } from "../../lib/router";
-import type { JobKey, JobKeys as Keys, JobLan, Machine, NewJobKey } from "../../lib/types";
+import type { JobKey, JobKeys as Keys, JobLan, Machine, NewJobKey, RegistryLogin } from "../../lib/types";
 import {
   Badge,
   Button,
@@ -30,6 +30,7 @@ import {
 } from "../ui";
 import { Expiry, expiresIn } from "./Expiry";
 import { LimitFields, limitsText, useLimits } from "./Limits";
+import { LoginScope, RegistryLogins, useLogins } from "./RegistryLogins";
 import { MachineScope, scopeProblem, scopeSummary, useMachines } from "./Scope";
 
 const count = (n: number) => (n === 1 ? "1 job" : `${n} jobs`);
@@ -41,6 +42,7 @@ export function JobKeys() {
   const [created, setCreated] = useState<{ name: string; key: NewJobKey } | null>(null);
   const [revoking, setRevoking] = useState<JobKey | null>(null);
   const machines = useMachines();
+  const logins = useLogins();
 
   const load = useCallback(() => {
     api
@@ -126,6 +128,15 @@ export function JobKeys() {
                     {k.permissions.limits && ` · at most ${limitsText(k.permissions.limits)}`}
                     {k.permissions.maxOpen !== undefined && ` · ${count(k.permissions.maxOpen)} at once`}
                   </span>
+                  {k.permissions.logins && logins.data && (
+                    <span className="block break-words">
+                      Private images from{" "}
+                      {logins.data.logins
+                        .filter((l) => k.permissions.logins?.includes(l.id))
+                        .map((l) => l.scope)
+                        .join(", ")}
+                    </span>
+                  )}
                   <span className="block text-fg-faint">
                     Starts with {k.hint} · {k.expired ? "expired" : "expires"} {formatDate(k.expiresAt)} ·{" "}
                     {k.lastUsedAt ? `last used ${relativeTime(k.lastUsedAt)}` : "never used"}
@@ -139,6 +150,14 @@ export function JobKeys() {
           machine.</Footnote>
       </Section>
 
+      <RegistryLogins
+        {...logins}
+        onChanged={() => {
+          logins.load();
+          load();
+        }}
+      />
+
       <Lan />
 
       {editing && (
@@ -147,12 +166,15 @@ export function JobKeys() {
           maxDays={data.maxDays}
           open={{ usual: data.defaultOpen, most: data.maxOpen }}
           machines={machines}
+          logins={logins.data?.logins ?? null}
           onClose={() => setEditing(null)}
           onSaved={(c) => {
             setEditing(null);
             if (c) setCreated(c);
             else toast("Changes saved");
             load();
+            // How many keys may use each.
+            logins.load();
           }}
         />
       )}
@@ -178,6 +200,7 @@ export function JobKeys() {
             await api.revokeJobKey(revoking.id);
             toast("Key revoked");
             load();
+            logins.load();
           }}
         />
       )}
@@ -190,6 +213,7 @@ function KeyDialog({
   maxDays,
   open,
   machines,
+  logins,
   onClose,
   onSaved,
 }: {
@@ -198,6 +222,8 @@ function KeyDialog({
   /** Jobs that may wait or run. */
   open: { usual: number; most: number };
   machines: Machine[] | null;
+  /** `null` until they are there, or if they can't be read: the key then keeps what it has. */
+  logins: RegistryLogin[] | null;
   onClose: () => void;
   onSaved: (created: { name: string; key: NewJobKey } | null) => void;
 }) {
@@ -208,6 +234,8 @@ function KeyDialog({
   const limits = useLimits(existing?.permissions.limits ?? {});
   const openBefore = String(existing?.permissions.maxOpen ?? open.usual);
   const [maxOpen, setMaxOpen] = useState(openBefore);
+  const loginsBefore = existing?.permissions.logins ?? [];
+  const [chosenLogins, setChosenLogins] = useState(loginsBefore);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -215,11 +243,21 @@ function KeyDialog({
     <Modal
       open
       persistent={
-        name !== (existing?.name ?? "") || JSON.stringify(chosen) !== JSON.stringify(before) || limits.changed || maxOpen !== openBefore
+        name !== (existing?.name ?? "") ||
+        JSON.stringify(chosen) !== JSON.stringify(before) ||
+        limits.changed ||
+        maxOpen !== openBefore ||
+        JSON.stringify(chosenLogins) !== JSON.stringify(loginsBefore)
       }
       onClose={onClose}
       title={existing ? `Edit “${existing.name}”` : "New key"}
-      description={existing ? "Jobs that were submitted before go on, with what they asked for." : undefined}
+      description={
+        existing
+          ? `Jobs that were submitted before go on, with what they asked for.${
+              loginsBefore.length > 0 ? " But those that still wait need the registry login for their image when they start." : ""
+            }`
+          : undefined
+      }
     >
       <form
         className="space-y-5"
@@ -235,7 +273,14 @@ function KeyDialog({
           }
           setSaving(true);
           setError(null);
-          const permissions = { machines: chosen, limits: limits.limits, maxOpen: n };
+          // One that was deleted meanwhile can't be saved.
+          const there = chosenLogins.filter((id) => logins === null || logins.some((l) => l.id === id));
+          const permissions = {
+            machines: chosen,
+            limits: limits.limits,
+            maxOpen: n,
+            ...(there.length > 0 && { logins: there }),
+          };
           try {
             if (existing) {
               await api.updateJobKey(existing.id, { name, permissions });
@@ -269,6 +314,7 @@ function KeyDialog({
           }}
           machines={machines && machines.filter((m) => m.kind === "agent")}
         />
+        <LoginScope value={chosenLogins} onChange={setChosenLogins} logins={logins ?? []} />
         <LimitFields of={limits} hint="A machine can have limits too, and the lower one counts. A job that asks for more is refused." />
         <Field label="Jobs at once" hint="How many of its jobs may wait or run, on all machines together.">
           <Input value={maxOpen} inputMode="numeric" autoComplete="off" required onChange={(e) => setMaxOpen(e.target.value)} />

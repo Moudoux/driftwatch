@@ -34,7 +34,7 @@ impl Rig {
         id
     }
 
-    async fn change_key(&self, id: i64, permissions: Value) -> u16 {
+    pub(super) async fn change_key(&self, id: i64, permissions: Value) -> u16 {
         let body = json!({"name": "tests", "permissions": permissions});
         let body = Json(serde_json::from_value(body).unwrap());
         let changed = keys::update(Extract(self.app().clone()), Path(id), body).await;
@@ -42,7 +42,7 @@ impl Rig {
     }
 
     /// Why a job is refused, or nothing. One that is accepted is cancelled.
-    async fn refusal(&self, fields: &Value) -> Option<String> {
+    pub(super) async fn refusal(&self, fields: &Value) -> Option<String> {
         let mut it = ByHand::attach(self, None, with(fields)).await;
         let mut first = it.next().await.unwrap();
         if first["type"] == "accepted" {
@@ -57,7 +57,7 @@ impl Rig {
         Some(first["message"].take().as_str().unwrap().into())
     }
 
-    async fn submit_by_hand(&self, fields: &Value) -> (ByHand, String) {
+    pub(super) async fn submit_by_hand(&self, fields: &Value) -> (ByHand, String) {
         let mut it = ByHand::attach(self, None, with(fields)).await;
         let accepted = it.hear("accepted").await.unwrap();
         let id = accepted["job"].as_str().unwrap().to_string();
