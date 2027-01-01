@@ -101,6 +101,8 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 
 ## Dependencies
 
+- `docs/JOBS-INTEGRATION.md` is what agents in other repos read to use `driftwatch-client`, without this repo's code. A change to the library's interface, its reasons or its limits has to be made there too, and its two Rust blocks have to compile as they are (in a project of their own, outside this workspace).
+
 Several crates are newer majors than older training data: rcgen 0.14 (`Issuer`, feature `aws_lc_rs`), rand 0.10 (`rand::fill`), webauthn-rs 0.6 (RustCrypto through crypto-glue, no OpenSSL), jsonwebtoken 12 (feature `aws_lc_rs`), sha2 0.11, base64 0.23, axum 0.8 (`/{param}` routes), TypeScript 7, Vite 8, Tailwind 4, lucide-react 1.x. Read the source in `~/.cargo/registry/src/*/` before guessing an API.
 
 - Every dependency has `default-features = false` with the features it needs listed. webauthn-rs has only `conditional-ui` (for `start_discoverable_authentication`; the UI sends an empty `allowCredentials`); serde_cbor_2 is the version webauthn-rs-core uses, to parse stored COSE keys with its own parser. aws-lc-rs is a dev-dependency for test signing keys (fake OpenID provider, software passkeys).

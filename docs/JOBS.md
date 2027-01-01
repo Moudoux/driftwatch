@@ -526,6 +526,8 @@ A job that comes while the machine shuts down waits, even if the agent still ans
 
 ## The library
 
+[JOBS-INTEGRATION.md](JOBS-INTEGRATION.md) is the guide for apps that use it. This is how it is made.
+
 ```rust
 let client = driftwatch_client::Client::from_env()?; // or Client::new(key)
 let mut job = client
