@@ -4,12 +4,17 @@ import type {
   AuthStatus,
   HostLogins,
   HostView,
+  JobKeys,
+  JobLan,
+  JobPermissions,
   Machine,
+  MachineJobs,
   MachineStatus,
   McpActivity,
   McpKey,
   McpKeys,
   McpPermissions,
+  NewJobKey,
   NotificationSettings,
   Passkey,
   PowerAction,
@@ -95,7 +100,7 @@ export const api = {
     post<{ ok: true }>("/host-logins/known", { loginId, source }),
   removeKnownLogin: (id: number) => del<{ ok: true }>(`/host-logins/known/${id}`),
 
-  agents: () => get<{ agent: AgentRow; status: MachineStatus; power: PowerState | null }[]>("/agents"),
+  agents: () => get<{ agent: AgentRow; status: MachineStatus; power: PowerState | null; acceptsJobs: boolean }[]>("/agents"),
   createAgent: (a: { name: string; address?: string; port?: number }) =>
     post<{ agent: AgentRow; snippet: AgentSnippet }>("/agents", a),
   updateAgent: (id: string, a: { name?: string; address?: string; port?: number }) =>
@@ -138,6 +143,20 @@ export const api = {
   revokeMcpKey: (id: number) => del<{ ok: true }>(`/mcp/keys/${id}`),
   mcpActivity: (id: number, before?: number) =>
     get<McpActivity>(`/mcp/keys/${id}/activity${before ? `?before=${before}` : ""}`),
+
+  jobKeys: () => get<JobKeys>("/jobs/keys"),
+  createJobKey: (k: { name: string; expiresAt: number; permissions: JobPermissions }) =>
+    post<NewJobKey>("/jobs/keys", k),
+  updateJobKey: (id: number, k: { name: string; permissions: JobPermissions }) =>
+    patch<{ ok: true }>(`/jobs/keys/${id}`, k),
+  revokeJobKey: (id: number) => del<{ ok: true }>(`/jobs/keys/${id}`),
+  /** Asks the agent now. */
+  machineJobs: (id: string) => get<MachineJobs>(`/machines/${encodeURIComponent(id)}/jobs`),
+  acceptJobs: (id: string, accepts: boolean) =>
+    put<{ accepts: boolean }>(`/machines/${encodeURIComponent(id)}/jobs`, { accepts }),
+  /** Checked now, which can take seconds. */
+  jobLan: () => get<JobLan>("/jobs/lan"),
+  setJobLan: (address: string | null) => put<{ ok: true }>("/jobs/lan", { address }),
 };
 
 export function logsUrl(machine: string, containers: string[], tail: number, since?: number) {

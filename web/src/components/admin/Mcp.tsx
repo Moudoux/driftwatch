@@ -28,10 +28,10 @@ import {
   Spinner,
   toast,
 } from "../ui";
+import { Expiry, expiresIn } from "./Expiry";
 import { span } from "./rules";
 import { ContainerScope, MachineScope, scopeProblem, scopeSummary, useMachines } from "./Scope";
 
-const EXPIRY_DAYS = [7, 30, 90, 180, 365];
 const LOG_HOURS: { value: number | null; label: string }[] = [
   { value: null, label: "No limit" },
   { value: 1, label: "Last hour" },
@@ -234,8 +234,7 @@ function KeyDialog({
               await api.updateMcpKey(existing.id, { name, permissions: p });
               onSaved(null);
             } else {
-              const expiresAt = Math.floor(Date.now() / 1000) + Math.min(days, maxDays) * 86400;
-              onSaved(await api.createMcpKey({ name, expiresAt, permissions: p }));
+              onSaved(await api.createMcpKey({ name, expiresAt: expiresIn(days, maxDays), permissions: p }));
             }
           } catch (err) {
             setError((err as Error).message);
@@ -247,21 +246,7 @@ function KeyDialog({
           <Field label="Name" hint="Which client or computer uses it.">
             <Input value={name} maxLength={64} autoFocus={!existing} onChange={(e) => setName(e.target.value)} />
           </Field>
-          {existing ? (
-            <Field label="Expires">
-              <div className="flex h-9 items-center text-[13px] text-fg-muted">{formatDate(existing.expiresAt)}</div>
-            </Field>
-          ) : (
-            <Field label="Expires in">
-              <Select className="h-9 w-full" value={days} onChange={(e) => setDays(Number(e.target.value))}>
-                {EXPIRY_DAYS.filter((d) => d <= maxDays).map((d) => (
-                  <option key={d} value={d}>
-                    {d} days
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          )}
+          <Expiry existing={existing?.expiresAt} days={days} maxDays={maxDays} onChange={setDays} />
         </div>
 
         <div className="grid gap-x-6 gap-y-5 border-t border-line pt-5 sm:grid-cols-2">

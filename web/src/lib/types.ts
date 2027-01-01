@@ -371,3 +371,54 @@ export interface McpActivity {
   entries: { id: number; at: number; tool: string; ok: boolean; summary: string }[];
   next: number | null;
 }
+
+// ---- jobs ----
+
+export interface JobPermissions {
+  /** Ids; null for every machine. */
+  machines: string[] | null;
+}
+
+export interface JobKey {
+  id: number;
+  name: string;
+  /** How it starts. */
+  hint: string;
+  permissions: JobPermissions;
+  createdAt: number;
+  expiresAt: number;
+  lastUsedAt: number | null;
+  expired: boolean;
+  /** How many of its jobs wait or run. Revoking it ends them. */
+  jobs: number;
+}
+
+export interface JobKeys {
+  keys: JobKey[];
+  maxKeys: number;
+  maxDays: number;
+}
+
+export interface NewJobKey {
+  id: number;
+  /** Only now. */
+  token: string;
+  lan: string | null;
+  /** Why it has no LAN address. */
+  lanProblem: string | null;
+}
+
+export interface MachineJobs {
+  accepts: boolean;
+  worker: { arch: string; cpus: number; memoryMb: number } | null;
+  /** Why it can't run jobs. */
+  problem: string | null;
+}
+
+export interface JobLan {
+  /** Set by hand. */
+  set: string | null;
+  /** What is used; null if it doesn't work. */
+  address: string | null;
+  problem: string | null;
+}

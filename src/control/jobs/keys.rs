@@ -72,18 +72,21 @@ impl Permissions {
 struct KeyInfo {
     id: i64,
     name: String,
-    /// The key's last four characters.
+    /// How the key starts. Every key of this Driftwatch ends alike, with its addresses.
     hint: String,
     permissions: Permissions,
     created_at: i64,
     expires_at: i64,
     last_used_at: Option<i64>,
     expired: bool,
+    /// How many of its jobs wait or run. Revoking it ends them.
+    jobs: usize,
 }
 
-impl From<JobKeyRow> for KeyInfo {
-    fn from(k: JobKeyRow) -> Self {
+impl KeyInfo {
+    fn new(k: JobKeyRow, jobs: usize) -> Self {
         Self {
+            jobs,
             permissions: Permissions::parse(&k.permissions),
             expired: k.expires_at <= now(),
             id: k.id,
@@ -98,7 +101,16 @@ impl From<JobKeyRow> for KeyInfo {
 
 /// `GET /api/jobs/keys`
 pub async fn list(State(app): State<App>) -> ApiResult<impl IntoResponse> {
-    let keys: Vec<KeyInfo> = app.db.job_keys()?.into_iter().map(Into::into).collect();
+    let rows = app.db.job_keys()?;
+    let live = app.jobs.live.lock().unwrap();
+    let keys: Vec<KeyInfo> = rows
+        .into_iter()
+        .map(|k| {
+            let jobs = live.values().filter(|j| j.key_id == k.id).count();
+            KeyInfo::new(k, jobs)
+        })
+        .collect();
+    drop(live);
     Ok(Json(
         json!({ "keys": keys, "maxKeys": MAX_KEYS, "maxDays": MAX_DAYS }),
     ))
@@ -143,7 +155,7 @@ pub async fn create(
     if JobKey::parse(&token).is_err() {
         return Err(ApiError::internal("the public URL doesn't fit into a key"));
     }
-    let hint = token[token.len() - 4..].to_string();
+    let hint = token[..PREFIX.len() + 6].to_string();
     let stored = serde_json::to_string(&permissions).map_err(ApiError::internal)?;
     let id = app
         .db

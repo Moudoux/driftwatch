@@ -46,6 +46,8 @@ pub struct World {
     pub pull_waits: bool,
     /// Starting the job's container fails.
     pub start_fails: bool,
+    /// The container of each request for a log.
+    pub logs_read: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,7 @@ impl FakeDocker {
             log: vec![],
             pull_waits: false,
             start_fails: false,
+            logs_read: vec![],
         };
         let fake = Self {
             world: Arc::new(Mutex::new(world)),
@@ -107,6 +110,16 @@ impl FakeDocker {
 
     pub fn with<T>(&self, f: impl FnOnce(&mut World) -> T) -> T {
         f(&mut self.world.lock().unwrap())
+    }
+
+    /// One that runs and that somebody else started.
+    pub fn add(&self, name: &str, labels: Value) {
+        let other = Container {
+            request: json!({"Image": "ghcr.io/example/app:1", "Labels": labels}),
+            state: "running",
+            exit_code: 0,
+        };
+        self.with(|w| w.containers.insert(name.into(), other));
     }
 
     pub fn end(&self, container: &str, exit_code: i64) {
@@ -233,12 +246,17 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             let list: Vec<Value> = w
                 .containers
                 .iter()
-                .filter(|(_, c)| c.request["Labels"]["driftwatch.job"].is_string())
+                // `docker-jobs` asks for its label only, and the agent for everything.
+                .filter(|(_, c)| {
+                    !query.contains_key("filters")
+                        || c.request["Labels"]["driftwatch.job"].is_string()
+                })
+                .filter(|(_, c)| query.contains_key("all") || c.state == "running")
                 .map(|(name, c)| {
                     // The name does as an id here.
                     json!({"Id": name, "Names": [format!("/{name}")], "Image": c.request["Image"],
                            "Labels": c.request["Labels"], "State": c.state, "Status": c.state,
-                           "Created": 1_798_761_600})
+                           "Created": 1_798_761_600, "SizeRw": 10, "SizeRootFs": 30})
                 })
                 .collect();
             Json(list).into_response()
@@ -247,11 +265,16 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             Some(c) => Json(inspect(c)).into_response(),
             None => gone(),
         },
+        ("GET", ["containers", name, "stats"]) if w.containers.contains_key(*name) => {
+            Json(json!({"cpu_stats": {"cpu_usage": {"total_usage": 1_000}}})).into_response()
+        }
         ("GET", ["containers", name, "logs"]) => {
+            w.logs_read.push(name.to_string());
             let Some(c) = w.containers.get(*name) else {
                 return gone();
             };
-            let runs = c.state == "running" && query.contains_key("follow");
+            let runs = c.state == "running"
+                && query.get("follow").is_some_and(|f| f == "1" || f == "true");
             if !name.ends_with("-keeper") {
                 drop(w);
                 return Body::from_stream(job_log(world, name.to_string(), runs)).into_response();

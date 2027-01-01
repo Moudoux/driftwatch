@@ -211,6 +211,21 @@ async fn names_that_exist_are_refused() {
     );
 }
 
+#[test]
+fn which_containers_belong_to_a_job() {
+    let labels = |id: &str| HashMap::from([("driftwatch.job".to_string(), id.to_string())]);
+    let job = |name: &str, labels| job_of(name, &labels).map(String::from);
+    let name = format!("driftwatch-job-{ID}");
+    assert_eq!(job(&name, labels(ID)).as_deref(), Some(ID));
+    let keeper = format!("{name}-keeper");
+    assert_eq!(job(&keeper, labels(ID)).as_deref(), Some(ID));
+    // Only the name, only the label, or the label of another job.
+    assert_eq!(job(&name, HashMap::new()), None);
+    assert_eq!(job("web", labels(ID)), None);
+    assert_eq!(job(&name, labels("another0123456789")), None);
+    assert_eq!(job("driftwatch-job-x", labels("x")), None);
+}
+
 #[tokio::test]
 async fn containers_of_others_are_left_alone() {
     let (docker, jobs) = ready().await;

@@ -239,6 +239,13 @@ fn keeper_name(id: &JobId) -> String {
     format!("driftwatch-job-{id}-keeper")
 }
 
+/// The job that a container belongs to. By the label, and its name has to fit: an image can have any label, and would hide
+/// its containers with it.
+pub fn job_of(name: &str, labels: &HashMap<String, String>) -> Option<JobId> {
+    let id = JobId::try_from(labels.get(LABEL)?.clone()).ok()?;
+    (name == container_name(&id) || name == keeper_name(&id)).then_some(id)
+}
+
 fn mount_name(id: &JobId, n: usize) -> String {
     format!("driftwatch-job-{id}-mount-{n}")
 }

@@ -967,6 +967,7 @@ mod tests {
             image_id: None,
             version: None,
             revision: None,
+            job: None,
         }
     }
 
@@ -1648,6 +1649,7 @@ mod tests {
             image_id: None,
             version: None,
             revision: None,
+            job: None,
         })
     }
 

@@ -302,11 +302,15 @@ impl Machine {
         }
     }
 
+    /// Without those of jobs. Everything that shows, counts or watches containers has them from here: the UI, usage,
+    /// notifications and MCP. A job's log doesn't need this list.
     pub async fn containers(&self) -> Result<Vec<ContainerInfo>> {
-        match &self.target {
-            Target::Local(d) => d.containers().await,
-            Target::Remote(c) => c.get_json("/v1/containers").await,
-        }
+        let mut all: Vec<ContainerInfo> = match &self.target {
+            Target::Local(d) => d.containers().await?,
+            Target::Remote(c) => c.get_json("/v1/containers").await?,
+        };
+        all.retain(|c| c.job.is_none());
+        Ok(all)
     }
 
     /// Asks now, rather than trusting the last poll.

@@ -30,6 +30,9 @@ pub struct ContainerInfo {
     /// The commit it was built from, `org.opencontainers.image.revision`.
     #[serde(default)]
     pub revision: Option<String>,
+    /// The id of the job it belongs to. Missing from agents before jobs, which have no such containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

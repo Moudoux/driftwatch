@@ -5,10 +5,10 @@ tests left open then have passed with four connections per mount. They also foun
 one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written and tested: the messages
 (`crates/driftwatch-proto`), the library (`crates/driftwatch-client`, with the NFS server in `crates/driftwatch-nfs`), the
 worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), the control server's side
-(`src/control/jobs/`: keys, streams, running one job at a time) and the command `dw` (`crates/driftwatch-cli`). Whole jobs ran in a
-virtual machine, with `dw run` and a real nginx: see "The worker's side", "The control server's side" and "`dw` and nginx". Still
-missing from phase 1: the web UI, and leaving job containers out of other features. Until then, keys and machines can only be set up
-through the web UI's API.
+(`src/control/jobs/`: keys, streams, running one job at a time), the command `dw` (`crates/driftwatch-cli`), and the web UI for keys,
+machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
+nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". Still missing from phase 1: a guide for
+setting it up, and the first job on real machines.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -489,10 +489,12 @@ removed. No log lines are stored yet.
 
 ## Web UI
 
-- **Settings → Agents → a machine → Jobs**: accept jobs, LAN or Tailscale, limits, turn off afterwards, and **Test**, which
-  runs a small mount and shows the speed and whether the connection is direct.
-- **Settings → Job keys**.
-- **Jobs**: what waits and runs, logs, cancel, and the last 30 days.
+- **Settings → Agents → a machine → Jobs**: accept jobs, and why the machine can't run any. Later: LAN or Tailscale, limits, turn off
+  afterwards, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
+- **Settings → Job keys**: the keys, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
+  command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
+  that exist: they try the old one, then the public URL.
+- **Jobs** (later): what waits and runs, logs, cancel, and the last 30 days.
 
 ## Changes to existing rules
 
@@ -502,9 +504,14 @@ removed. No log lines are stored yet.
 - *The agent is read only* → with `DRIFTWATCH_JOBS_DOCKER` it can start job containers, through `docker-jobs`.
 - *Agents are stateless* stays. A running job is in Docker (names and labels) and in the control server's database.
 - *MCP is read only* stays. There are no job tools.
-- **Job containers are left out of other features.** Agents mark them with a `job` field on `ContainerInfo` (with
-  `#[serde(default)]`). They don't count for container rules, log rules, image updates and matches held for an upgrade, and MCP
-  doesn't show them or their logs. The web UI does.
+- **Job containers are left out of other features.** Agents mark them with their job's id, in the field `job` of `ContainerInfo`, and
+  leave them out of usage and sizes. Driftwatch drops the marked ones where it reads a machine's list, so they aren't in the machine list, and
+  don't count for container rules, log rules, image updates and matches held for an upgrade. MCP doesn't show them or their logs. Until there is
+  the Jobs page, the web UI shows them only as a number beside their key.
+  - A container is a job's if it has the label `driftwatch.job` and the name that goes with that id. An image can have any label, and with the
+    label alone it could hide its container from every rule.
+  - An agent from before jobs doesn't send the field, and has no such containers.
+  - The agent's list and log routes still have them: that is how a job's log gets to its submitter.
 
 ## Security
 
@@ -720,6 +727,21 @@ The same kind of virtual machine, now with `dw run` as the submitter and a real 
   1,895 to 2,015 read, one at a time. That is less than with the small proxy above, since nginx takes TLS off and the data passes it twice. Other virtual
   machines were running, but idle.
 
+### The web UI (phase 1, 2027-01-01)
+
+The same kind of virtual machine and nginx. `ui.mjs` clicks through every dialog in Chrome with real mouse and keyboard events, and asks the
+API what each click did. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| While a job runs, its two containers are nowhere in the machine list, usage and sizes | Holds, for the worker and for Driftwatch's own machine, which is the same Docker here. The others on it are listed |
+| Status, update and log rules and MCP leave them out, and the submitter gets its log | Holds, in `cargo test` with the real agent, rules and MCP tools on a fake Docker. Control, without the filter: it fails |
+| Keys: make, rename, other machines, revoke. The switch, and the LAN address by hand and looked up | Hold. Revoking the key of a running job ended it with `keyRevoked`, and nothing was left |
+| A released agent from before jobs | Holds: its containers are listed, and the dialog says that it is too old |
+
+- **The list couldn't tell keys apart**: it showed their last four characters, which are the addresses and not the secret. Found in the first
+  screenshot with two keys. Now it shows how they start.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -793,11 +815,11 @@ Signed in, as for all of the web UI's API:
 
 | Request | Body, answer |
 |---|---|
-| `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`), `maxKeys`, `maxDays` |
+| `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
 | `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
 | `GET /api/machines/{id}/jobs` | `accepts`, `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
-| `PUT /api/machines/{id}/jobs` | `accepts` |
+| `PUT /api/machines/{id}/jobs` | `accepts`. `GET /api/agents` has it too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
 

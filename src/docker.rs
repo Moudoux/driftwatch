@@ -19,6 +19,7 @@ use tokio::net::{TcpStream, UnixStream};
 use crate::filter::LineFilter;
 use crate::host;
 use crate::http;
+use crate::jobs::docker_jobs;
 use crate::model::{
     ContainerInfo, ContainerSample, ContainerSize, ContainerSizes, ContainerUsage, HostInfo,
     LogEvent, LogRange, MemUsage, NetBytes, RangeLine, RangeQuery, StatsSample, StreamKind,
@@ -71,6 +72,20 @@ struct RawContainer {
     size_rw: u64,
     #[serde(default)]
     size_root_fs: u64,
+}
+
+impl RawContainer {
+    fn name(&self) -> String {
+        match self.names.first() {
+            Some(n) => n.trim_start_matches('/').to_string(),
+            None => self.id.chars().take(12).collect(),
+        }
+    }
+
+    /// The job it belongs to, if any.
+    fn job(&self) -> Option<String> {
+        docker_jobs::job_of(&self.name(), self.labels.as_ref()?).map(String::from)
+    }
 }
 
 #[derive(Deserialize)]
@@ -261,17 +276,14 @@ impl Docker {
         })
     }
 
+    /// Every container. Those of jobs are marked, not left out: their logs are found through this list.
     pub async fn containers(&self) -> Result<Vec<ContainerInfo>> {
         let raw: Vec<RawContainer> = self.get_json("/containers/json?all=1").await?;
         let mut out: Vec<ContainerInfo> = raw
             .into_iter()
             .map(|c| {
+                let (name, job) = (c.name(), c.job());
                 let labels = c.labels.unwrap_or_default();
-                let name = c
-                    .names
-                    .first()
-                    .map(|n| n.trim_start_matches('/').to_string())
-                    .unwrap_or_else(|| c.id.chars().take(12).collect());
                 ContainerInfo {
                     id: c.id,
                     name,
@@ -284,6 +296,7 @@ impl Docker {
                     image_id: Some(c.image_id).filter(|i| !i.is_empty()),
                     version: labels.get("org.opencontainers.image.version").cloned(),
                     revision: labels.get("org.opencontainers.image.revision").cloned(),
+                    job,
                 }
             })
             .collect();
@@ -308,10 +321,11 @@ impl Docker {
         Ok(all)
     }
 
-    /// Usage counters of the machine and its running containers.
+    /// Usage counters of the machine and its running containers, without those of jobs.
     pub async fn sample(&self) -> Result<StatsSample> {
         let raw: Vec<RawContainer> = self.get_json("/containers/json").await?;
-        let results: Vec<_> = futures_util::stream::iter(raw)
+        let shown = raw.into_iter().filter(|c| c.job().is_none());
+        let results: Vec<_> = futures_util::stream::iter(shown)
             .map(|c| self.sample_container(c))
             .buffer_unordered(8)
             .collect()
@@ -370,7 +384,7 @@ impl Docker {
         (sample, error)
     }
 
-    /// Disk space of every container. Docker walks the containers' files for
+    /// Disk space of every container, without those of jobs. Docker walks the containers' files for
     /// this, so it can take a while: don't ask often.
     pub async fn sizes(&self) -> Result<ContainerSizes> {
         let raw: Vec<RawContainer> = self
@@ -378,6 +392,7 @@ impl Docker {
             .await?;
         Ok(raw
             .into_iter()
+            .filter(|c| c.job().is_none())
             .map(|c| {
                 let size = ContainerSize {
                     written: c.size_rw,

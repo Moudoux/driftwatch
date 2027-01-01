@@ -1,6 +1,7 @@
 #!/bin/sh
 # The virtual machine for the jobs tests, in a rootless container with KVM. Its files are in target/e2e/jobs-vm.
-#   vm.sh up | down | ssh [command…] | put <file> <path in the guest>
+#   vm.sh up | down | ssh [command…] | put <file> <path in the guest> | open <port>
+# `open` runs until it is stopped, and has Driftwatch in the guest at that port of 127.0.0.1, for a browser.
 # With VM=<name> it is another one, so that tests can run at the same time. Each has 6 cores and 6 GB.
 # Driftwatch in one VM can be reached from another, at port 9443 of its container. Nothing is published on this machine.
 set -eu
@@ -32,6 +33,12 @@ up)
 			-nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp::9443-:9443" >/dev/null
 	;;
 down) docker rm -f "$name" ;;
+open) exec socat "TCP-LISTEN:$2,bind=127.0.0.1,fork,reuseaddr" EXEC:'./vm.sh pipe' ;;
+pipe)
+	# From inside the guest: through its own port, the answers to this machine's address would go to the guest's docker0.
+	# shellcheck disable=SC2086 # a list of options
+	exec docker exec -i "$name" ssh $opts -W 10.0.2.15:9443 root@127.0.0.1
+	;;
 ssh)
 	shift
 	# shellcheck disable=SC2086 # a list of options

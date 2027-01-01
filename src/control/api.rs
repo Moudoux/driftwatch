@@ -300,7 +300,10 @@ async fn list_agents(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     for row in app.db.agents()? {
         let status = app.registry.status(&row.id).await;
         let power = app.registry.power(&row.id);
-        out.push(json!({ "agent": row, "status": status, "power": power }));
+        let accepts_jobs = app.db.job_machine(&row.id)?.accepts;
+        out.push(json!({
+            "agent": row, "status": status, "power": power, "acceptsJobs": accepts_jobs,
+        }));
     }
     Ok(Json(out))
 }

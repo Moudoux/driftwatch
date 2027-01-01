@@ -1,4 +1,4 @@
-import { Bell, Bot, Fingerprint, Info, LogIn, Server } from "lucide-react";
+import { Bell, Bot, Container, Fingerprint, Info, LogIn, Server } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api";
 import { type AdminTab, href } from "../../lib/router";
@@ -6,6 +6,7 @@ import type { SystemInfo } from "../../lib/types";
 import { Card, CodeBlock, CopyButton, cx, Loading, Section } from "../ui";
 import { Agents } from "./Agents";
 import { HostLogins } from "./HostLogins";
+import { JobKeys } from "./JobKeys";
 import { Mcp } from "./Mcp";
 import { Notifications } from "./Notifications";
 import { Passkeys } from "./Passkeys";
@@ -35,6 +36,12 @@ const TABS: { id: AdminTab; label: string; icon: typeof Server; description: str
     label: "MCP access",
     icon: Bot,
     description: "Let an AI assistant such as Claude read logs and container state to help you debug. It can't change anything.",
+  },
+  {
+    id: "jobs",
+    label: "Job keys",
+    icon: Container,
+    description: "Let a program, or you with dw, run a container on another machine. It works on the files of whoever submits it.",
   },
   {
     id: "passkeys",
@@ -88,6 +95,7 @@ export function Admin({ tab, onChanged }: { tab: AdminTab; onChanged: () => void
           {tab === "notifications" && <Notifications />}
           {tab === "logins" && <HostLogins />}
           {tab === "mcp" && <Mcp />}
+          {tab === "jobs" && <JobKeys />}
           {tab === "passkeys" && (
             <div className="space-y-12">
               <Passkeys />

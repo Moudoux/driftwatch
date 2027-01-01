@@ -1,4 +1,4 @@
-import { Pencil, Plus, Power, RotateCcw, Server, Trash2 } from "lucide-react";
+import { Container, Pencil, Plus, Power, RotateCcw, Server, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../../lib/api";
 import { formatDate, relativeTime } from "../../lib/format";
@@ -23,10 +23,11 @@ import {
   toast,
 } from "../ui";
 import { expectedAway, powerText } from "../Power";
+import { JobsDialog } from "./JobsDialog";
 import { PowerDialog } from "./PowerDialog";
 import { SnippetDialog } from "./SnippetDialog";
 
-type Entry = { agent: AgentRow; status: MachineStatus; power: PowerState | null };
+type Entry = { agent: AgentRow; status: MachineStatus; power: PowerState | null; acceptsJobs: boolean };
 
 function slug(s: string) {
   return (
@@ -45,6 +46,7 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
   const [editing, setEditing] = useState<AgentRow | null>(null);
   const [deleting, setDeleting] = useState<AgentRow | null>(null);
   const [powering, setPowering] = useState<AgentRow | null>(null);
+  const [jobsOf, setJobsOf] = useState<AgentRow | null>(null);
   const [reissuing, setReissuing] = useState<AgentRow | null>(null);
   const [snippet, setSnippet] = useState<{ agent: AgentRow; snippet: AgentSnippet; reissued?: boolean } | null>(null);
 
@@ -87,7 +89,7 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
             </EmptyState>
           ) : (
             <List>
-              {entries.map(({ agent: a, status: s, power }) => {
+              {entries.map(({ agent: a, status: s, power, acceptsJobs }) => {
                 const off = expectedAway({ online: s.online, power });
                 return (
                 <ListItem
@@ -95,16 +97,20 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
                   icon={<Server className="size-4" />}
                   title={a.name}
                   badges={
-                    <Badge tone={s.online ? "ok" : off ? "neutral" : "bad"}>
-                      <span className="size-1.5 rounded-full bg-current" />
-                      {s.online ? "Online" : off ? "Off" : "Offline"}
-                    </Badge>
+                    <>
+                      <Badge tone={s.online ? "ok" : off ? "neutral" : "bad"}>
+                        <span className="size-1.5 rounded-full bg-current" />
+                        {s.online ? "Online" : off ? "Off" : "Offline"}
+                      </Badge>
+                      {acceptsJobs && <Badge>Accepts jobs</Badge>}
+                    </>
                   }
                   actions={
                     <Menu
                       items={[
                         { label: "Edit", icon: <Pencil className="size-3.5" />, onSelect: () => setEditing(a) },
                         { label: "Power control", icon: <Power className="size-3.5" />, onSelect: () => setPowering(a) },
+                        { label: "Jobs", icon: <Container className="size-3.5" />, onSelect: () => setJobsOf(a) },
                         {
                           label: "Reissue certificate",
                           icon: <RotateCcw className="size-3.5" />,
@@ -184,6 +190,7 @@ export function Agents({ onChanged }: { onChanged: () => void }) {
           }}
         />
       )}
+      {jobsOf && <JobsDialog agent={jobsOf} onClose={() => setJobsOf(null)} onSaved={load} />}
       {reissuing && (
         <ConfirmDialog
           title={`Reissue the certificate for ${reissuing.name}?`}

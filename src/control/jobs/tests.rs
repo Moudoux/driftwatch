@@ -168,6 +168,7 @@ struct Rig {
     /// The CA of the agents, and the agent's certificate.
     agent_tls: (String, Issued),
     times: Times,
+    switchboard: Option<String>,
     key: String,
     folder: Folder,
 }
@@ -196,10 +197,11 @@ async fn start_control(
     front: &Front,
     agent_at: SocketAddr,
     times: Times,
+    switchboard: Option<&str>,
 ) -> Process<Control> {
     let jobs = super::Jobs::new(Some(front.ca.clone())).with_times(times);
     // A copy of the database, made before the new one starts.
-    let app = testing::app_with(from.map(|c| &c.it.app), None, URL, jobs).await;
+    let app = testing::app_with(from.map(|c| &c.it.app), switchboard, URL, jobs).await;
     let control = Process::start(async move {
         if app.app.db.agent(MACHINE).unwrap().is_none() {
             app.app
@@ -240,6 +242,11 @@ impl Rig {
     }
 
     async fn with(times: Times) -> Self {
+        Self::told(times, None).await
+    }
+
+    /// With notifications that go to this Switchboard.
+    async fn told(times: Times, switchboard: Option<String>) -> Self {
         let front = Front::new().await;
         let docker = FakeDocker::start();
         crate::jobs::docker_jobs::tests::serve(&docker);
@@ -247,7 +254,7 @@ impl Rig {
         // An address of its own, which it can listen on again after a restart.
         let [a, b, c] = rand::random::<[u8; 3]>();
         let agent_at = SocketAddr::from(([127, a, b, c.clamp(2, 250)], 7443));
-        let control = start_control(None, &front, agent_at, times).await;
+        let control = start_control(None, &front, agent_at, times, switchboard.as_deref()).await;
         let app = &control.it.app.app;
         let issued = app.ca.issue_agent(MACHINE).unwrap();
         app.db
@@ -263,6 +270,7 @@ impl Rig {
             agent_at,
             agent_tls,
             times,
+            switchboard,
             key: String::new(),
             folder: Folder::new(),
         };
@@ -277,16 +285,49 @@ impl Rig {
         &self.control.it.app.app
     }
 
+    /// In the control server, where what it starts has to live.
+    async fn there<F: Future<Output: Send> + Send + 'static>(
+        &self,
+        run: impl FnOnce(crate::control::App) -> F,
+    ) -> F::Output {
+        let runtime = self.control.runtime.as_ref().unwrap();
+        runtime.spawn(run(self.app().clone())).await.unwrap()
+    }
+
     async fn accept(&self, accepts: bool) {
-        // Its task has to live in the control server.
-        let app = self.app().clone();
-        let save = async move {
+        self.there(async move |app| {
             let body = Json(settings::SaveBody { accepts });
             let saved = settings::save(Extract(app), Path(MACHINE.into()), body).await;
             assert!(saved.is_ok());
-        };
-        let runtime = self.control.runtime.as_ref().unwrap();
-        runtime.spawn(save).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Asks every machine, while somebody looks at the web UI.
+    async fn poll(&self) {
+        self.there(async |app| {
+            app.registry.viewed();
+            app.registry.poll_all().await;
+        })
+        .await;
+    }
+
+    /// What an MCP key for everything gets from a tool: whether it failed, and the answer as text.
+    async fn mcp(&self, tool: &str, args: Value) -> (bool, String) {
+        let key = json!({"name": "tests", "expiresAt": now() + 86_400, "permissions": {
+            "machines": null, "containers": null, "logs": true, "usage": true,
+        }});
+        let key = Json(serde_json::from_value(key).unwrap());
+        let made = crate::control::mcp::keys::create(Extract(self.app().clone()), key).await;
+        let token = body(made.expect("no MCP key")).await["token"].clone();
+        let bearer = format!("Bearer {}", token.as_str().unwrap());
+        let headers = [("authorization".parse().unwrap(), bearer.parse().unwrap())];
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": args}});
+        let (app, call) = (Extract(self.app().clone()), call.to_string().into());
+        let answer = crate::control::mcp::handle(app, headers.into_iter().collect(), call).await;
+        let result = &body(answer).await["result"];
+        (result["isError"] == true, result.to_string())
     }
 
     async fn new_key(&self, machines: Option<Vec<String>>) -> (i64, String) {
@@ -329,7 +370,8 @@ impl Rig {
     /// After `kill_control`.
     async fn start_control(&mut self) {
         let from = Some(&self.control);
-        self.control = start_control(from, &self.front, self.agent_at, self.times).await;
+        let (at, switchboard) = (self.agent_at, self.switchboard.as_deref());
+        self.control = start_control(from, &self.front, at, self.times, switchboard).await;
     }
 
     async fn restart_control(&mut self) {
@@ -1022,6 +1064,167 @@ async fn a_revoked_key_ends_its_jobs() {
     assert!(revoked.is_ok());
     assert_eq!(finish(job).await.1.reason, Some(Reason::KeyRevoked));
     assert!(rig.is_clean() && kernel.is_dead().await);
+}
+
+#[tokio::test]
+async fn how_many_jobs_revoking_a_key_would_end() {
+    let rig = Rig::new().await;
+    let jobs = async || {
+        let keys = body(keys::list(Extract(rig.app().clone())).await.ok().unwrap()).await;
+        let keys = keys["keys"].as_array().unwrap().clone();
+        keys.iter()
+            .map(|k| k["jobs"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let (_, token) = rig.new_key(None).await;
+    assert_eq!(jobs().await, vec![0, 0]);
+    // What the list shows of the keys tells them apart.
+    let rows = rig.app().db.job_keys().unwrap();
+    assert!(rig.key.starts_with(&rows[0].hint) && token.starts_with(&rows[1].hint));
+    assert_ne!(rows[0].hint, rows[1].hint);
+    // One that runs, and one that waits for it.
+    let (first, second) = (rig.submit().await, rig.submit().await);
+    let id = first.id().to_string();
+    rig.until(&id, State::Running).await;
+    assert_eq!(jobs().await, vec![2, 0]);
+    second.cancel();
+    finish(second).await;
+    rig.docker.end(&container(&id), 0);
+    finish(first).await;
+    eventually("they still count", async || jobs().await == vec![0, 0]).await;
+}
+
+/// The containers of jobs aren't among the machine's containers anywhere, and its submitter gets its log all the same.
+#[tokio::test]
+async fn the_containers_of_jobs_are_left_out() {
+    let (url, inbox) = testing::switchboard().await;
+    let rig = Rig::told(times(), Some(url)).await;
+    // The job stays after its container has ended, until the keeper has.
+    rig.docker.with(|w| w.keeper_ends = None);
+    let mut job = rig.submit().await;
+    let id = job.id().to_string();
+    rig.until(&id, State::Running).await;
+    let mut lines = vec![];
+    while lines.len() < 2 {
+        match timeout(LONG, job.next()).await.unwrap().unwrap() {
+            Event::Log { text, .. } => lines.push(text),
+            _ => continue,
+        }
+    }
+    assert_eq!(lines, ["one", "two"]);
+
+    // A name or a label alone hides nothing.
+    let (named, label) = (container("0123456789abcdef"), json!({"driftwatch.job": id}));
+    rig.docker.add("web", json!({}));
+    rig.docker.add("labelled", label);
+    rig.docker.add(&named, json!({}));
+    let others = [OWN_ID, &named, "labelled", "web"];
+    let keeper = format!("{}-keeper", container(&id));
+    let reads = |name: &str| {
+        rig.docker
+            .with(|w| w.logs_read.iter().filter(|n| *n == name).count())
+    };
+    let before = (reads(&container(&id)), reads(&keeper));
+    assert_eq!(before.0, 1);
+
+    rig.there(async |app| {
+        let rule = |kind: Value| {
+            json!({"name": "Rule", "enabled": true, "priority": 3, "machines": null,
+                   "containers": null, "kind": kind})
+        };
+        app.db
+            .set_notify_settings(&crate::control::db::NotifySettingsRow {
+                token: Some("sb_good_0123456789".into()),
+                enabled: true,
+                link: true,
+            })
+            .unwrap();
+        for kind in [
+            json!({"type": "container", "stopped": true, "onlyFailures": false, "unhealthy": true,
+                   "restarting": true, "recovery": true}),
+            json!({"type": "containerUpdated"}),
+            json!({"type": "log", "filter": {"pattern": "nothing says this"}, "cooldownSecs": 60,
+                   "includeLine": true, "quietDuringUpgrades": false}),
+        ] {
+            let spec = rule(kind).to_string();
+            assert!(app.db.insert_notify_rule(&spec, 100).unwrap().is_some());
+        }
+        app.notify.reload(&app.db).unwrap();
+        crate::control::notify::Notifier::spawn_sender(app.clone());
+        crate::control::notify::engine::spawn(app);
+    })
+    .await;
+    rig.poll().await;
+
+    // The list, which is also the web UI's, and the usage.
+    let status = rig.app().registry.status(MACHINE).await;
+    let names: Vec<_> = status.containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, others);
+    let measured = status.stats.unwrap().containers;
+    let mut measured: Vec<_> = measured.keys().map(String::as_str).collect();
+    measured.sort_unstable();
+    assert_eq!(measured, others);
+    eventually("there are no sizes", async || {
+        let sizes = rig.app().registry.status(MACHINE).await.sizes;
+        assert!(!sizes.keys().any(|name| name.contains(&id)));
+        sizes.len() == others.len()
+    })
+    .await;
+
+    // Log rules follow the others only.
+    eventually("no log rule follows", async || {
+        others.iter().all(|name| reads(name) > 0)
+    })
+    .await;
+    assert_eq!((reads(&container(&id)), reads(&keeper)), before);
+
+    // MCP shows neither them nor their logs, also if asked by name.
+    for (tool, args) in [
+        ("list_containers", json!({})),
+        ("get_usage", json!({"machine": MACHINE})),
+        (
+            "search_logs",
+            json!({"machine": MACHINE, "pattern": "one", "since": "2020-01-01T00:00:00Z"}),
+        ),
+    ] {
+        let (failed, answer) = rig.mcp(tool, args).await;
+        assert!(!failed && answer.contains("web"), "{tool}: {answer}");
+        assert!(!answer.contains(&id), "{tool}: {answer}");
+    }
+    for name in [container(&id), keeper.clone()] {
+        let args = json!({"machine": MACHINE, "container": name});
+        let (failed, answer) = rig.mcp("get_logs", args).await;
+        assert!(failed && answer.contains("no container"), "{answer}");
+    }
+
+    // The job's container ends. One of the others does too, a poll later.
+    rig.docker.end(&container(&id), 7);
+    rig.poll().await;
+    rig.docker.end("web", 1);
+    rig.poll().await;
+    let told = inbox.wait(1).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].1["title"], "web stopped on Worker");
+    let images = rig.app().db.container_images().unwrap();
+    let mut images: Vec<_> = images.iter().map(|(_, name, _)| name.as_str()).collect();
+    images.sort_unstable();
+    assert_eq!(images, others);
+
+    rig.docker.end(&keeper, 0);
+    let (_, exit) = finish(job).await;
+    assert_eq!((exit.state, exit.code), (State::Done, Some(7)));
+    assert!(inbox.quiet().await);
+}
+
+/// It sends no `job`, and has none.
+#[test]
+fn a_list_from_an_agent_from_before_jobs() {
+    let old = json!({"id": "a", "name": "web", "image": "app", "state": "running", "status": "Up",
+                     "created": 0, "project": null, "service": null});
+    let new: crate::model::ContainerInfo = serde_json::from_value(old).unwrap();
+    assert!(new.job.is_none());
+    // Nor does a container without one change for an older Driftwatch.
+    assert!(serde_json::to_value(new).unwrap().get("job").is_none());
 }
 
 // ---- without the library ----

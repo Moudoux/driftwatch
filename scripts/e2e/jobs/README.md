@@ -36,4 +36,22 @@ agent and one with `dw`: `WORKER=c SUBMITTER=b scripts/e2e/jobs/away.sh 75` (wit
 tested. The mount's unwritten data fills the kernel's limit for it, then the kernel makes `dw` wait as well when it writes to the disk, and each waits
 for the other. `away.sh` also shows how slowly another program on the worker writes meanwhile.
 
+## The web UI
+
+`ui.mjs` clicks through job keys, the machine's switch and the LAN address in headless Chrome, while a job runs. It needs a fresh `ui.sh` each time,
+since it revokes the key. The session is one of the VM's; the folder has to be in the repo, where the sandboxed `node` can read it.
+
+```sh
+out=target/e2e/ui; mkdir -p $out
+scripts/e2e/jobs/vm.sh open 19444 &             # Driftwatch in the guest, at a port of this machine's 127.0.0.1
+google-chrome-stable --headless=new --remote-debugging-port=9377 --user-data-dir=$PWD/$out/chrome --hide-scrollbars \
+	--host-resolver-rules='MAP logs.lab:9443 127.0.0.1:19444' --ignore-certificate-errors about:blank &
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh' && (umask 077; scripts/e2e/jobs/vm.sh ssh 'cat /root/session' >$out/session)
+node scripts/e2e/jobs/ui.mjs $out $out/session  # screenshots go to $out
+crane export --platform linux/amd64 ghcr.io/moudoux/driftwatch:<a build from before jobs> - | tar -xO usr/local/bin/driftwatch >$out/old
+scripts/e2e/jobs/vm.sh put $out/old /usr/local/bin/driftwatch-old
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh old' && node scripts/e2e/jobs/ui.mjs $out $out/session old
+scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh down'
+```
+
 `AWS_LC_SYS_USE_SYSTEM=0` matters on Arch, whose own AWS-LC the guest doesn't have.
