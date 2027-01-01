@@ -19,7 +19,24 @@ pub fn serve(docker: &FakeDocker) -> Client {
     };
     let server = Arc::new(Server::new(settings, OWN_ID.into()));
     let listener = UnixListener::bind(&listen).unwrap();
-    tokio::spawn(async move { axum::serve(listener, router(server)).await });
+    let docker = docker.clone();
+    let older = move |answer: Response| {
+        let older = docker.with(|w| w.before_tests);
+        async move {
+            let (head, body) = answer.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            match older {
+                true => Response::from_parts(
+                    head,
+                    axum::body::Body::from(text.replace(r#""tests":true,"#, "")),
+                ),
+                false => Response::from_parts(head, axum::body::Body::from(body)),
+            }
+        }
+    };
+    let routes = router(server).layer(axum::middleware::map_response(older));
+    tokio::spawn(async move { axum::serve(listener, routes).await });
     Client::new(listen, "docker-jobs")
 }
 
@@ -107,6 +124,35 @@ async fn a_job_becomes_exactly_these_requests() {
         assert_eq!(w.containers[&name("-keeper")].state, "running");
         assert_eq!(w.containers[&name("")].state, "created");
     });
+}
+
+/// Whatever image it names, and although none was pulled.
+#[tokio::test]
+async fn a_test_runs_only_this_program() {
+    let docker = FakeDocker::start();
+    let jobs = serve(&docker);
+    let mut test = crate::jobs::tests::test_job();
+    test.image_id = image_id('a');
+    put(&jobs, &test).await.unwrap();
+    let made = docker.bodies("/containers/create");
+    assert_eq!(
+        made[1],
+        json!({
+            "Image": image_id('0'), "Entrypoint": ["/usr/local/bin/driftwatch"], "Cmd": ["job-test"],
+            "User": "0:0", "Labels": {"driftwatch.job": ID}, "Healthcheck": {"Test": ["NONE"]},
+            "HostConfig": {
+                "Mounts": [{"Type": "volume", "Source": format!("driftwatch-job-{ID}-mount-0"), "Target": "/files",
+                            "ReadOnly": false, "VolumeOptions": {"NoCopy": true}}],
+                "NetworkMode": "none", "ReadonlyRootfs": true, "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"], "Memory": 268_435_456, "MemorySwap": 268_435_456,
+                "PidsLimit": 64, "RestartPolicy": {"Name": "no"},
+                "LogConfig": {"Type": "local", "Config": {"max-size": "10m", "max-file": "3"}},
+            },
+        })
+    );
+    test.args = vec!["sh".into()];
+    let refused = put(&jobs, &test).await.unwrap_err();
+    assert_eq!(refused.reason, Some(Reason::BadRequest));
 }
 
 #[tokio::test]
@@ -235,6 +281,7 @@ async fn containers_of_others_are_left_alone() {
             request: json!({"Labels": labels}),
             state: "running",
             exit_code: 0,
+            started: crate::jobs::fake_docker::STARTED,
         };
         docker.with(|w| w.containers.insert(name.clone(), other));
         for (method, path) in [
@@ -502,4 +549,17 @@ async fn it_ends_only_when_dockers_socket_stays_dead() {
         .await
         .expect("it has to end")
         .unwrap();
+}
+
+#[test]
+fn a_mount_that_fails_is_not_quoted() {
+    // As Docker 29.10.2 says it.
+    let said = "error while mounting volume '/var/lib/docker/volumes/v/_data': failed to mount local volume: mount \
+                :/hunter2/0:/var/lib/docker/volumes/v/_data, flags: 0x6, data: addr=172.30.0.10,port=20492: connection refused";
+    assert_eq!(
+        brief(said),
+        "Docker couldn't mount the files: connection refused"
+    );
+    let other = "exec: \"process\": executable file not found in $PATH";
+    assert_eq!(brief(other), other);
 }

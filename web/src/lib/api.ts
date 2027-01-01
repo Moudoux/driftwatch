@@ -12,6 +12,7 @@ import type {
   JobPermissions,
   Machine,
   MachineJobs,
+  MachineTestReport,
   MachineStatus,
   McpActivity,
   McpKey,
@@ -160,6 +161,8 @@ export const api = {
   setMachineJobs: (id: string, change: { accepts: boolean } | { turnOn: boolean } | { turnOff: boolean } | { limits: JobLimits }) =>
     put<{ accepts: boolean; turnOn: boolean; turnOff: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
   /** Checked now, which can take seconds. */
+  machineTest: (id: string) => get<MachineTestReport | null>(`/machines/${encodeURIComponent(id)}/jobs/test`),
+  testMachine: (id: string) => post<{ ok: true }>(`/machines/${encodeURIComponent(id)}/jobs/test`),
   jobLan: () => get<JobLan>("/jobs/lan"),
   jobs: (before?: string) => get<JobPage>(`/jobs${before ? `?before=${encodeURIComponent(before)}` : ""}`),
   turnOff: () => get<TurnOffPlan[]>("/jobs/turn-off"),

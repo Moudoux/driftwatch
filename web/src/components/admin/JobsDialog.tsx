@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import { api } from "../../lib/api";
-import { bytes } from "../../lib/format";
+import { bytes, sentence } from "../../lib/format";
 import type { AgentRow, MachineJobs } from "../../lib/types";
 import { Button, Card, ErrorNote, Footnote, Loading, Modal, ModalActions, Note, SettingRow, toast } from "../ui";
 import { TurnOff } from "../TurnOff";
 import { LimitFields, useLimits } from "./Limits";
-
-const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
+import { MachineTest } from "./MachineTest";
 
 /** Whether a machine accepts jobs, how much one may use, and what its agent says about that. The switches work at once. */
 export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClose: () => void; onSaved: () => void }) {
@@ -110,6 +109,16 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
             )}
           </Card>
           {jobs.power && jobs.turnOff && <TurnOff all machine={agent.id} name={() => agent.name} />}
+          <MachineTest
+            machine={agent.id}
+            unable={
+              jobs.problem
+                ? "It can be tested once it is ready for jobs."
+                : jobs.worker?.tests
+                  ? null
+                  : "Its agent or docker-jobs is too old for a test. Update both to this version."
+            }
+          />
           <LimitFields
             of={limits}
             hint="A job that asks for more is refused. One that doesn't ask gets all CPUs, 80% of the memory and 24 hours, or the limit if that is lower."

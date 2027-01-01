@@ -153,6 +153,30 @@ impl AgentClient {
             .unwrap_or_else(|_| Err(Refused::silent("the agent didn't answer in time")))
     }
 
+    /// How long an answer takes that the agent has at once: the median of some over one connection, without its handshakes.
+    pub async fn response_time(&self) -> Result<Duration> {
+        const TIMES: usize = 9;
+        let ask = async {
+            let io = hyper_util::rt::TokioIo::new(self.connect().await?);
+            let (mut sender, connection) = hyper::client::conn::http1::handshake(io).await?;
+            let connection = tokio::spawn(connection);
+            let mut times = vec![];
+            for _ in 0..TIMES {
+                let request = http::get("/v1/jobs/ping", &pki::agent_san(&self.id))?;
+                let start = std::time::Instant::now();
+                http::read_ok_within(sender.send_request(request).await?, 1 << 10).await?;
+                times.push(start.elapsed());
+                sender.ready().await?;
+            }
+            connection.abort();
+            times.sort_unstable();
+            Ok(times[TIMES / 2])
+        };
+        tokio::time::timeout(Duration::from_secs(15), ask)
+            .await
+            .context("its agent answers too slowly")?
+    }
+
     async fn connect(&self) -> Result<TlsStream<TcpStream>> {
         let host = self.dial_host();
         let addr = dns::resolve(&host, self.port, self.dns)

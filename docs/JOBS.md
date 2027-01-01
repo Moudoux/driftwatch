@@ -574,8 +574,8 @@ removed.
 
 ## Web UI
 
-- **Settings → Agents → a machine → Jobs**: accept jobs, turn on for jobs and turn off afterwards (both only with power control), limits, and why the machine can't run any. Later: LAN or
-  Tailscale, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
+- **Settings → Agents → a machine → Jobs**: accept jobs, turn on for jobs and turn off afterwards (both only with power control), limits, and why the machine can't run any. Later: LAN or Tailscale.
+- **Test**, in the same dialog: a small mount that Driftwatch itself submits. See below.
 - **When a machine is turned off, or why it stays on** is on the Jobs page, on the machine's own page and beside the switch. That no job turned it on is said only
   beside the switch.
 - **Settings → Job keys**: the keys with their limits, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
@@ -586,6 +586,24 @@ removed.
   job has a page of its own with how it ended, its settings, the CPUs, memory and run time that it got, and its log, which is live while it runs and the stored one afterwards. The log says
   if its start is cut off or its end is missing, and if there is none, why. Cancelling asks first. The arguments are nowhere: they aren't
   stored.
+
+### The Test button
+
+It shows the LAN address, the response time of the control link, how fast the machine reads and writes one file of 32 MiB, and how many files of 4 KiB it reads
+and writes each second. If something doesn't work, it says which part: Driftwatch, the machine, the LAN address, the mount, reading, writing or the small files.
+
+- **It is a small job.** Driftwatch is the submitter and serves the files from memory (`/dev/shm`). The container is the agent's own image, so nothing is pulled. It has no
+  network and no capabilities, and a read-only root. `docker-jobs` decides what runs in it, whatever the request says.
+- **An app's own job can be slower**, since its files take one way more: from the app to Driftwatch.
+- **What is read was never on the machine before, and every write is synced**, so the numbers aren't those of its cache. It writes the inverse of what it read, and
+  Driftwatch compares the checksum: every byte went both ways.
+- **It never waits.** It is refused while a job waits or runs, while something of an earlier one is left, and while the machine shuts down. Otherwise it begins at once or fails. So it never
+  turns a machine on. It works also if the machine doesn't accept jobs, to try it first.
+- **A job that comes meanwhile waits**, and says why. The machine isn't turned off during a test, and its 10 minutes start over afterwards.
+- **It is a marked row in `jobs`** (`test` in `spec`). Everything that keeps jobs apart, and removes what is left after a restart, goes by these rows, so a test needs none
+  of its own. Lists, keys and their limits leave it out, and the row goes with the last of it on the machine.
+- **After a restart of Driftwatch it is over**, and the agent removes what it has of it. After a restart of the agent it goes on. Its result is in memory only, the last one of each
+  machine.
 
 ## Changes to existing rules
 
@@ -652,7 +670,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **Stored logs, the Jobs page, limits, turning on and turning off are done.**
+   `user = image`. **All but `user = image` is done.**
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -946,6 +964,28 @@ The other rules are tested with the fake button, which counts presses: a login t
 collector that has stopped, a machine that somebody else started, a job that never ran, a press in the UI before and at the same time, a press without an
 answer, a button that refuses the login, and a restart at each point.
 
+### The Test button (phase 2, 2027-01-01)
+
+In the virtual machine, with everything on one computer, so the speeds only say that the test measures the right thing (`t13.sh`, `ui.mjs`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| Its numbers are those of a job | Five tests: 620 to 700 MB/s read, 620 to 730 written, 1,200 to 1,700 small files read each second, 1,900 to 2,200 written. A job through `dw` right after them wrote 1 GiB with 500 MB/s, and 1,300 small files each second. It takes 2 s |
+| Driftwatch and the worker in two virtual machines | 90 to 117 MB/s read and 136 written, 780 small files read each second and 1,200 written |
+| A file that the worker never had isn't read from its cache | 32 MiB arrive in 32 reads. Control: the second time there are none, at 18 GB/s. `O_DIRECT` avoids the cache too, and isn't needed. Reading back what was just written came from the cache in 1 of 3 |
+| Files in `/dev/shm` of a read-only container | Work. Docker gives it 64 MB. If it is too small or missing, the test says so |
+| Driftwatch, and then the agent, killed at ten moments during a test | Nothing left on the worker, in the database or in memory. The next test works |
+| A job beside a test | One that comes meanwhile waits, then ends well. While a job runs, the test is refused |
+| The machine can't reach the LAN address; a reverse proxy without `Upgrade`; a port that refuses the mount | Each fails with its own part, and leaves nothing |
+| An agent, and then a `docker-jobs`, from before the button | The button is off and says so. Jobs still run |
+| The dialog in Chrome, also on a phone | Works, and shows the same numbers as the API |
+
+Found on the way:
+
+- **A job whose mount hangs could stay for 2 minutes after it was cancelled.** While Docker mounts something for a container, it doesn't answer about that container, so the agent
+  couldn't say how it is, and Driftwatch asked that before it had the job removed. Now the `DELETE` comes first: the port goes dead, and the mount ends at once.
+- **Docker's error for a mount that failed has the export path in it**, which is a secret of the job. Only the reason is passed on now.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -1001,10 +1041,11 @@ refuse unknown fields in what they are sent, so a new field has to be left out w
 
 | Request | Body, answer |
 |---|---|
-| `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `jobs` (each with `id`, `port` and the fields of an event) |
+| `GET /v1/jobs` | `ready`, `problem` (why not), `holding`, `idShift`, `ports` (`first`, `count`), `arch`, `cpus`, `memoryMb`, `tests` (it and `docker-jobs` know `test`), `jobs` (each with `id`, `port` and the fields of an event) |
 | `PUT /v1/jobs` | `{"jobs": {"<id>": {"port", "timeout", "data"}}}`: every job that exists on this machine. The agent goes on with these from what Docker has, takes the new `data` for those it runs already, and removes all others. Needed while `holding` is true. Answers like `GET` |
-| `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
+| `POST /v1/jobs/{id}` | `image`, `args`, `env` (with values), `workdir`, `user`, `mounts`, `scratch`, `network`, `cpus`, `memoryMb`, `timeout`, `port`, `exportPath`, `data`, and `test` for the Test button: the image is then the agent's own, and there is one mount at `/files` and no `args`. 202, and the rest comes as events. 409 while `holding`, or if the id or port is taken |
 | `GET /v1/jobs/{id}/events` | NDJSON. Each line is the whole state, the first one at once: `phase`, `detail`, `imageId`, `startedAt` (Unix microseconds), `exitCode`, `oomKilled`, `reason`, `message`. In between, `{"type": "ping"}` every 15 s. 410 for a job that the agent doesn't have |
+| `GET /v1/jobs/ping` | 204 at once, to measure the response time |
 | `DELETE /v1/jobs/{id}` | Port dead, containers killed and removed, then the volumes. 204 when all of it is gone, also if there was nothing. 409 while `holding` |
 
 - `data` is where the job's streams go: `address` (an IP address and port), `serverName`, `ca` (PEM, left out for a public one),
@@ -1022,7 +1063,9 @@ Signed in, as for all of the web UI's API:
 | `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`, `defaultOpen`, `maxOpen`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
 | `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
-| `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `turnOff`, `hostData` (it says who logs in), `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
+| `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `turnOff`, `hostData` (it says who logs in), `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`, `tests`: it is new enough for a test), `problem` (why it can't run jobs) |
+| `POST /api/machines/{id}/jobs/test` | Begins a test. 202, or 409 with the reason |
+| `GET /api/machines/{id}/jobs/test` | The last test since Driftwatch started, or `null`: `startedAt`, `running` (something of it is left), `decided`, `lan`, `response` (microseconds), `read` and `write` (bytes each second), `smallRead` and `smallWrite` (files each second), each `null` until it is known, and `failed` with its `part` (`driftwatch`, `machine`, `lan`, `mount`, `read`, `write`, `smallFiles`) and `message` |
 | `PUT /api/machines/{id}/jobs` | `accepts`, `turnOn` and `turnOff` (400 without power control), `limits`: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
@@ -1052,7 +1095,7 @@ On its Unix socket, for the agent only:
 
 | Request | Body, answer |
 |---|---|
-| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `remapped` (Docker shifts ids), `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
+| `GET /jobs` | `ready`, `problem`, `address`, `ports`, `arch`, `cpus`, `memoryMb`, `remapped` (Docker shifts ids), `tests` (it knows `test`), `jobs` (`id`, and `container` and `keeper` with `state`, `exitCode`, `oomKilled`, `startedAt`, `finishedAt`) |
 | `POST /images/pull` | `image`. Answers `imageId` and `note` |
 | `PUT /jobs/{id}` | As `POST /v1/jobs/{id}`, without `timeout` and `data`, with `imageId`. Makes the volumes, the keeper and the container. 409 if something with the job's names exists |
 | `POST /jobs/{id}/start` | |
@@ -1076,6 +1119,7 @@ On its Unix socket, for the agent only:
 | A control stream without an answer | 45 seconds |
 | Stored logs | The last 1 MiB of each job, 30 days, 100 MiB in total |
 | Ports of an agent | 16, from 20490 |
+| A test | 3 minutes at most, 45 seconds until the first stream arrives |
 | Network | Internet |
 | Submitter runs as root | The job is container root, without capabilities |
 | Mounts, scratch folders | At most 32 each |

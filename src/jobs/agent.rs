@@ -80,6 +80,9 @@ pub struct StartJob {
     pub port: u16,
     pub export_path: Secret,
     pub data: Target,
+    /// See [`Job::test`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 /// A job that exists, in `PUT /v1/jobs`.
@@ -113,6 +116,9 @@ pub struct Worker {
     pub arch: String,
     pub cpus: u32,
     pub memory_mb: u64,
+    /// It and its `docker-jobs` can run a test.
+    #[serde(default)]
+    pub tests: bool,
     pub jobs: Vec<Listed>,
 }
 
@@ -252,6 +258,8 @@ pub fn routes(settings: Settings) -> Router {
 fn router(jobs: Shared) -> Router {
     Router::new()
         .route("/v1/jobs", get(overview).put(known))
+        // How long an answer takes. Not the id of a job, which is longer.
+        .route("/v1/jobs/ping", get(async || StatusCode::NO_CONTENT))
         .route("/v1/jobs/{id}", post(start).delete(remove))
         .route("/v1/jobs/{id}/events", get(events))
         .layer(DefaultBodyLimit::max(4 << 20))
@@ -424,8 +432,10 @@ impl Jobs {
             })
             .collect();
         jobs.sort_by(|a, b| a.id.cmp(&b.id));
-        let (arch, cpus, memory_mb) =
-            docker.map_or_else(|_| Default::default(), |d| (d.arch, d.cpus, d.memory_mb));
+        let (arch, cpus, memory_mb, tests) = docker.map_or_else(
+            |_| Default::default(),
+            |d| (d.arch, d.cpus, d.memory_mb, d.tests),
+        );
         Worker {
             ready: problem.is_none(),
             problem,
@@ -435,6 +445,7 @@ impl Jobs {
             arch,
             cpus,
             memory_mb,
+            tests,
             jobs,
         }
     }
@@ -458,6 +469,7 @@ impl Jobs {
             memory_mb: job.memory_mb,
             port,
             export_path: job.export_path,
+            test: job.test,
         };
         job.check(self.range)?;
         let problem = self.deaf.lock().unwrap().clone();
@@ -681,19 +693,23 @@ impl Run {
         if !job.mounts.is_empty() {
             streams.check().await?;
         }
-        self.set(|s| s.detail = Some("pulling the image".into()));
-        let pull = Pull {
-            image: job.image.clone(),
-        };
-        let pulled: Pulled = docker
-            .json(Method::POST, "/images/pull", Some(&pull), None)
-            .await
-            .map_err(failure)?;
-        self.set(|s| {
-            s.detail = pulled.note.or(Some("mounting the files".into()));
-            s.image_id = Some(pulled.image_id.clone());
-        });
-        job.image_id = pulled.image_id;
+        if job.test {
+            self.set(|s| s.detail = Some("mounting the files".into()));
+        } else {
+            self.set(|s| s.detail = Some("pulling the image".into()));
+            let pull = Pull {
+                image: job.image.clone(),
+            };
+            let pulled: Pulled = docker
+                .json(Method::POST, "/images/pull", Some(&pull), None)
+                .await
+                .map_err(failure)?;
+            self.set(|s| {
+                s.detail = pulled.note.or(Some("mounting the files".into()));
+                s.image_id = Some(pulled.image_id.clone());
+            });
+            job.image_id = pulled.image_id;
+        }
         docker
             .bytes(Method::PUT, &self.path(""), Some(&job), Some(CREATE))
             .await

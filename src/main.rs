@@ -25,10 +25,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[tokio::main]
 async fn main() {
     make_undumpable();
+    let log = EnvFilter::try_from_env("DRIFTWATCH_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // `driftwatch=debug` would mean the file server too, which logs every call with its handles.
+    let calm = "driftwatch_nfs=info".parse().expect("a directive");
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_env("DRIFTWATCH_LOG").unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+        .with_env_filter(log.add_directive(calm))
         .with_target(false)
         .init();
 
@@ -56,6 +57,14 @@ async fn run(mut cli: Cli) -> Result<()> {
         Command::Healthcheck => healthcheck(&cli).await,
         Command::Keeper { mounts, scratch } => {
             std::process::exit(jobs::keeper::run(mounts, scratch).await?)
+        }
+        Command::JobTest => {
+            let say = |line: &jobs::tester::Line| {
+                println!("{}", serde_json::to_string(line)?);
+                Ok(())
+            };
+            let files = std::path::Path::new(jobs::tester::FILES);
+            std::process::exit(jobs::tester::run(files, say)?)
         }
         Command::Version => {
             println!("driftwatch {VERSION}");

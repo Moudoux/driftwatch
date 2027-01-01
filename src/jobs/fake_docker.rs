@@ -22,9 +22,16 @@ pub struct Container {
     pub request: Value,
     pub state: &'static str,
     pub exit_code: i64,
+    /// Unix seconds. The times of its log lines follow it.
+    pub started: i64,
 }
 
+/// When its containers start, unless `World::real_time` is set: 2027-01-01.
+pub const STARTED: i64 = 1_798_761_600;
+
 pub struct World {
+    /// Containers start when they do, for tests in which a job's run time counts.
+    pub real_time: bool,
     /// Method, path with query, and body of every request that changes something.
     pub changes: Vec<(Method, String, Value)>,
     pub containers: BTreeMap<String, Container>,
@@ -50,6 +57,12 @@ pub struct World {
     pub logs_read: Vec<String>,
     /// Docker can't read the log of a job's own container.
     pub log_fails: bool,
+    /// The kernel waits for an answer to the keeper's mount. Until then, Docker says nothing about that container. Ends with an
+    /// error, as when the port goes dead.
+    pub mount_hangs: bool,
+    mounting: bool,
+    /// `docker-jobs` is from before tests of a machine.
+    pub before_tests: bool,
 }
 
 #[derive(Clone)]
@@ -78,8 +91,10 @@ impl FakeDocker {
             request: json!({"Image": image_id('0'), "Labels": {}}),
             state: "running",
             exit_code: 0,
+            started: STARTED,
         };
         let world = World {
+            real_time: false,
             changes: vec![],
             containers: [(OWN_ID.to_string(), own)].into(),
             volumes: BTreeMap::new(),
@@ -94,6 +109,9 @@ impl FakeDocker {
             start_fails: false,
             logs_read: vec![],
             log_fails: false,
+            mount_hangs: false,
+            mounting: false,
+            before_tests: false,
         };
         let fake = Self {
             world: Arc::new(Mutex::new(world)),
@@ -121,6 +139,7 @@ impl FakeDocker {
             request: json!({"Image": "ghcr.io/example/app:1", "Labels": labels}),
             state: "running",
             exit_code: 0,
+            started: STARTED,
         };
         self.with(|w| w.containers.insert(name.into(), other));
     }
@@ -168,15 +187,18 @@ fn job_log(
         let so_far = world.lock().unwrap().log.len();
         let mut sent = tail.map_or(0, |tail| so_far.saturating_sub(tail));
         loop {
-            let (new, runs) = {
+            let (new, runs, started) = {
                 let w = world.lock().unwrap();
-                let runs = w.containers.get(&name).is_some_and(|c| c.state == "running");
-                (w.log[sent.min(w.log.len())..].to_vec(), runs)
+                let its = w.containers.get(&name);
+                let runs = its.is_some_and(|c| c.state == "running");
+                let started = its.map_or(STARTED, |c| c.started);
+                (w.log[sent.min(w.log.len())..].to_vec(), runs, started)
             };
             sent += new.len();
             for (ms, text) in new {
                 let (s, ms) = (ms / 1000, ms % 1000);
-                yield Ok(frame(&format!("2027-01-01T00:00:{s:02}.{ms:03}000000Z {text}")));
+                let at = rfc3339(started + i64::from(s)).replace('Z', "");
+                yield Ok(frame(&format!("{at}.{ms:03}000000Z {text}")));
             }
             if !follow || !runs {
                 return;
@@ -186,11 +208,17 @@ fn job_log(
     }
 }
 
+fn rfc3339(seconds: i64) -> String {
+    let time = time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
+    let format = &time::format_description::well_known::Rfc3339;
+    time.format(format).unwrap()
+}
+
 fn inspect(c: &Container) -> Value {
     let started = if c.state == "created" {
-        "0001-01-01T00:00:00Z"
+        "0001-01-01T00:00:00Z".into()
     } else {
-        "2027-01-01T00:00:00Z"
+        rfc3339(c.started)
     };
     json!({
         "Image": c.request["Image"],
@@ -226,6 +254,20 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
         let whole = head.uri.path_and_query().unwrap().to_string();
         let change = (head.method.clone(), whole, body.clone());
         world.lock().unwrap().changes.push(change);
+    }
+    let starts = {
+        let mut w = world.lock().unwrap();
+        let starts = w.mount_hangs && path.ends_with("-keeper/start");
+        w.mounting |= starts;
+        starts
+    };
+    let waits = |w: &World| w.mounting && w.mount_hangs;
+    while (starts || path.ends_with("-keeper/json")) && waits(&world.lock().unwrap()) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if starts {
+        let why = "failed to mount local volume: mount :/hunter2/0:/var/lib/x, flags: 0x6, data: addr=1: input/output error";
+        return no(StatusCode::INTERNAL_SERVER_ERROR, why);
     }
     while path == "/images/create" && world.lock().unwrap().pull_waits {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -294,7 +336,21 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
             let said = [Ok::<_, std::convert::Infallible>(frame(w.keeper_says))];
             let said = futures_util::stream::iter(said);
             if runs {
-                Body::from_stream(said.chain(futures_util::stream::pending())).into_response()
+                // It ends with the container.
+                let (world, name) = (Arc::clone(&world), name.to_string());
+                let ends = futures_util::stream::once(async move {
+                    let runs = || {
+                        let w = world.lock().unwrap();
+                        w.containers
+                            .get(&name)
+                            .is_some_and(|c| c.state == "running")
+                    };
+                    while runs() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(Bytes::new())
+                });
+                Body::from_stream(said.chain(ends)).into_response()
             } else {
                 Body::from_stream(said).into_response()
             }
@@ -357,12 +413,14 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
                 request: body,
                 state: "created",
                 exit_code: 0,
+                started: STARTED,
             };
             w.containers.insert(name, made);
             (StatusCode::CREATED, Json(json!({"Id": "x"}))).into_response()
         }
         ("POST", ["containers", name, "start"]) => {
             let keeper = name.ends_with("-keeper");
+            let real_time = w.real_time;
             let (fails, ready) = (w.start_fails, w.keeper_says == "ready");
             let Some(c) = w.containers.get_mut(*name) else {
                 return gone();
@@ -374,6 +432,9 @@ async fn answer(State(world): State<Arc<Mutex<World>>>, request: Request) -> Res
                 (c.state, c.exit_code) = ("exited", 1);
             } else {
                 c.state = "running";
+            }
+            if real_time {
+                c.started = time::OffsetDateTime::now_utc().unix_timestamp();
             }
             StatusCode::NO_CONTENT.into_response()
         }

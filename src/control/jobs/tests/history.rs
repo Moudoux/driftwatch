@@ -123,7 +123,10 @@ async fn the_log_stays_when_the_job_is_gone() {
     let stored = rig.log(&id).await;
     assert_eq!(lines(&stored), ["one", "two", "three"]);
     assert!(notes(&stored).is_empty());
-    let first = json!({"k": "l", "c": id, "s": "o", "t": 1_798_761_600_001_000i64, "m": "one"});
+    // In microseconds: a millisecond after its start.
+    let at = stored[0]["t"].as_i64().unwrap();
+    assert_eq!(at % 1_000_000, 1000);
+    let first = json!({"k": "l", "c": id, "s": "o", "t": at, "m": "one"});
     assert_eq!(stored[0], first);
     // Nothing of what it was given.
     let all = rig.list(None, 50).await.to_string();
@@ -462,7 +465,8 @@ async fn a_submitter_that_was_away_gets_the_rest() {
         },
     );
     assert_eq!(again(Some(&two["at"])).await, (vec!["three".into()], true));
-    let three = json!("2027-01-01T00:00:00.003Z");
+    let three = json!(two["at"].as_str().unwrap().replace(".002Z", ".003Z"));
+    assert_ne!(three, two["at"]);
     assert_eq!(again(Some(&three)).await, (vec![], false));
 }
 

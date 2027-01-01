@@ -21,9 +21,12 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
+use super::probe::Part;
 use super::turn_off;
 use super::turn_on::{self, Why};
-use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, until};
+use super::{
+    Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, probe, until,
+};
 use crate::control::App;
 use crate::control::auth::{hash, random_token};
 use crate::control::db::jobs::{Given, JobRow};
@@ -39,6 +42,10 @@ use crate::jobs::unix::Refused;
 const QUICK: Duration = Duration::from_secs(30);
 /// Docker may take its time to stop and remove containers: the agent itself waits for 5 minutes.
 const REMOVE: Duration = Duration::from_secs(310);
+
+/// For people: the agent refuses a test that it doesn't know only after it was sent, and without these words.
+pub const TOO_OLD: &str =
+    "its agent or docker-jobs is too old for a test. Update both to this version";
 
 /// Starts the task of a machine, or wakes it.
 pub fn ensure(app: &App, machine: &str) {
@@ -206,10 +213,17 @@ impl Link {
                 Some(live) => self.carry_on(&live, None).await?,
                 // Over, but its machine was away then.
                 None => {
-                    self.remove(&row.id, self.app.jobs.times.answer).await?;
+                    let for_log = (!row.test).then_some(self.app.jobs.times.answer);
+                    self.remove(&row.id, for_log).await?;
                     self.app.db.end_job(&row.id, row.state, true)?;
                 }
             }
+            return Ok(Turn::More);
+        }
+        // Before any job, which can only have come after it. And before anything that turns a machine on.
+        let tests = rows.iter().filter(|r| r.test);
+        if let Some(live) = tests.filter_map(|r| self.app.jobs.get(&r.id)).next() {
+            self.test(&live).await?;
             return Ok(Turn::More);
         }
         let waiting: Vec<(Arc<Live>, bool)> = rows
@@ -374,14 +388,30 @@ impl Link {
         };
         let machine = self.app.db.job_machine(&self.machine)?;
         let limits = machine.limits.and(key.limits);
-        let (cpus, memory_mb, got) = limits::at_start(&live.spec, limits, worker);
 
         let Some(port) = self.port(worker)? else {
             live.change(|v| v.ask = None);
             self.give_back(live);
             return Err(anyhow!("every port of the agent is in use"));
         };
+        self.give(live, worker, &way, env, limits, port).await
+    }
+
+    /// The agent gets it now.
+    async fn give(
+        &mut self,
+        live: &Arc<Live>,
+        worker: &Worker,
+        way: &lan::Way,
+        env: BTreeMap<String, Secret>,
+        limits: limits::Limits,
+        port: u16,
+    ) -> Result<()> {
+        let (cpus, memory_mb, got) = limits::at_start(&live.spec, limits, worker);
         let export_path = format!("/{}", random_token());
+        if let Some(test) = &live.test {
+            test.serve(worker.id_shift, &export_path)?;
+        }
         let token = random_token();
         let agent_hash = hash(&token);
         self.app.db.give_job(
@@ -422,13 +452,76 @@ impl Link {
             timeout: got.timeout,
             port,
             export_path: Secret(export_path),
-            data: data(&way, token),
+            data: data(way, token),
+            test: live.test.is_some(),
         };
         self.carry_on(live, Some(job)).await
     }
 
+    /// A test, from its beginning to its end. It fails where a job would wait.
+    async fn test(&mut self, live: &Arc<Live>) -> Result<()> {
+        if std::mem::replace(&mut live.seat.lock().unwrap().taken, true) {
+            return Ok(());
+        }
+        self.waiting(&Why::new(probe::BUSY));
+        let done = match self.before_test(live).await {
+            Ok((worker, way, port)) => {
+                let (env, limits) = (BTreeMap::new(), limits::Limits::default());
+                self.give(live, &worker, &way, env, limits, port).await
+            }
+            Err((part, why)) => {
+                if let Some(test) = &live.test {
+                    test.fails_at(part);
+                }
+                let failed = Outcome::failed(State::Failed, Reason::Internal, why);
+                self.over_before_it_began(live, failed)
+            }
+        };
+        self.waiting(&Why::default());
+        done
+    }
+
+    /// Everything that a test needs, or what is wrong.
+    async fn before_test(
+        &mut self,
+        live: &Arc<Live>,
+    ) -> Result<(Worker, lan::Way, u16), (Part, String)> {
+        let machine = |e: anyhow::Error| (Part::Machine, format!("{e:#}"));
+        let test = live.test.as_ref().context("not a test").map_err(machine)?;
+        if let Some(why) = turn_on::shutting_down(&self.app, &self.machine).map_err(machine)? {
+            return Err((Part::Machine, why.detail.unwrap_or_default()));
+        }
+        let worker = self.hello(None).await.map_err(machine)?;
+        if !worker.ready {
+            let why = worker.problem.unwrap_or_else(|| "no reason given".into());
+            return Err((Part::Machine, format!("it isn't ready for jobs: {why}")));
+        }
+        if !worker.tests {
+            return Err((Part::Machine, TOO_OLD.into()));
+        }
+        let agent = self.agent().await.map_err(machine)?;
+        if let Target::Remote(agent) = &agent.target {
+            let time = agent.response_time().await.map_err(machine)?;
+            probe::answered(&self.app, live, time);
+        }
+        let way = self
+            .way()
+            .await
+            .map_err(|e| (Part::Lan, format!("{e:#}")))?;
+        probe::found_lan(&self.app, live, way.address);
+        let port = self.port(&worker).map_err(machine)?;
+        let port =
+            port.ok_or_else(|| (Part::Machine, "every port of its agent is in use".into()))?;
+        let here = |e: String| (Part::Driftwatch, e);
+        test.make_files(&self.app.jobs.shm).await.map_err(here)?;
+        let now = crate::control::db::now();
+        let mut ports = self.app.jobs.tested_ports.lock().unwrap();
+        ports.insert((self.machine.clone(), port), now);
+        Ok((worker, way, port))
+    }
+
     /// The job waits again. If its end was decided in between, that was left to this task.
-    fn give_back(&self, live: &Live) {
+    fn give_back(&self, live: &Arc<Live>) {
         {
             let mut seat = live.seat.lock().unwrap();
             (seat.taken, seat.given, seat.on_worker) = (false, None, None);
@@ -441,7 +534,7 @@ impl Link {
         }
     }
 
-    fn over_before_it_began(&self, live: &Live, outcome: Outcome) -> Result<()> {
+    fn over_before_it_began(&self, live: &Arc<Live>, outcome: Outcome) -> Result<()> {
         decide(&self.app, live, outcome);
         let outcome = live.outcome().context("it was just decided")?;
         end(&self.app, live, &outcome, true);
@@ -477,7 +570,11 @@ impl Link {
     /// The one that was unused the longest: the kernel shares its client between mounts with the same address and port.
     fn port(&self, worker: &Worker) -> Result<Option<u16>> {
         let used = self.app.db.job_ports(&self.machine)?;
-        let last = |port: u16| used.iter().find(|(p, _)| *p == port).map(|(_, at)| *at);
+        let tested = self.app.jobs.tested_ports.lock().unwrap();
+        let last = |port: u16| {
+            let job = used.iter().find(|(p, _)| *p == port).map(|(_, at)| *at);
+            job.max(tested.get(&(self.machine.clone(), port)).copied())
+        };
         let taken = |port: u16| worker.jobs.iter().any(|j| j.port == port);
         Ok(worker
             .ports
@@ -520,6 +617,8 @@ impl Link {
             }
         }
         let removed = loop {
+            // What a test printed is read already.
+            let for_log = live.test.is_none().then_some(for_log);
             match self.remove(&live.id, for_log).await {
                 Ok(()) => break true,
                 Err(e) => {
@@ -537,25 +636,42 @@ impl Link {
         Ok(())
     }
 
-    /// `for_log`: how long reading the end of its log may take.
-    async fn remove(&mut self, id: &JobId, for_log: Duration) -> Result<()> {
-        // Before `hello`: an agent that gets the list of jobs removes this one, since it isn't in it any more.
-        self.keep_log(id, for_log).await?;
+    /// `for_log`: how long reading the end of its log may take. `None`: it isn't stored.
+    async fn remove(&mut self, id: &JobId, for_log: Option<Duration>) -> Result<()> {
+        // First: an agent that gets the list of jobs removes this one too, since it isn't in it any more.
+        if let Some(limit) = for_log {
+            self.keep_log(id, limit).await?;
+        }
+        // Without asking how the agent is: while a mount hangs, Docker says nothing about its container, and so the agent
+        // doesn't answer. This makes the port dead, which ends the mount.
+        let Err(e) = self.delete(id).await else {
+            return Ok(());
+        };
+        if !e.is(StatusCode::CONFLICT) {
+            return Err(e.into());
+        }
+        // It has restarted, and doesn't know yet which jobs exist.
+        self.introduced = false;
         self.hello(None).await?;
-        let machine = self.agent().await?;
+        Ok(self.delete(id).await?)
+    }
+
+    async fn delete(&mut self, id: &JobId) -> Result<(), Refused> {
+        let machine = self.agent().await.map_err(Refused::silent)?;
         let Target::Remote(agent) = &machine.target else {
-            return Err(anyhow!("only machines with an agent can run jobs"));
+            return Err(Refused::silent("only machines with an agent can run jobs"));
         };
         let path = format!("/v1/jobs/{id}");
         let removed = agent
             .ask_job(Method::DELETE, &path, None::<&()>, REMOVE)
             .await;
-        if let Err(e) = removed {
-            // It may have restarted since.
-            self.introduced &= !e.is(StatusCode::CONFLICT);
-            return Err(e.into());
+        if removed
+            .as_ref()
+            .map_or_else(|e| e.status.is_some(), |_| true)
+        {
+            self.seen = Instant::now();
         }
-        Ok(())
+        removed.map(drop)
     }
 
     /// Stores the end of the job's log. An error only if the agent is away: then the job can't be removed either, and there is
@@ -650,7 +766,8 @@ impl Link {
 
     /// An agent that knows which jobs exist doesn't have this one.
     fn missing(&self, live: &Live) -> Followed {
-        if live.view.borrow().state == State::Preparing {
+        // A test doesn't begin again: nobody knows what it has measured.
+        if live.view.borrow().state == State::Preparing && live.test.is_none() {
             // Driftwatch restarted right before the agent would have got it.
             return Followed::Again;
         }
@@ -728,6 +845,15 @@ impl Link {
         });
         if status.phase != Phase::Ended {
             return Ok(None);
+        }
+        if let Some(test) = &live.test {
+            let machine = self.agent().await?;
+            let times = self.app.jobs.times;
+            let log = logs::read(&machine, &live.id, times.answer, times.retry).await?;
+            let failed = status
+                .reason
+                .map(|r| (r, status.message.unwrap_or_default()));
+            return Ok(Some(test.result(&self.app, live, failed, log).await));
         }
         if let Some(reason) = status.reason {
             return Ok(Some(Outcome {

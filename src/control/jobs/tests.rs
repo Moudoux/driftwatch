@@ -4,6 +4,7 @@
 
 mod history;
 mod limits;
+mod probe;
 mod turn_off;
 mod turn_on;
 
@@ -176,6 +177,8 @@ struct Rig {
     switchboard: Option<String>,
     key: String,
     folder: Folder,
+    /// Where the files of a test go.
+    shm: Folder,
     /// Where the worker's collector writes, if it has one. From the agent's next start on, as the next one.
     host_state: Option<PathBuf>,
     /// The agent has the routes of jobs.
@@ -207,8 +210,11 @@ async fn start_control(
     agent_at: SocketAddr,
     times: Times,
     switchboard: Option<&str>,
+    shm: &Folder,
 ) -> Process<Control> {
-    let jobs = super::Jobs::new(Some(front.ca.clone())).with_times(times);
+    let jobs = super::Jobs::new(Some(front.ca.clone()))
+        .with_times(times)
+        .with_shm(shm.0.clone());
     // A copy of the database, made before the new one starts.
     let app = testing::app_with(from.map(|c| &c.it.app), switchboard, URL, jobs).await;
     let control = Process::start(async move {
@@ -260,11 +266,16 @@ impl Rig {
         let front = Front::new().await;
         let docker = FakeDocker::start();
         crate::jobs::docker_jobs::tests::serve(&docker);
-        docker.with(|w| w.log = vec![(1, "one"), (2, "two")]);
+        docker.with(|w| {
+            w.log = vec![(1, "one"), (2, "two")];
+            w.real_time = true;
+        });
         // An address of its own, which it can listen on again after a restart.
         let [a, b, c] = rand::random::<[u8; 3]>();
         let agent_at = SocketAddr::from(([127, a, b, c.clamp(2, 250)], 7443));
-        let control = start_control(None, &front, agent_at, times, switchboard.as_deref()).await;
+        let shm = Folder::new();
+        let to = switchboard.as_deref();
+        let control = start_control(None, &front, agent_at, times, to, &shm).await;
         let app = &control.it.app.app;
         let issued = app.ca.issue_agent(MACHINE).unwrap();
         app.db
@@ -283,6 +294,7 @@ impl Rig {
             switchboard,
             key: String::new(),
             folder: Folder::new(),
+            shm,
             host_state: None,
             runs_jobs: true,
         };
@@ -397,7 +409,8 @@ impl Rig {
     async fn start_control(&mut self) {
         let from = Some(&self.control);
         let (at, switchboard) = (self.agent_at, self.switchboard.as_deref());
-        self.control = start_control(from, &self.front, at, self.times, switchboard).await;
+        let (front, shm) = (&self.front, &self.shm);
+        self.control = start_control(from, front, at, self.times, switchboard, shm).await;
     }
 
     async fn restart_control(&mut self) {
@@ -451,6 +464,13 @@ impl Rig {
 
     /// The kernel of the worker, which has the job's first mount.
     async fn kernel(&self, job: &str) -> Kernel {
+        let (mut kernel, export) = self.before_mount(job);
+        kernel.mount(&export).await;
+        kernel
+    }
+
+    /// It hasn't asked for anything yet. Also returns what it is to mount.
+    fn before_mount(&self, job: &str) -> (Kernel, String) {
         let device = self.docker.with(|w| {
             let its = |v: &&Value| v["Labels"]["driftwatch.job"] == *job;
             let volume = w.volumes.values().find(its).expect("no volume");
@@ -461,14 +481,20 @@ impl Rig {
         let port: usize = port.unwrap().parse().unwrap();
         let export = device.0.trim_start_matches(':').to_string();
         let at = self.agent.as_ref().unwrap().it.ports[port - 20490];
-        let mut kernel = Kernel {
+        let kernel = Kernel {
             at,
             tcp: None,
             xid: rand::random(),
             root: vec![],
         };
-        kernel.mount(&export).await;
-        kernel
+        (kernel, export)
+    }
+
+    /// The mount hangs until the job's port is dead, as in a real kernel.
+    async fn mount_ends_with_port(&self, job: &str) {
+        let (mut kernel, _) = self.before_mount(job);
+        assert!(kernel.is_dead().await);
+        self.docker.with(|w| w.mount_hangs = false);
     }
 }
 
@@ -863,6 +889,25 @@ async fn a_restart_between_the_decision_and_the_removal() {
     rig.start_agent().await;
     let (_, exit) = finish(job).await;
     assert_eq!(exit.state, State::Cancelled);
+    assert!(rig.is_clean());
+}
+
+/// Docker doesn't answer about a container that it mounts something for, and the agent not about itself.
+#[tokio::test]
+async fn a_job_whose_mount_hangs_ends() {
+    let rig = Rig::new().await;
+    rig.docker.with(|w| w.mount_hangs = true);
+    let job = rig.submit().await;
+    let id = job.id().to_string();
+    rig.until(&id, State::Preparing).await;
+    let path = format!("/containers/{}-keeper/start", container(&id));
+    eventually("no mount", async || !rig.docker.bodies(&path).is_empty()).await;
+    job.cancel();
+    let start = Instant::now();
+    rig.mount_ends_with_port(&id).await;
+    let (_, exit) = finish(job).await;
+    assert_eq!(exit.state, State::Cancelled);
+    assert!(start.elapsed() < Duration::from_secs(5));
     assert!(rig.is_clean());
 }
 

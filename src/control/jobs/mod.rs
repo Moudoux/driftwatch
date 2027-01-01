@@ -9,6 +9,7 @@
 //! - `turn_on.rs`: turning a machine on for a job that waits for it. The rules are in `power`.
 //! - `turn_off.rs`: turning it off again, and what the web UI says about that.
 //! - `logs.rs`: the end of each job's log, stored before its container is removed.
+//! - `probe.rs`: the Test button of a machine, a small job by Driftwatch itself.
 //! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
 //! - `limits.rs`: how much a job may use, for each machine and each key.
 //! - `lan.rs`: where agents and submitters reach Driftwatch on the LAN.
@@ -21,6 +22,7 @@ pub mod keys;
 pub mod lan;
 pub mod limits;
 pub mod logs;
+pub mod probe;
 mod run;
 pub mod settings;
 pub mod streams;
@@ -31,6 +33,7 @@ mod turn_on;
 pub mod web;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -80,6 +83,9 @@ pub struct Times {
     pub cleanup: Duration,
     /// Before a wrong key is answered.
     pub wrong_key: Duration,
+    /// For a whole test, and for the first stream of its machine.
+    pub test: Duration,
+    pub test_stream: Duration,
 }
 
 impl Default for Times {
@@ -97,6 +103,9 @@ impl Default for Times {
             turn_off: Duration::from_secs(600),
             cleanup: Duration::from_secs(86_400),
             wrong_key: Duration::from_secs(1),
+            test: Duration::from_secs(180),
+            // The agent takes up to 33 to find out that it can't connect at all.
+            test_stream: Duration::from_secs(45),
         }
     }
 }
@@ -224,6 +233,8 @@ pub struct Live {
     logged: watch::Sender<bool>,
     /// Changes when all data streams have to end.
     cut: watch::Sender<u64>,
+    /// It is a test, and nobody is at its other end but Driftwatch.
+    test: Option<probe::Test>,
     answers: mpsc::UnboundedSender<Answer>,
     answered: tokio::sync::Mutex<mpsc::UnboundedReceiver<Answer>>,
 }
@@ -254,6 +265,7 @@ impl Live {
             decided: watch::Sender::new(row.outcome),
             logged: watch::Sender::new(false),
             cut: watch::Sender::new(0),
+            test: row.test.then(probe::Test::default),
             answers,
             answered: tokio::sync::Mutex::new(answered),
         })
@@ -294,6 +306,12 @@ pub struct Jobs {
     workers: Mutex<HashMap<String, Arc<Notify>>>,
     /// Machines without a job that may be turned off.
     quiet: turn_off::Quiet,
+    /// The last test of each machine.
+    reports: Mutex<HashMap<String, probe::Report>>,
+    /// When a test used a port of a machine: its row goes, and the next job should take another one.
+    tested_ports: Mutex<HashMap<(String, u16), i64>>,
+    /// Where the files of a test are.
+    shm: PathBuf,
     /// Requests that Driftwatch makes to itself, see `lan.rs`.
     expected: Mutex<HashSet<String>>,
     /// More CAs that may have signed the certificate of the public URL (`DRIFTWATCH_OIDC_CA_FILE`).
@@ -308,6 +326,9 @@ impl Jobs {
             submitting: Mutex::default(),
             workers: Mutex::default(),
             quiet: turn_off::Quiet::default(),
+            reports: Mutex::default(),
+            tested_ports: Mutex::default(),
+            shm: "/dev/shm".into(),
             expected: Mutex::default(),
             web_ca,
             times: Times::default(),
@@ -317,6 +338,12 @@ impl Jobs {
     #[cfg(test)]
     pub fn with_times(mut self, times: Times) -> Self {
         self.times = times;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_shm(mut self, shm: PathBuf) -> Self {
+        self.shm = shm;
         self
     }
 
@@ -331,7 +358,14 @@ impl Jobs {
         }
     }
 
-    /// Whether a machine has a job that waits or runs.
+    /// The test that runs on a machine.
+    fn test_of(&self, machine: &str) -> Option<Arc<Live>> {
+        let live = self.live.lock().unwrap();
+        let mut tests = live.values().filter(|j| j.test.is_some());
+        tests.find(|j| j.machine == machine).cloned()
+    }
+
+    /// Whether a machine has a job that waits or runs, or a test.
     pub fn has_open(&self, machine: &str) -> bool {
         let live = self.live.lock().unwrap();
         live.values().any(|j| j.machine == machine)
@@ -340,9 +374,18 @@ impl Jobs {
 
 /// Goes on with every job from before a restart.
 pub fn spawn(app: &App) -> Result<()> {
+    probe::clean(&app.jobs.shm);
     for row in app.db.open_jobs()? {
         // Only its remains on the worker are left.
         if row.state.is_final() {
+            continue;
+        }
+        if row.test {
+            // Its files are gone. The agent removes what it has of it.
+            let over = Outcome::failed(State::Failed, Reason::Internal, "Driftwatch restarted");
+            app.db.decide_job(&row.id, &over)?;
+            app.db
+                .end_job(&row.id, State::Failed, row.state == State::Queued)?;
             continue;
         }
         let waits = row.state == State::Queued;
@@ -371,12 +414,14 @@ fn add(app: &App, row: JobRow) -> Arc<Live> {
     let mut all = app.jobs.live.lock().unwrap();
     all.insert(live.id.clone(), Arc::clone(&live));
     drop(all);
-    tokio::spawn(attend(app.clone(), Arc::clone(&live)));
+    if live.test.is_none() {
+        tokio::spawn(attend(app.clone(), Arc::clone(&live)));
+    }
     live
 }
 
 /// Decides how a job ends. Only the first one counts. Its machine's task then removes it there.
-fn decide(app: &App, live: &Live, outcome: Outcome) {
+fn decide(app: &App, live: &Arc<Live>, outcome: Outcome) {
     let outcome = app.db.decide_job(&live.id, &outcome).unwrap_or_else(|e| {
         tracing::error!("job {}: couldn't store how it ends: {e:#}", live.id);
         outcome
@@ -390,6 +435,9 @@ fn decide(app: &App, live: &Live, outcome: Outcome) {
     });
     if !first {
         return;
+    }
+    if let Some(test) = &live.test {
+        probe::decided(app, live, test, &outcome);
     }
     if outcome.state != State::Done {
         // Nothing more reaches the submitter's files.
@@ -405,12 +453,14 @@ fn decide(app: &App, live: &Live, outcome: Outcome) {
 }
 
 /// The job is over, and the submitter gets to know.
-fn end(app: &App, live: &Live, outcome: &Outcome, removed: bool) {
+fn end(app: &App, live: &Arc<Live>, outcome: &Outcome, removed: bool) {
     if let Err(e) = app.db.end_job(&live.id, outcome.state, removed) {
         tracing::error!("job {}: couldn't store its end: {e:#}", live.id);
     }
-    let why = outcome.message.as_deref().unwrap_or_default();
-    tracing::info!("job {}: {:?} {why}", live.id, outcome.state);
+    // Without the message, which is in the web UI: it can have an address, and MCP can read this log.
+    let why = outcome.reason.map(|r| format!(" ({r:?})"));
+    let why = why.unwrap_or_default();
+    tracing::info!("job {}: {:?}{why}", live.id, outcome.state);
     live.cut_streams();
     app.jobs.live.lock().unwrap().remove(&live.id);
     live.change(|v| {
@@ -418,6 +468,9 @@ fn end(app: &App, live: &Live, outcome: &Outcome, removed: bool) {
         v.ask = None;
         v.exit = Some(outcome.clone());
     });
+    if live.test.is_some() {
+        probe::over(app, live);
+    }
 }
 
 /// The clocks of one job: for a submitter that is away, and for a job that waits too long. Both start again when
@@ -491,6 +544,7 @@ fn check(spec: &Spec) -> Result<(), Failure> {
         memory_mb: spec.memory_mb,
         port: any.first,
         export_path: Secret(format!("/{}", "x".repeat(32))),
+        test: false,
     }
     .check(any)
 }

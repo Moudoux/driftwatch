@@ -66,12 +66,15 @@ impl Quiet {
         before != plan
     }
 
-    /// As if it had been without a job for so much longer.
+    /// As if it had been without a job for so much longer. `false`: that isn't known yet.
     #[cfg(test)]
-    pub fn age(&self, machine: &str, time: Duration) {
+    pub fn age(&self, machine: &str, time: Duration) -> bool {
         let mut all = self.since.lock().unwrap();
-        let (_, since) = all.get_mut(machine).expect("it has a job");
-        *since = since.checked_sub(time).unwrap();
+        let known = all.get_mut(machine);
+        known.is_some_and(|(_, since)| {
+            *since = since.checked_sub(time).unwrap();
+            true
+        })
     }
 }
 

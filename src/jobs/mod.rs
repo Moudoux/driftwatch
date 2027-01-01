@@ -1,5 +1,6 @@
 //! Running jobs on this machine: the agent's side (`agent.rs`, `ports.rs`, `dial.rs`), the process with Docker's socket
-//! (`docker_jobs.rs`) and the small container next to each job (`keeper.rs`). See docs/JOBS.md.
+//! (`docker_jobs.rs`), the small container next to each job (`keeper.rs`), and what a test of the machine runs instead of a job
+//! (`tester.rs`). See docs/JOBS.md.
 
 pub mod agent;
 pub mod dial;
@@ -8,6 +9,7 @@ pub mod docker_jobs;
 pub mod fake_docker;
 pub mod keeper;
 pub mod ports;
+pub mod tester;
 pub mod unix;
 
 use std::collections::{BTreeMap, HashSet};
@@ -152,6 +154,10 @@ pub struct Job {
     pub port: u16,
     /// Mount `n` is at `<export_path>/<n>`.
     pub export_path: Secret,
+    /// The container is Driftwatch's own (`tester.rs`), from the image that is here already. It has one folder and nothing else
+    /// that a job can have, and `image` is only a name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 impl Job {
@@ -200,6 +206,14 @@ impl Job {
         // Docker's own minimum is 6 MB.
         if self.memory_mb.is_some_and(|m| !(6..=1 << 30).contains(&m)) {
             return Err(Failure::bad("memoryMb has to be at least 6"));
+        }
+        let only_a_folder = self.args.is_empty()
+            && self.env.is_empty()
+            && self.workdir.is_none()
+            && self.scratch.is_empty()
+            && matches!(&self.mounts[..], [m] if m.target == tester::FILES && !m.read_only);
+        if self.test && !only_a_folder {
+            return Err(Failure::bad("a test has one folder and nothing else"));
         }
         self.check_targets()
     }
@@ -326,6 +340,26 @@ pub mod tests {
             memory_mb: None,
             port: 20490,
             export_path: Secret(format!("/{}", "x".repeat(32))),
+            test: false,
+        }
+    }
+
+    /// What the agent makes of a test.
+    pub fn test_job() -> Job {
+        Job {
+            image: "driftwatch".into(),
+            image_id: String::new(),
+            args: vec![],
+            env: BTreeMap::new(),
+            user: User::Ids { uid: 0, gid: 0 },
+            mounts: vec![Mount {
+                target: tester::FILES.into(),
+                read_only: false,
+            }],
+            scratch: vec![],
+            network: Network::None,
+            test: true,
+            ..job()
         }
     }
 
@@ -388,6 +422,21 @@ pub mod tests {
         let mut job = job();
         job.scratch = vec!["/input".into()];
         assert_eq!(job.check(PORTS), Ok(()));
+        // A test is never more than a test.
+        assert_eq!(test_job().check(PORTS), Ok(()));
+        for change in [
+            (|j| j.args = vec!["sh".into()]) as fn(&mut Job),
+            |j| j.env = [("A".into(), Secret("b".into()))].into(),
+            |j| j.scratch = vec!["/tmp".into()],
+            |j| j.workdir = Some("/".into()),
+            |j| j.mounts.clear(),
+            |j| j.mounts[0].target = "/usr".into(),
+            |j| j.mounts[0].read_only = true,
+        ] {
+            let mut job = test_job();
+            change(&mut job);
+            assert!(job.check(PORTS).is_err());
+        }
     }
 
     #[test]
@@ -430,7 +479,7 @@ pub mod tests {
         plain.env.clear();
         let json = serde_json::to_value(&plain).unwrap();
         for left_out in [
-            "args", "env", "workdir", "mounts", "scratch", "cpus", "memoryMb",
+            "args", "env", "workdir", "mounts", "scratch", "cpus", "memoryMb", "test",
         ] {
             assert!(json.get(left_out).is_none(), "{left_out}");
         }

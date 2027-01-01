@@ -489,9 +489,30 @@ export interface MachineJobs {
   /** It says who logs in, which keeps it on. */
   hostData: boolean;
   limits: JobLimits;
-  worker: { arch: string; cpus: number; memoryMb: number } | null;
+  /** `tests`: it is new enough for the Test button. */
+  worker: { arch: string; cpus: number; memoryMb: number; tests: boolean } | null;
   /** Why it can't run jobs. */
   problem: string | null;
+}
+
+/** The last test of a machine since Driftwatch started. What isn't known yet is null. */
+export interface MachineTestReport {
+  /** Unix seconds. */
+  startedAt: number;
+  /** Until nothing of it is left on the machine. */
+  running: boolean;
+  /** Its result is known. */
+  decided: boolean;
+  lan: string | null;
+  /** Of the control link, in microseconds. */
+  response: number | null;
+  /** Bytes each second. */
+  read: number | null;
+  write: number | null;
+  /** Files each second. */
+  smallRead: number | null;
+  smallWrite: number | null;
+  failed: { part: "driftwatch" | "machine" | "lan" | "mount" | "read" | "write" | "smallFiles"; message: string } | null;
 }
 
 /** What happens to a machine that has no job, if it may be turned off. */

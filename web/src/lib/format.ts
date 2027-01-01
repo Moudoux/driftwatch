@@ -35,6 +35,12 @@ export function percent(n: number | null | undefined): string {
   return n === null || n === undefined ? "–" : `${n.toFixed(n < 10 ? 1 : 0)}%`;
 }
 
+/** From microseconds. */
+export const milliseconds = (micros: number) => `${(micros / 1000).toFixed(micros < 995 ? 2 : micros < 9950 ? 1 : 0)} ms`;
+
+/** What the server says, as a sentence. */
+export const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
+
 /** How long ago something started: "12d 4h", "3h 20m", "5m", "40s". */
 export function uptime(sinceUnixSeconds: number | null | undefined): string {
   return sinceUnixSeconds ? duration(Date.now() / 1000 - sinceUnixSeconds) : "–";

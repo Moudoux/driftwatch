@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior, timeout};
 
 use super::keys::{Caller, authenticate, bearer, refusal};
+use super::probe::{BUSY, Part};
 use super::{
     Answer, Ask, Live, MAX_OPEN, Outcome, Spec, View, add, check, decide, limits, random_id, until,
 };
@@ -132,7 +133,16 @@ pub async fn agent_data(
     };
     let upgraded = match upgrade(&mut request) {
         Ok(u) => u,
-        Err(r) => return r,
+        Err(r) => {
+            if let Some(test) = &live.test {
+                // A job would hang with this.
+                test.fails_at(Part::Lan);
+                let why = "the machine's streams arrive without their Upgrade header: a reverse proxy in front of Driftwatch has to pass it on";
+                let failed = Outcome::failed(JobState::Failed, Reason::LanUnreachable, why);
+                decide(&app, &live, failed);
+            }
+            return r;
+        }
     };
     let word = |b: u8| b.is_ascii_alphanumeric();
     if !(16..=64).contains(&conn.len()) || !conn.bytes().all(word) {
@@ -143,6 +153,13 @@ pub async fn agent_data(
     // Once the job has ended well, its last writes may still be read back. Otherwise it gets nothing more.
     if live.outcome().is_some_and(|o| o.state != JobState::Done) {
         return away();
+    }
+    if let Some(test) = &live.test {
+        return if test.stream(&live, upgraded) {
+            switching()
+        } else {
+            away()
+        };
     }
     let mut other = {
         let mut seat = live.seat.lock().unwrap();
@@ -431,7 +448,7 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
     let (all, own) = {
         let live = app.jobs.live.lock().unwrap();
         let own = live.values().filter(|j| j.key_id == caller.key_id).count();
-        (live.len(), own)
+        (live.values().filter(|j| j.test.is_none()).count(), own)
     };
     if own >= allowed.max_open {
         let most = allowed.max_open;
@@ -471,11 +488,15 @@ async fn submit(app: &App, caller: &Caller, spec: Spec) -> Result<(Arc<Live>, St
             export_path: None,
             got: None,
             pressed: false,
+            test: false,
             resume_hash,
             created_at: now(),
             started_at: None,
         },
     );
+    if app.jobs.test_of(&live.machine).is_some() {
+        live.detail(BUSY);
+    }
     Ok((live, token))
 }
 

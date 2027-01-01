@@ -235,9 +235,18 @@ It needs Linux with rootful Docker, and the control server behind an HTTPS rever
    ```
 
 3. **The agent**: replace its `compose.yaml` with [deploy/worker/compose.yaml](deploy/worker/compose.yaml), put `serve/` next to it, keep the `.env`, and run `docker compose up -d`. It adds `docker-jobs`, and gives the agent a Docker network of its own with a fixed address, which Tailscale passes port 7443 on to.
-4. **In the web UI**: *Settings → Agents → ⋯ → Jobs*. It says what is missing, if anything. Turn on *Accept jobs*, and set [limits](#limits) if a job shouldn't get the whole machine. *Settings → Job keys* shows the address that files go through; set it there if Driftwatch doesn't find it.
+4. **In the web UI**: *Settings → Agents → ⋯ → Jobs*. It says what is missing, if anything. [*Test*](#testing-a-machine) shows whether its files get there, and how fast. Turn on *Accept jobs*, and set [limits](#limits) if a job shouldn't get the whole machine. *Settings → Job keys* shows the address that files go through; set it there if Driftwatch doesn't find it.
 
 Going back to an agent without jobs: Tailscale remembers the port it passes on. After starting the old `compose.yaml`, run `docker compose exec driftwatch-tailscale tailscale serve reset`, then `docker compose restart`.
+
+### Testing a machine
+
+*Settings → Agents → ⋯ → Jobs → Test* mounts a few files from Driftwatch on the machine for a few seconds. It shows the LAN address, the response time, how fast one large file is read and written, and how many small ones each second. If something doesn't work, it says which part: the LAN address, the mount, or reading and writing.
+
+- It works before the machine accepts jobs. It never turns a machine on, and is refused while a job waits or runs there. Jobs that come meanwhile wait.
+- A job's files can be slower, since they first have to get from your program to Driftwatch.
+- Its files (about 36 MB) are in the control server's `/dev/shm`, for which Docker's usual 64 MB are enough. Don't make it smaller with `shm_size`.
+- An agent or `docker-jobs` from before this button has to be updated first.
 
 ### A key, and the first job
 

@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::unix::{Client, QUICK, Refused};
-use super::{Failure, Job, JobId, PortRange, full_reference, keeper};
+use super::{Failure, Job, JobId, PortRange, full_reference, keeper, tester};
 use crate::docker::{Decoder, parse_ts};
 
 /// On every container and volume of a job, with the job's id.
@@ -72,6 +72,9 @@ pub struct Overview {
     /// Docker shifts the ids of containers (`userns-remap`).
     #[serde(default)]
     pub remapped: bool,
+    /// It knows `Job::test`.
+    #[serde(default)]
+    pub tests: bool,
     pub jobs: Vec<Found>,
 }
 
@@ -286,6 +289,17 @@ fn logs() -> Value {
     json!({"Type": "local", "Config": {"max-size": "10m", "max-file": "3"}})
 }
 
+/// Why a container doesn't start. Of a mount that failed, Docker quotes everything, also the path that is a secret.
+fn brief(error: &str) -> String {
+    match error.split_once("failed to mount local volume: ") {
+        Some((_, mount)) => {
+            let why = mount.rsplit(": ").next().unwrap_or_default();
+            format!("Docker couldn't mount the files: {why}")
+        }
+        None => error.into(),
+    }
+}
+
 fn keeper_request(id: &JobId, job: &Job, image: &str) -> Value {
     let (m, s) = (job.mounts.len(), job.scratch.len());
     let mounts = (0..m)
@@ -320,6 +334,32 @@ fn keeper_request(id: &JobId, job: &Job, image: &str) -> Value {
             "SecurityOpt": ["no-new-privileges"],
             "Memory": 64 << 20,
             "MemorySwap": 64 << 20,
+            "PidsLimit": 64,
+            "RestartPolicy": {"Name": "no"},
+            "LogConfig": logs(),
+        },
+    })
+}
+
+/// Instead of a job's container. As container root, which the submitter takes for the job's user: Driftwatch's own id may be one
+/// that containers here can't have.
+fn test_request(id: &JobId, image: &str) -> Value {
+    json!({
+        "Image": image,
+        "Entrypoint": ["/usr/local/bin/driftwatch"],
+        "Cmd": ["job-test"],
+        "User": "0:0",
+        "Labels": {LABEL: id},
+        "Healthcheck": {"Test": ["NONE"]},
+        "HostConfig": {
+            "Mounts": [volume_mount(mount_name(id, 0), tester::FILES, false)],
+            "NetworkMode": "none",
+            "ReadonlyRootfs": true,
+            "CapDrop": ["ALL"],
+            "SecurityOpt": ["no-new-privileges"],
+            // Its files, in its own memory and in the cache.
+            "Memory": 256 << 20,
+            "MemorySwap": 256 << 20,
             "PidsLimit": 64,
             "RestartPolicy": {"Name": "no"},
             "LogConfig": logs(),
@@ -520,6 +560,7 @@ async fn overview(State(s): State<Shared>) -> Result<Json<Overview>, Problem> {
         cpus: machine.cpus,
         memory_mb: machine.memory >> 20,
         remapped: machine.remapped,
+        tests: true,
         jobs: s.jobs().await?,
     }))
 }
@@ -565,7 +606,7 @@ async fn start(State(s): State<Shared>, Path(id): Path<String>) -> Result<Status
     s.docker
         .bytes(Method::POST, &path, None::<&()>, Some(START))
         .await
-        .map_err(|e| Failure::new(Reason::ContainerFailed, e.to_string()))?;
+        .map_err(|e| Failure::new(Reason::ContainerFailed, brief(&e.to_string())))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -900,19 +941,21 @@ impl Server {
     /// Makes the volumes, starts the keeper and waits until it has opened them, and makes the job's container. If that
     /// fails, what was made stays until `DELETE`: the port has to be dead before a volume goes.
     async fn create(&self, id: &JobId, job: &Job) -> Result<(), Problem> {
-        if !is_image_id(&job.image_id) {
+        if !job.test && !is_image_id(&job.image_id) {
             return Err(Failure::bad("the image's id isn't valid").into());
         }
         let (machine, problem) = self.machine().await?;
         if let Some(problem) = problem {
             return Err(Failure::new(Reason::Internal, problem).into());
         }
-        let image = self
-            .image(&job.image_id)
-            .await?
-            .ok_or_else(|| Failure::new(Reason::ImageNotFound, "the image is gone"))?;
-        self.check_image(&job.image, &image).await?;
-        let keeper_image = self.own_image().await?;
+        if !job.test {
+            let image = self
+                .image(&job.image_id)
+                .await?
+                .ok_or_else(|| Failure::new(Reason::ImageNotFound, "the image is gone"))?;
+            self.check_image(&job.image, &image).await?;
+        }
+        let own_image = self.own_image().await?;
 
         let found = self.found(id).await?;
         if found.container.is_some() || found.keeper.is_some() {
@@ -945,17 +988,22 @@ impl Server {
         }
 
         let keeper = keeper_name(id);
-        self.create_container(&keeper, &keeper_request(id, job, &keeper_image))
+        self.create_container(&keeper, &keeper_request(id, job, &own_image))
             .await
             .map_err(internal)?;
         let path = format!("/containers/{keeper}/start");
         self.docker
             .bytes(Method::POST, &path, None::<&()>, Some(START))
             .await
-            .map_err(|e| Failure::new(Reason::MountFailed, e.to_string()))?;
+            .map_err(|e| Failure::new(Reason::MountFailed, brief(&e.to_string())))?;
         self.keeper_is_ready(&keeper).await?;
 
-        self.create_container(&container_name(id), &container_request(id, job, &machine))
+        let request = if job.test {
+            test_request(id, &own_image)
+        } else {
+            container_request(id, job, &machine)
+        };
+        self.create_container(&container_name(id), &request)
             .await
             .map_err(|e| {
                 let reason = match e.status {

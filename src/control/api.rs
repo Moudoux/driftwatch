@@ -152,6 +152,10 @@ pub fn router(app: App) -> Router {
             "/machines/{id}/jobs",
             get(jobs::settings::show).put(jobs::settings::save),
         )
+        .route(
+            "/machines/{id}/jobs/test",
+            get(jobs::probe::show).post(jobs::probe::start),
+        )
         .route_layer(from_fn_with_state(app.clone(), auth::require_session));
 
     // For programs: with keys and tokens of their own, never with a session.
@@ -411,7 +415,7 @@ async fn delete_agent(
     if app.jobs.has_open(&id) {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "a job waits or runs on this machine; revoke its key or wait until it has ended",
+            "a job or a test waits or runs on this machine; revoke its key or wait until it has ended",
         ));
     }
     if !app.db.delete_agent(&id)? {

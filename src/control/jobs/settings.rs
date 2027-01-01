@@ -34,6 +34,7 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
             Ok(worker) => (
                 Some(json!({
                     "arch": worker.arch, "cpus": worker.cpus, "memoryMb": worker.memory_mb,
+                    "tests": worker.tests,
                 })),
                 worker.problem,
             ),

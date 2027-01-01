@@ -48,9 +48,19 @@ pub struct JobRow {
     pub got: Option<Got>,
     /// It has turned its machine on, which a job does once at most.
     pub pressed: bool,
+    /// Of the machine, by Driftwatch itself (`jobs/probe.rs`). No list has it, and its row goes once nothing of it is left.
+    pub test: bool,
     pub resume_hash: Vec<u8>,
     pub created_at: i64,
     pub started_at: Option<i64>,
+}
+
+/// Why a machine can't be tested now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoTest {
+    /// It has a job or a test, or something of one.
+    Busy,
+    Stopping,
 }
 
 /// A machine that was turned on for a job, and wasn't seen since.
@@ -114,6 +124,8 @@ struct Extra {
     got: Option<Got>,
     #[serde(default)]
     pressed_at: Option<i64>,
+    #[serde(default)]
+    test: bool,
 }
 
 const KEY: &str =
@@ -121,7 +133,8 @@ const KEY: &str =
 const JOB: &str = "SELECT id, key_id, machine, spec, state, outcome, port, export_path, resume_hash, created_at, started_at FROM jobs";
 
 const LISTED: &str = "SELECT jobs.id, key_name, machine, spec, image_id, state, outcome, created_at, started_at, ended_at, removed,
-    jobs.rowid, bytes, start_cut, end_missing, text IS NULL FROM jobs LEFT JOIN job_logs ON job = jobs.id";
+    jobs.rowid, bytes, start_cut, end_missing, text IS NULL FROM jobs LEFT JOIN job_logs ON job = jobs.id
+    WHERE CASE WHEN json_valid(spec) THEN json_extract(spec, '$.test') END IS NULL";
 
 fn key_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobKeyRow> {
     Ok(JobKeyRow {
@@ -189,6 +202,7 @@ fn job_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JobRow> {
         machine: r.get(2)?,
         got: extra.got,
         pressed: extra.pressed_at.is_some(),
+        test: extra.test,
         spec: json(3, &spec)?,
         state: json(4, &format!("{:?}", r.get::<_, String>(4)?))?,
         outcome: outcome.map(|o| json(5, &o)).transpose()?,
@@ -546,11 +560,49 @@ impl Db {
         Ok(())
     }
 
+    /// A test, unless the machine has anything else, or is about to go off. In one statement: a job may come at the same time, or
+    /// the end of the 10 minutes after the last one (`begin_job_stop`).
+    pub fn insert_test(
+        &self,
+        id: &JobId,
+        machine: &str,
+        spec: &Spec,
+    ) -> Result<Result<JobRow, NoTest>> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let is = |sql: &str, what: &str| {
+            tx.query_row(sql, params![machine, what], |r| r.get::<_, bool>(0))
+        };
+        let phase = "SELECT EXISTS (SELECT 1 FROM machine_power WHERE machine = ?1 AND phase = ?2)";
+        if is(phase, Phase::Stopping.name())? {
+            return Ok(Err(NoTest::Stopping));
+        }
+        let any = "SELECT EXISTS (SELECT 1 FROM jobs WHERE machine = ?1 AND removed = ?2)";
+        if is(any, "0")? {
+            return Ok(Err(NoTest::Busy));
+        }
+        // No key has the number 0, and nobody can resume it without a token.
+        tx.execute(
+            "INSERT INTO jobs (id, key_id, key_name, machine, spec, state, resume_hash, created_at, removed)
+             VALUES (?1, 0, '', ?2, json_set(?3, '$.test', json('true')), ?4, X'', ?5, 0)",
+            params![
+                id.to_string(),
+                machine,
+                serde_json::to_string(spec)?,
+                name(State::Queued),
+                now()
+            ],
+        )?;
+        let row = tx.query_row(&format!("{JOB} WHERE id = ?1"), [id.to_string()], job_row)?;
+        tx.commit()?;
+        Ok(Ok(row))
+    }
+
     /// Every job that isn't over, oldest first. One that can't be read is left out of this list.
     pub fn listed_open_jobs(&self) -> Result<Vec<ListedJob>> {
         let c = self.conn();
         let mut q = c.prepare(&format!(
-            "{LISTED} WHERE ended_at IS NULL ORDER BY created_at, jobs.rowid"
+            "{LISTED} AND ended_at IS NULL ORDER BY created_at, jobs.rowid"
         ))?;
         readable(q.query_map([], listed_row)?)
     }
@@ -559,7 +611,7 @@ impl Db {
     pub fn listed_ended_jobs(&self, before: Option<Place>, limit: u32) -> Result<Vec<ListedJob>> {
         let c = self.conn();
         let mut q = c.prepare(&format!(
-            "{LISTED} WHERE ended_at >= ?1 AND (ended_at, jobs.rowid) < (?2, ?3)
+            "{LISTED} AND ended_at >= ?1 AND (ended_at, jobs.rowid) < (?2, ?3)
              ORDER BY ended_at DESC, jobs.rowid DESC LIMIT ?4"
         ))?;
         let Place(at, row) = before.unwrap_or(Place(i64::MAX, i64::MAX));
@@ -570,7 +622,7 @@ impl Db {
     pub fn listed_job(&self, id: &JobId) -> Result<Option<ListedJob>> {
         self.conn()
             .query_row(
-                &format!("{LISTED} WHERE jobs.id = ?1 AND (ended_at IS NULL OR ended_at >= ?2)"),
+                &format!("{LISTED} AND jobs.id = ?1 AND (ended_at IS NULL OR ended_at >= ?2)"),
                 params![id.to_string(), now() - KEEP],
                 listed_row,
             )
@@ -750,13 +802,20 @@ impl Db {
         serde_json::from_str(&stored).context("a stored job can't be read")
     }
 
-    /// It is over. `removed`: nothing of it is left on the worker.
+    /// It is over. `removed`: nothing of it is left on the worker. A test is forgotten then.
     pub fn end_job(&self, id: &JobId, state: State, removed: bool) -> Result<()> {
-        self.conn().execute(
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute(
             "UPDATE jobs SET state = ?2, removed = ?3, ended_at = COALESCE(ended_at, ?4),
                  spec = json_remove(spec, '$.args') WHERE id = ?1",
             params![id.to_string(), name(state), removed, now()],
         )?;
+        tx.execute(
+            "DELETE FROM jobs WHERE id = ?1 AND removed = 1 AND json_extract(spec, '$.test') IS NOT NULL",
+            [id.to_string()],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -966,6 +1025,39 @@ mod tests {
         assert!(!error.contains("hunter2"), "{error}");
         // But people can still see the other ones.
         assert_eq!(db.listed_open_jobs().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_test_is_alone_and_leaves_no_row() {
+        let t = testing::app(None).await;
+        let db = &t.app.db;
+        let (job, test) = (id('a'), id('b'));
+        let insert = || db.insert_test(&test, "nas", &spec()).unwrap();
+        // Anything that is or may be on the machine is in its way, also a job that is over.
+        db.insert_job(&job, (1, "key"), "nas", &spec(), b"r")
+            .unwrap();
+        assert!(matches!(insert(), Err(NoTest::Busy)));
+        db.end_job(&job, State::Lost, false).unwrap();
+        assert!(matches!(insert(), Err(NoTest::Busy)));
+        db.end_job(&job, State::Lost, true).unwrap();
+        assert!(insert().unwrap().test);
+        assert!(matches!(
+            db.insert_test(&id('c'), "nas", &spec()).unwrap(),
+            Err(NoTest::Busy)
+        ));
+        // Another machine has nothing to do with it.
+        let other = db.insert_test(&id('c'), "other", &spec()).unwrap();
+        assert!(other.is_ok());
+
+        let open = db.open_jobs().unwrap();
+        assert!(open.iter().all(|r| r.test) && open.len() == 2);
+        assert!(db.listed_open_jobs().unwrap().is_empty());
+        assert!(db.listed_job(&test).unwrap().is_none());
+        db.end_job(&test, State::Failed, false).unwrap();
+        assert!(db.job(&test).unwrap().is_some(), "something is left of it");
+        db.end_job(&test, State::Failed, true).unwrap();
+        assert!(db.job(&test).unwrap().is_none());
+        assert!(db.job(&job).unwrap().is_some());
     }
 
     #[tokio::test]

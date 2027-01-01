@@ -535,3 +535,31 @@ async fn a_worker_says_what_is_missing() {
     let refused = agent.post(ID, &job()).await.unwrap_err();
     assert!(refused.is(StatusCode::SERVICE_UNAVAILABLE));
 }
+
+#[tokio::test]
+async fn a_test_pulls_nothing() {
+    let (docker, agent) = ready().await;
+    assert!(agent.worker().await.tests);
+    let ping = agent
+        .client
+        .bytes(Method::GET, "/v1/jobs/ping", None::<&()>, Some(QUICK));
+    assert!(ping.await.unwrap().is_empty());
+
+    let mut test = job();
+    test["test"] = json!(true);
+    let refused = agent.post(ID, &test).await.unwrap_err();
+    assert!(refused.is(StatusCode::BAD_REQUEST), "it takes no command");
+    for field in ["args", "env"] {
+        test.as_object_mut().unwrap().remove(field);
+    }
+    test["mounts"] = json!([{"target": "/files"}]);
+    test["user"] = json!({"ids": {"uid": 0, "gid": 0}});
+    test["network"] = json!("none");
+    agent.post(ID, &test).await.unwrap();
+    agent.events(ID).await.until(Phase::Running).await;
+    assert!(docker.bodies("/images/create").is_empty());
+    let request = docker.with(|w| w.containers[&name()].request.clone());
+    assert_eq!(request["Cmd"], json!(["job-test"]));
+    agent.delete(ID).await.unwrap();
+    assert!(is_gone(&docker));
+}

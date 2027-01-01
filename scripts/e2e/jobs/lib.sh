@@ -38,28 +38,28 @@ front() { # cuts streams between nginx and the control server
 	docker run -d --name lab-front --network agent-net -u 1000:1000 "${SAFE[@]}" localhost/lab:1 \
 		driftwatch-lab front listen=0.0.0.0:8080 to=lab-control:8080 "$@" >/dev/null
 }
-control() {
+control() { # more options for Docker
 	docker run -d --name lab-control --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /srv/control:/data -v /var/run/docker.sock:/var/run/docker.sock:ro -v $CERTS/ca.pem:/ca.pem:ro \
 		-e DRIFTWATCH_MODE=control -e DRIFTWATCH_PUBLIC_URL=$URL -e DRIFTWATCH_DATA_DIR=/data -e DRIFTWATCH_HTTP_LISTEN=0.0.0.0:8080 \
 		-e DRIFTWATCH_LOCAL=true -e DRIFTWATCH_LOCAL_DOCKER=unix:///var/run/docker.sock -e DRIFTWATCH_OIDC_CA_FILE=/ca.pem \
-		-e DRIFTWATCH_LOG=info,driftwatch=debug localhost/lab:1 driftwatch >/dev/null
+		-e DRIFTWATCH_LOG=info,driftwatch=debug "$@" localhost/lab:1 driftwatch >/dev/null
 }
-docker_jobs() {
+docker_jobs() { # more options for Docker
 	docker run -d --name lab-docker-jobs --network none --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /var/run/docker.sock:/var/run/docker.sock -v /srv/docker-jobs:/run/docker-jobs \
 		-e DRIFTWATCH_MODE=docker-jobs -e DRIFTWATCH_JOBS_DOCKER=/run/docker-jobs/jobs.sock \
-		-e DRIFTWATCH_JOBS_ADDRESS=$AGENT localhost/lab:1 driftwatch >/dev/null
+		-e DRIFTWATCH_JOBS_ADDRESS=$AGENT "$@" localhost/lab:1 driftwatch >/dev/null
 }
 docker_api() {
 	docker run -d --init --name lab-docker-api --network agent-net --userns host -u "201000:$DOCKER_GROUP" "${SAFE[@]}" \
 		-v /var/run/docker.sock:/var/run/docker.sock:ro localhost/lab:1 \
 		driftwatch-lab docker-api listen=0.0.0.0:2375 socket=/var/run/docker.sock >/dev/null
 }
-agent() { # with PUBLISH, also at that port of the guest. Not with `--userns host`: it has to have the ids that jobs have.
+agent() { # more options for Docker. With PUBLISH, also at that port of the guest. Not with `--userns host`: it has to have the ids that jobs have.
 	docker run -d --name lab-agent --network agent-net --ip $AGENT ${PUBLISH:+-p $PUBLISH:7443} -u 1000:1000 "${SAFE[@]}" -v /srv/docker-jobs:/run/docker-jobs \
 		-e DRIFTWATCH_MODE=agent -e DRIFTWATCH_DOCKER=tcp://lab-docker-api:2375 -e DRIFTWATCH_JOBS_DOCKER=/run/docker-jobs/jobs.sock -e DRIFTWATCH_JOBS_ADDRESS=$AGENT \
-		-e DRIFTWATCH_LOG=info,driftwatch=debug --env-file /root/agent.env localhost/lab:1 driftwatch >/dev/null
+		-e DRIFTWATCH_LOG=info,driftwatch=debug --env-file /root/agent.env "$@" localhost/lab:1 driftwatch >/dev/null
 }
 sign_in() { # a session in the database, instead of a passkey
 	local token now

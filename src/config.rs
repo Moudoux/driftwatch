@@ -71,6 +71,10 @@ pub enum Command {
         #[arg(long)]
         scratch: usize,
     },
+    /// Inside the container of a test of a machine: reads and writes the files
+    /// that Driftwatch serves. Started by docker-jobs.
+    #[command(hide = true)]
+    JobTest,
     /// Print the version.
     Version,
 }

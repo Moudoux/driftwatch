@@ -6,6 +6,7 @@
 //   state `starts`: the Jobs page while a job turns its machine on, together with `power.sh off`.
 //   state `stops`: what the web UI says while the machine is turned off after its jobs, together with `power.sh after`.
 //   state `takeover`: somebody shuts the machine down before Driftwatch does. Within 10 minutes after `power.sh off`, when nothing switches the VM.
+//   states `test`, `broken` and `untested`: the Test button, after `ui.sh empty`, `ui.sh broken` and `ui.sh untested`.
 //   state `containers`: the log viewer with containers, right after `ui.sh containers`.
 // Chrome has to run already, with this debugging port, 9377 or CHROME_PORT without it (see README.md). A sandboxed node may not get the variable. It never prints a key.
 import fs from "node:fs";
@@ -450,6 +451,77 @@ async function containerLogs() {
   await shot("project");
 }
 
+async function testButton() {
+  const report = () => api("/machines/worker/jobs/test");
+  const dialog = async () => {
+    await open("/admin/agents");
+    await until("the agent is listed", `!!${row("Worker")}`);
+    await menu("Worker", "Jobs");
+    await until("the Test button is there", "!!find('Test', 'h3')");
+  };
+  const shown = () => js("Object.fromEntries([...top_().querySelectorAll('dl > div')].map((d) => d.innerText.split('\\n').filter(Boolean)))");
+  const over = "!!find('Test again', 'button') && !find('Test again', 'button').disabled";
+  await dialog();
+
+  if (state === "untested") {
+    check("it can't be pressed", await js("find('Test', 'button').disabled"));
+    check("and says why", await shows("Its agent or docker-jobs is too old for a test. Update both to this version."));
+    await looks("test-untested");
+    return;
+  }
+  check("there is no result yet", (await report()) === null && !(await shows("Tested")) && !(await js("!!top_().querySelector('dl')")));
+  if (state === "test") await looks("test-before");
+  await click("Test", "button");
+  if (state === "broken") {
+    await until("it fails", over, 20_000);
+    const { failed } = await report();
+    check(`it says which part: ${failed.message}`, failed.part === "driftwatch" && (await shows("Driftwatch couldn't begin")) && (await shows("No space left on device")));
+    check("and only what it knew by then", Object.keys(await shown()).join() === "LAN address,Response time" && (await shows("Tested just now.")));
+    await looks("test-failed");
+    return;
+  }
+  await until("it runs", "!!find('Testing', 'button') && find('Testing', 'button').disabled");
+  check("it says that it takes a moment", await shows("It takes a few seconds."));
+  await shot("test-runs");
+  await until("it is over", over, 30_000);
+  const [is, says] = [await report(), await shown()];
+  check(`it worked: ${JSON.stringify(says)}`, is.failed === null && !is.running);
+  check("the address", says["LAN address"] === is.lan && is.lan === (await api("/jobs/lan")).address);
+  check("the numbers", ["Response time", "Read", "Write", "Small files read", "Small files written"].every((k, n) => says[k].endsWith([" ms", "B/s", "B/s", "/s", "/s"][n])));
+  await looks("test-done");
+
+  // Another browser would see the same, and so does this one when it comes back.
+  await click("Done", "button");
+  await dialog();
+  await until("the last result is still there", "!!top_().querySelector('dl')");
+  check("the same one", JSON.stringify(await shown()) === JSON.stringify(says));
+  // Somebody else has started one.
+  await js("fetch('/api/machines/worker/jobs/test', {method: 'POST'}).then((r) => r.status)");
+  await click("Test again", "button");
+  await until("a second one is refused", "text().includes('A test runs already.')");
+  await until("but the first one is shown", over, 30_000);
+  check("it is another result", (await report()).startedAt > is.startedAt && (await report()).failed === null);
+  // On a phone, with the limits below it.
+  await phone(true);
+  await click("Test again", "button");
+  await until("it runs on a phone", "!!find('Testing', 'button')");
+  await shot("test-runs-phone");
+  await until("and ends", over, 30_000);
+  check("the error of before is gone", !(await shows("A test runs already")));
+  await phone(false);
+
+  const jobs = await api("/jobs");
+  check("none of them is a job", jobs.open.length === 0 && jobs.ended.length === 0);
+  check("nor counts for a key", (await api("/jobs/keys")).keys.every((k) => k.jobs === 0));
+  await open("/jobs");
+  await until("the Jobs page knows nothing of them", "text().includes('No jobs yet')");
+}
+
+if (["test", "broken", "untested"].includes(state)) {
+  await testButton();
+  await done();
+}
+
 if (["empty", "jobs", "starts", "stops", "takeover", "containers"].includes(state)) {
   await { empty: emptyPage, jobs: jobsPage, starts: startingMachine, stops: stoppingMachine, takeover, containers: containerLogs }[state]();
   await done();
@@ -469,6 +541,7 @@ if (state === "old") {
   await menu("Worker", "Jobs");
   await until("the problem shows", "text().includes('Not ready for jobs')");
   check("it says why", await shows("DRIFTWATCH_JOBS_DOCKER isn't set, or it is too old."));
+  check("it can't be tested", (await js("find('Test', 'button').disabled")) && (await shows("It can be tested once it is ready for jobs.")));
   await shot("machine-old");
   await click("Done");
   check("Done closes it", !(await isOpen()));
@@ -488,6 +561,11 @@ if (state === "old") {
   await click("Accept jobs", "span");
   await sleep(400);
   check("a click on its text turns it on", (await on()) && (await accepts()) && (await isOpen()));
+
+  await click("Test", "button");
+  await until("no test beside a job", "text().includes('A job waits or runs on this machine, and a test would get in its way.')");
+  check("it says nothing else", (await api("/machines/worker/jobs/test")) === null && (await js("!find('Test', 'button').disabled")));
+  await shot("test-refused");
 
   // ---- its limits ----
 

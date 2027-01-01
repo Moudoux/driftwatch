@@ -2,7 +2,8 @@
 # What ui.mjs looks at from outside: everything is set up, and a job runs until its key is revoked. `ui.sh old` puts
 # an agent from before jobs in the place of this one: /usr/local/bin/driftwatch-old. `ui.sh down` checks how the job ended.
 # For the Jobs page: `ui.sh empty` has no job yet, then `ui.sh jobs` adds some in every state. `ui.sh containers` has containers
-# that say something, stop, start again and go away. `ui.sh clean` removes everything.
+# that say something, stop, start again and go away. For the Test button, after `empty`: `ui.sh broken` leaves no room for its files, and
+# `ui.sh untested` has a docker-jobs from before it, /usr/local/bin/driftwatch-untested. `ui.sh clean` removes everything.
 # shellcheck source=scripts/e2e/jobs/lib.sh
 . /root/lib.sh
 case "${1:-}" in
@@ -54,6 +55,17 @@ jobs)
 	done
 	[ -z "${FAILED:-}" ] || finish
 	say "one job runs and three wait"
+	;;
+broken)
+	docker rm -f -v lab-control >/dev/null
+	control --shm-size 16m
+	eventually 20 accepts || fail "the machine isn't ready"
+	;;
+untested)
+	docker rm -f -v lab-control lab-docker-jobs >/dev/null
+	control
+	docker_jobs -v /usr/local/bin/driftwatch-untested:/usr/local/bin/driftwatch:ro
+	eventually 20 accepts || fail "the machine isn't ready"
 	;;
 containers)
 	docker rm -f -v lab-ticks lab-tocks lab-brief >/dev/null 2>&1

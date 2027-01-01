@@ -17,7 +17,7 @@ fn booted() -> i64 {
 }
 
 /// A machine that is on, without a job. A job has turned it on.
-async fn ours() -> (Rig, FakeButton) {
+pub(super) async fn ours() -> (Rig, FakeButton) {
     let (rig, button) = with_times(times()).await;
     rig.turned_on_by_a_job();
     rig.says_when().await;
@@ -44,12 +44,18 @@ impl Rig {
     }
 
     fn quiet_for(&self, time: Duration) {
-        self.app().jobs.quiet.age(MACHINE, time);
+        // A plan that was made while the start was stored comes before the time that it counts from.
+        let start = Instant::now();
+        while !self.app().jobs.quiet.age(MACHINE, time) {
+            assert!(start.elapsed() < LONG, "it has a job");
+            self.wake();
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.wake();
     }
 
     /// What the web UI says about it, if anything.
-    async fn plan(&self) -> Value {
+    pub(super) async fn plan(&self) -> Value {
         let app = self.app().clone();
         let all = crate::control::jobs::turn_off::list(Extract(app)).await;
         body(all.ok().unwrap()).await[0].clone()
@@ -71,7 +77,7 @@ impl Rig {
     }
 
     /// It is going to be turned off. Returns in how many seconds.
-    async fn says_when(&self) -> i64 {
+    pub(super) async fn says_when(&self) -> i64 {
         self.plan_is("a time", |p| p["at"].is_i64()).await;
         self.plan().await["at"].as_i64().unwrap() - now()
     }
@@ -186,7 +192,8 @@ async fn by_itself() {
 async fn a_new_job_during_the_ten_minutes() {
     let (rig, button) = ours().await;
     rig.quiet_for(ALMOST);
-    assert!(rig.says_when().await <= 21);
+    let soon = |p: &Value| p["at"].as_i64().is_some_and(|at| at - now() <= 21);
+    rig.plan_is("in less than half a minute", soon).await;
     let job = rig.submit().await;
     let id = job.id().to_string();
     rig.until(&id, State::Running).await;
