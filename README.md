@@ -11,6 +11,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
 - **Notifications through [Switchboard](https://github.com/Moudoux/switchboard).** Rules for a machine going offline, a container crashing, restarting or turning unhealthy, or a log line matching some text, each with its own machines, containers and priority.
 - **Host alerts (optional).** With a small collector on a server: unknown SSH logins, waiting updates, a needed restart and failed services.
 - **Power control (optional).** Turn a machine on and off from its page, through a network power button.
+- **Jobs (optional).** Run a container on a stronger machine, with a folder of yours mounted live, from the command line (`dw run`) or a Rust program.
 - **MCP for AI agents.** Let an agent such as Claude read and search containers' logs to help you debug, with a scoped, expiring key. Read only.
 - **linux/amd64 and linux/arm64** images are built by GitHub Actions.
 
@@ -21,7 +22,7 @@ Live Docker logs from every machine you own, in one web UI, without exposing a s
                                         └──▶ local /var/run/docker.sock  (optional)
 ```
 
-The control server opens connections to the agents; agents never connect out. An agent therefore only needs to be reachable on your tailnet, and the control server is the only place that holds configuration.
+The control server opens connections to the agents; agents never connect out. The one exception is a [job](#jobs): its agent fetches the job's files from the control server over the LAN, at the address and with the token that came with the job. An agent therefore only needs to be reachable on your tailnet, and the control server is the only place that holds configuration.
 
 ## Security model
 
@@ -34,6 +35,7 @@ The control server opens connections to the agents; agents never connect out. An
 | Single sign-on | Authorization code flow with PKCE (S256), `state` and `nonce`, as a confidential client. A small built-in client does discovery and the code exchange and checks the ID token with [`jsonwebtoken`](https://crates.io/crates/jsonwebtoken): the signature against the provider's JWKS (fetched again when a token names an unknown key ID), an algorithm allowlist (never `none`; HMAC only with the client secret), `iss`, `aud`, `azp`, `exp`, `nbf`, `iat`, `nonce` and `at_hash`. An identity is keyed by issuer and `sub`, never by email, and is only accepted once it has been **linked**, either from *Settings → Sign-in* while signed in or through an invite link; any other account at the provider gets "not linked" and no session. With `DRIFTWATCH_OIDC_AUTO_REGISTER=true` (off by default) an unknown identity is linked on its first sign-in instead, so **the provider decides who gets in**: limit the client to the right users or groups there. `DRIFTWATCH_OIDC_ALLOWED_GROUPS` adds a check of the ID token's `groups` claim on every sign-in. State, nonce and PKCE verifier stay on the server; the browser only holds an opaque, single-use flow id in a 10-minute `HttpOnly; SameSite=Lax` cookie (Lax so it survives the redirect back from the provider). |
 | First sign-in | `docker exec -it driftwatch driftwatch invite` prints a single-use link valid for 30 minutes. It registers a passkey or, when single sign-on is configured, links your provider account. The command refuses to run unless it is attached to a terminal, so the link never lands in container logs. It also stays the way back in if you turn passkey sign-in off. |
 | Docker access | Agents only issue `GET` requests (info, list, inspect, logs, stats). The socket is mounted read-only, but note that the Docker API itself is not read-only; use [docker-socket-proxy](https://github.com/Tecnativa/docker-socket-proxy) with `DRIFTWATCH_DOCKER=tcp://socket-proxy:2375` if you want that enforced. A proxy of your own must let through `/info`, `/containers/json` and `/containers/<id>/` `json`, `logs` and `stats`. |
+| Jobs | Off until a machine is [set up for them](#jobs) and accepts them. Starting containers needs Docker's socket, which is as good as root, so a process of its own has it (`docker-jobs`): without a network, and the agent can only ask it for jobs. Job containers have no capabilities, no host paths and limits for memory and processes, and a firewall keeps them off your network. A job key (`dwjob_…`) can only submit jobs to its machines, and see and cancel its own; it is stored as SHA-256 and expires. The files of a running job pass through the control server, which doesn't store them. Who gets what if a part is compromised: [docs/JOBS.md](docs/JOBS.md#security). |
 | Notifications | Only `POST /api/v1/notify` with the source's token goes to Switchboard, at the address in `DRIFTWATCH_SWITCHBOARD_URL` (https, or http only to loopback or a container name on the same Docker network). Redirects aren't followed. The token is kept in the database and never sent back to the browser, which sees its last four characters. A log rule can leave the line itself out of the notification. |
 | Host alerts | The agent gets no access to the host for these: it reads two small files from a read-only mount, written by a collector you run there. Their content is treated as untrusted, bounded and cleaned on both sides. Which logins are approved is decided and stored on the control server, so a compromised server can't approve its own. Someone with root on a server can still stop or fake its collector. Host data isn't available through MCP. |
 | Power control | Off until it is set up for a machine. The credentials of the power button are kept in the database and never sent back to the browser. A button on the LAN has no https, so the login is HTTP digest: the password itself doesn't cross the network, but someone who can change its traffic could still press it. MCP keys can't use it. |
@@ -96,7 +98,7 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 
 | Variable | Mode | Default | Description |
 | --- | --- | --- | --- |
-| `DRIFTWATCH_MODE` | both | `agent` | `agent` or `control` |
+| `DRIFTWATCH_MODE` | both | `agent` | `agent`, `control`, or `docker-jobs` (see [Jobs](#jobs)) |
 | `DRIFTWATCH_LISTEN` | agent | `0.0.0.0:7443` | mTLS listen address |
 | `DRIFTWATCH_CA`, `DRIFTWATCH_CERT`, `DRIFTWATCH_KEY` | agent | – | PEM or base64 of PEM, issued by the control server |
 | `DRIFTWATCH_KEY_FILE` | agent | – | File with the private key, instead of `DRIFTWATCH_KEY`: keeps it out of `docker inspect` |
@@ -124,6 +126,9 @@ All settings are environment variables (each also has a `--flag`; see `driftwatc
 | `DRIFTWATCH_OIDC_ALLOWED_GROUPS` | control | – | Comma-separated group names. When set, every single sign-on (and auto-linking) needs at least one of them in the ID token's `groups` claim, and the `groups` scope is requested |
 | `DRIFTWATCH_PASSKEY_LOGIN` | control | `true` | `false` hides passkey sign-in once a single sign-on identity is linked, or right away with auto-register on. Passkey registration through `invite` keeps working |
 | `DRIFTWATCH_HOST_STATE` | both | – | Directory with the host collector's files, mounted read-only (see [Host alerts](#host-alerts)). On the control server it is for the local machine. Unset: no host alerts for that machine |
+| `DRIFTWATCH_JOBS_DOCKER` | agent, docker-jobs | – | The Unix socket between `docker-jobs`, which creates it, and the agent. Unset: the agent can't run [jobs](#jobs) |
+| `DRIFTWATCH_JOBS_ADDRESS` | agent, docker-jobs | – | The agent's fixed IPv4 address on its own Docker network. Required with `DRIFTWATCH_JOBS_DOCKER` |
+| `DRIFTWATCH_JOBS_PORTS` | agent, docker-jobs | `20490-20505` | Ports at that address for the jobs' files. They aren't published |
 | `DRIFTWATCH_LOG` | both | `info` | Log filter, e.g. `debug` |
 
 Short agent addresses such as `driftwatch-nas` are expanded with your tailnet domain, which is taken from `DRIFTWATCH_PUBLIC_URL` when that is a `*.ts.net` name. Behind nginx, set `DRIFTWATCH_TAILNET` (e.g. `tail1234.ts.net`) for that, or enter the agent's full `*.ts.net` name or its `100.x.y.z` address.
@@ -198,6 +203,62 @@ A machine that something else can switch on, such as a home server with a networ
 - **A machine you turned off isn't offline**: it shows as off, and *Machine offline* rules say nothing until it has been turned on and stays away for 10 minutes. This survives a restart of the control server. *Container* rules don't mention its containers stopping and starting with it either; one that keeps crashing or turns unhealthy once the machine is back still counts.
 - *Shut down* only asks. What a press does is up to the operating system (on Linux, `HandlePowerKey` in `logind.conf`, `poweroff` by default).
 
+## Jobs
+
+A small machine that is always on, and a stronger one: hand a container to the stronger one, and it works on **your** files, over the network, as if they were local.
+
+```sh
+dw run --on desktop -v ./videos:/data ghcr.io/example/worker process /data
+```
+
+- Reads and writes go to your folder as they happen. Nothing is copied over and back, and new files belong to you.
+- The output goes to your terminal, and `dw` ends with the container's exit code, once every write has arrived. Ctrl-C cancels the job and removes everything of it.
+- One job at a time runs on a machine, the oldest first. The machine has to be on: jobs don't press a power button yet.
+- Files go over the LAN only, never over Tailscale, and they are encrypted on the way. Through a Raspberry Pi 4 as the control machine, that is 40 to 60 MB/s. It suits jobs that compute a lot for each byte, and less so ones that open many small files.
+- Images have to be public, or already on the machine.
+
+How it works, and what happens when a part of it fails: [docs/JOBS.md](docs/JOBS.md).
+
+### Setting up a machine for jobs
+
+It needs Linux with rootful Docker, and the control server behind an HTTPS reverse proxy on the same LAN.
+
+1. **The proxy** has to pass on upgraded connections, as for WebSockets. [deploy/control/nginx.conf](deploy/control/nginx.conf) does, and has the two buffer settings that make files faster.
+2. **The jobs' network and its firewall rules**, on the machine, from [deploy/worker](deploy/worker). Jobs reach the internet, but no private address and not the machine itself. Driftwatch can't check the rules, so don't skip them.
+
+   ```sh
+   sudo install -D -m 644 driftwatch-jobs.nft /etc/nftables.d/driftwatch-jobs.nft
+   sudo install -m 644 driftwatch-jobs-firewall.service /etc/systemd/system/
+   sudo systemctl daemon-reload && sudo systemctl enable --now driftwatch-jobs-firewall
+   docker network create -o com.docker.network.bridge.name=driftwatch-jobs \
+     -o com.docker.network.bridge.enable_icc=false driftwatch-jobs
+   ```
+
+3. **The agent**: replace its `compose.yaml` with [deploy/worker/compose.yaml](deploy/worker/compose.yaml), put `serve/` next to it, keep the `.env`, and run `docker compose up -d`. It adds `docker-jobs`, and gives the agent a Docker network of its own with a fixed address, which Tailscale passes port 7443 on to.
+4. **In the web UI**: *Settings → Agents → ⋯ → Jobs*. It says what is missing, if anything. Turn on *Accept jobs*. *Settings → Job keys* shows the address that files go through; set it there if Driftwatch doesn't find it.
+
+Going back to an agent without jobs: Tailscale remembers the port it passes on. After starting the old `compose.yaml`, run `docker compose exec driftwatch-tailscale tailscale serve reset`, then `docker compose restart`.
+
+### A key, and the first job
+
+1. *Settings → Job keys → New key*: a name, the machines, and when it expires. It is shown once. It has the address and the CA in it, so it is all that a client needs.
+2. `dw` is in the [releases](https://github.com/Moudoux/driftwatch/releases) for Linux on amd64 and arm64, or `cargo build --release -p driftwatch-cli`.
+3. `dw login` asks for the key, and stores it for your user. A program or container takes it from `DRIFTWATCH_JOB_KEY_FILE` or `DRIFTWATCH_JOB_KEY` instead. Never put it on a command line.
+4. Check the firewall with the first job, with an address on your LAN that answers, such as the router's:
+
+   ```sh
+   dw run --on desktop alpine:3 sh -c 'nc -z -w 3 192.168.1.1 80 && echo REACHED || echo refused'   # has to be: refused
+   dw run --on desktop -v ./:/data alpine:3 sh -c 'id -u; ls -l /data'
+   ```
+
+`dw run --help` has the options: read-only folders (`:ro`), `--scratch` for temporary files on the machine's own disk, `-e`, `--network none`, `--cpus`, `--memory`, `--timeout` (24 hours unless set). What the exit codes mean is in [docs/JOBS.md](docs/JOBS.md#the-command-line).
+
+- **Revoking a key ends its jobs.** One that expires only can't submit new ones.
+- **Job containers don't show up** in the web UI, notifications or MCP. Their output goes to whoever submitted them.
+- **While a job can't reach its files**, because the control server or the submitter is away, other programs on that machine write to disk slowly. It ends when the files are back, or after 2 minutes without the submitter.
+- **After an upgrade of Docker**, `docker-jobs` starts again by itself, since its socket is replaced, and running jobs go on. An agent or socket proxy that mounts `docker.sock` has to be restarted by hand.
+- **Don't submit from the machine that runs the job.** The two can end up waiting for each other.
+
 ## MCP for AI agents
 
 *Settings → MCP access* makes keys for the endpoint `https://<your public URL>/mcp` (MCP's Streamable HTTP, stateless). The key is shown once, with the command for Claude Code:
@@ -259,6 +320,7 @@ src/
   hostwatch.rs     the host collector's files: reading, limits, cleaning
   host.rs          the machine's own CPU, memory, disk, network, boot time
   pki.rs           CA and certificate issuing, rustls configs
+  jobs/            running jobs: the agent's NFS ports, docker-jobs, the keeper
   control/
     mod.rs         control startup and state
     api.rs         JSON + SSE API
@@ -268,6 +330,7 @@ src/
     outbound.rs    HTTPS client for the issuer and Switchboard
     notify/        Switchboard notifications: rules, the engine, the sender, host alerts and their outbox, /api/notifications
     hosts.rs       /api/machines/{id}/host and /api/host-logins
+    jobs/          jobs: keys, queue, the streams between submitter and agent
     mcp/           the MCP server at /mcp, keys and their permissions, the tools
     webauthn.rs    passkey ceremonies on webauthn-rs (ES256 / ES384 / RS256)
     machines.rs    agent client, polling, resilient log streams
@@ -276,13 +339,14 @@ src/
     db.rs          SQLite
     snippets.rs    generated compose files
 web/               React + Vite + Tailwind UI (embedded into the binary)
-deploy/            example compose files
+crates/            jobs: the messages, the NFS server, the client library and the command dw
+deploy/            example files: agent, control server, and worker for a machine that runs jobs
 ```
 
 ## CI
 
 - **CI** (`.github/workflows/ci.yml`): UI typecheck and build, `cargo fmt`, `clippy -D warnings`, tests, and `cargo audit -D warnings` (`scripts/audit.sh`). Runs on pull requests, and as the first step of the workflow below.
-- **Build & publish** (`.github/workflows/release.yml`): once the tests pass, multi-arch image to GHCR on every push to `main` (`latest`, `sha-…`) and on `v*` tags (semver tags). Tags also create a GitHub release with `driftwatch-linux-amd64` / `-arm64` binaries. The Rust code is cross-compiled on the runner, so the arm64 build needs no emulation. A push to `main` then triggers the deploy to my own control server; agents are updated by hand.
+- **Build & publish** (`.github/workflows/release.yml`): once the tests pass, multi-arch image to GHCR on every push to `main` (`latest`, `sha-…`) and on `v*` tags (semver tags). Tags also create a GitHub release with `driftwatch-linux-amd64` / `-arm64` and `dw-linux-amd64` / `-arm64` binaries. The Rust code is cross-compiled on the runner, so the arm64 build needs no emulation. A push to `main` then triggers the deploy to my own control server; agents are updated by hand.
 
 ## License
 

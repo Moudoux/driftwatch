@@ -49,6 +49,7 @@ Run `pnpm build` before `cargo build --release` when the UI changed, or the bina
 - **Job containers are dropped in `Machine::containers()`, and nowhere else**: the UI, notifications and MCP all read what it returns. The agent only marks them, since a job's log is found through its full list. A label alone doesn't make a job (`job_of` wants the name too): an image can have any label, and would hide its container from every rule.
 - **No command in the UI has a job key in it**, only `dw login`. A key's `hint` is its start: all keys of a Driftwatch end alike.
 - **`docker-jobs` never passes on a body**: it writes every request to Docker itself, for names `driftwatch-job-<id>…` with the label `driftwatch.job`, and refuses fields it doesn't know. A new field in `Job` or `StartJob` must be left out of the JSON while it has its default, or older versions refuse every job. All volumes have `NoCopy`, also scratch folders.
+- **`docker-jobs` ends when Docker's socket stays dead** (`cut_off`): an upgrade of Docker makes a new socket, and only a new start mounts it. So it needs a restart policy, and everything about a job has to stay in Docker.
 - **Only the keeper's exit code 0 confirms a job's writes**, so nothing else in it may end with 0.
 - **`/v1/jobs` routes don't exist without `DRIFTWATCH_JOBS_DOCKER`**, and never answer 404 with it.
 - **Docker requests go through an allowlisting proxy** in the real deployment (`system-config/pi/files/home/stacks/docker-api/nginx.conf`). A new Docker API path must be added there, and its absence must not take a machine offline.
@@ -104,6 +105,8 @@ Stop test processes by PID: `pkill -f target/release/driftwatch` also matches th
 - In Bash tool commands, compose's `$$` escaping inside heredocs trips the safety checker. Write such files with the Write/Edit tools.
 - The sandboxed `node` can't start Chrome or see the session scratchpad: keep e2e files in `target/e2e`, start `google-chrome-stable --headless=new --remote-debugging-port=9333` separately first. Hash navigation doesn't reload the page, so use a fresh browser after a UI rebuild.
 - `docker exec -it driftwatch driftwatch invite` relies on `/usr/local/bin` being on PATH in the distroless image.
+- `deploy/worker` is what the README tells people to use for jobs: the agent's address is in `compose.yaml` (three times) and `serve/serve.json`. `deploy/control/nginx.conf` has to pass on `Upgrade`, or jobs hang at their start while the UI works.
+- Tailscale stores what `TS_SERVE_CONFIG` set: without the variable it still passes the port on, until `tailscale serve reset`.
 - GHCR image names must be lowercase: `ghcr.io/moudoux/driftwatch`.
 
 ## Repo conventions

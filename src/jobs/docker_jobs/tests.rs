@@ -474,3 +474,32 @@ async fn a_machine_that_is_not_set_up_says_why() {
     }
     assert!(docker.with(|w| w.changes.is_empty()));
 }
+
+#[tokio::test]
+async fn it_ends_only_when_dockers_socket_stays_dead() {
+    let docker = FakeDocker::start();
+    let socket = docker.dir.0.join("replaced.sock");
+    let (every, limit) = (Duration::from_millis(5), Duration::from_millis(200));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let watch = tokio::spawn({
+        let socket = socket.clone();
+        async move { cut_off(&socket, every, limit).await }
+    });
+
+    // As long as somebody listens, and through an outage that is shorter than the limit.
+    tokio::time::sleep(2 * limit).await;
+    drop(listener);
+    tokio::time::sleep(limit / 4).await;
+    std::fs::remove_file(&socket).unwrap();
+    let listener = UnixListener::bind(&socket).unwrap();
+    tokio::time::sleep(2 * limit).await;
+    assert!(!watch.is_finished());
+
+    // The file is still there, but nobody listens, like the old socket in a container's mount.
+    drop(listener);
+    assert!(socket.exists());
+    tokio::time::timeout(Duration::from_secs(10), watch)
+        .await
+        .expect("it has to end")
+        .unwrap();
+}

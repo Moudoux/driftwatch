@@ -7,7 +7,7 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::body::Bytes;
@@ -21,7 +21,7 @@ use http_body_util::BodyExt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixStream};
 
 use super::unix::{Client, QUICK, Refused};
 use super::{Failure, Job, JobId, PortRange, full_reference, keeper};
@@ -430,6 +430,7 @@ pub async fn run(settings: Settings) -> Result<()> {
         .trim()
         .to_string();
     let listen = settings.listen.clone();
+    let docker = settings.docker.clone();
     let server = Arc::new(Server::new(settings, hostname));
     match server.machine().await {
         Ok((_, None)) => tracing::info!("ready to start jobs"),
@@ -451,6 +452,25 @@ pub async fn run(settings: Settings) -> Result<()> {
     tokio::select! {
         served = axum::serve(listener, router(server)) => served.context("serve"),
         () = crate::shutdown_signal() => Ok(()),
+        () = cut_off(&docker, Duration::from_secs(5), Duration::from_secs(30)) => anyhow::bail!(
+            "nothing listens on {} any more, so this ends to be started again with the new socket",
+            docker.display()
+        ),
+    }
+}
+
+/// Resolves once nobody has listened on Docker's socket for `limit`. An upgrade of Docker makes a new socket, and a container
+/// that mounts the file keeps the old one until it starts again: the end of a running job would never be noticed. Nothing is
+/// lost by ending, since everything about a job is in Docker, and the agent asks again until there is an answer.
+async fn cut_off(docker: &std::path::Path, every: Duration, limit: Duration) {
+    let mut since = None;
+    loop {
+        match UnixStream::connect(docker).await {
+            Ok(_) => since = None,
+            Err(_) if since.get_or_insert_with(Instant::now).elapsed() >= limit => return,
+            Err(_) => {}
+        }
+        tokio::time::sleep(every).await;
     }
 }
 

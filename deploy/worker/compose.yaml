@@ -1,0 +1,102 @@
+# Driftwatch agent on a machine that runs jobs (README.md, "Jobs"). It replaces the
+# agent's compose.yaml there, and uses the same .env. Needs rootful Docker.
+#
+# Before starting:
+#   1. Replace driftwatch-desktop with the names in the compose.yaml you have.
+#   2. Copy serve/ next to this file.
+#   3. Make the jobs' network and its firewall rules, see driftwatch-jobs.nft.
+#
+# 10.200.74.0/28 can be any free subnet. The agent's address is in four places: three
+# here and one in serve/serve.json.
+#
+# With `userns-remap` in Docker's daemon.json, containers have other ids than the
+# machine: see the comments at docker-jobs and driftwatch-agent.
+
+services:
+  driftwatch-tailscale:
+    image: tailscale/tailscale:v1.106@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
+    hostname: driftwatch-desktop
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY}
+      TS_HOSTNAME: driftwatch-desktop
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "false"
+      # Passes on port 7443 to the agent, and nothing else. The mutual TLS stays
+      # between Driftwatch and the agent.
+      TS_SERVE_CONFIG: /config/serve.json
+      # tailscaled logs "TPM: error opening" at every start on machines
+      # without a TPM; a sidecar has no use for one
+      TS_DISABLE_FEATURE: tpm
+    volumes:
+      - driftwatch-tailscale:/var/lib/tailscale
+      - ./serve:/config:ro
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+    networks:
+      - agent
+    restart: unless-stopped
+
+  driftwatch-agent:
+    image: ghcr.io/moudoux/driftwatch:latest
+    environment:
+      DRIFTWATCH_MODE: agent
+      DRIFTWATCH_LISTEN: 0.0.0.0:7443
+      DRIFTWATCH_CA: ${DRIFTWATCH_CA}
+      DRIFTWATCH_CERT: ${DRIFTWATCH_CERT}
+      DRIFTWATCH_KEY: ${DRIFTWATCH_KEY}
+      DRIFTWATCH_JOBS_DOCKER: /run/docker-jobs/jobs.sock
+      DRIFTWATCH_JOBS_ADDRESS: 10.200.74.10
+    volumes:
+      # With userns-remap the agent can't open this, and must not run with
+      # `userns_mode: host`: use a socket proxy (DRIFTWATCH_DOCKER).
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - docker-jobs:/run/docker-jobs
+      # The host's network cards, for its network usage.
+      - /sys/class/net:/host/sys/class/net:ro
+      - /sys/devices:/host/sys/devices:ro
+    # A network of its own, not the Tailscale container's, and a fixed address: the
+    # files of running jobs are mounted from it.
+    networks:
+      agent:
+        ipv4_address: 10.200.74.10
+    restart: unless-stopped
+
+  # Starts and removes the jobs' containers. It has Docker's socket, which is as good as
+  # root on this machine, so it has no network, and the agent can only ask it for jobs.
+  # Don't give it a `hostname`: it finds its own image by the one that Docker gives it.
+  docker-jobs:
+    image: ghcr.io/moudoux/driftwatch:latest
+    network_mode: none
+    environment:
+      DRIFTWATCH_MODE: docker-jobs
+      DRIFTWATCH_JOBS_DOCKER: /run/docker-jobs/jobs.sock
+      DRIFTWATCH_JOBS_ADDRESS: 10.200.74.10
+    # Only the same user can open the socket between the two. With userns-remap, this one
+    # needs the machine's ids, and the agent's user as the machine sees it: if ids start
+    # at 200000, and 987 is the group of docker.sock:
+    # userns_mode: host
+    # user: "200000:987"
+    volumes:
+      - docker-jobs:/run/docker-jobs
+      - /var/run/docker.sock:/var/run/docker.sock
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Not only for crashes: it ends by itself when an upgrade of Docker has replaced the
+    # socket, and has to start again to get the new one.
+    restart: unless-stopped
+
+networks:
+  agent:
+    ipam:
+      config:
+        - subnet: 10.200.74.0/28
+          # Addresses that Docker gives out, so that none of them is the agent's.
+          ip_range: 10.200.74.0/29
+
+volumes:
+  driftwatch-tailscale:
+  docker-jobs:

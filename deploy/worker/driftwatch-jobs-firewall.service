@@ -1,0 +1,19 @@
+# Loads driftwatch-jobs.nft before Docker starts. Don't use the distribution's
+# nftables.service for it if that empties the other rules first, Docker's among them.
+[Unit]
+Description=Firewall rules for Driftwatch's jobs
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target docker.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/nftables.d/driftwatch-jobs.nft
+ExecReload=/usr/sbin/nft -f /etc/nftables.d/driftwatch-jobs.nft
+ExecStop=/usr/sbin/nft delete table inet driftwatch_jobs
+
+[Install]
+WantedBy=multi-user.target

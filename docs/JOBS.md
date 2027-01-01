@@ -7,8 +7,9 @@ one, which is fixed in the design ("Repeated calls"). Phase 1 has begun. Written
 worker's side (`src/jobs/`: the agent's ports and routes, the keeper, `docker-jobs`), the control server's side
 (`src/control/jobs/`: keys, streams, running one job at a time), the command `dw` (`crates/driftwatch-cli`), and the web UI for keys,
 machines and the LAN address. Job containers are left out of other features. Whole jobs ran in a virtual machine, with `dw run` and a real
-nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". Still missing from phase 1: a guide for
-setting it up, and the first job on real machines.
+nginx: see "The worker's side", "The control server's side", "`dw` and nginx" and "The web UI". The guide for setting it up is in the
+README, with example files in `deploy/worker`, tried in a virtual machine: see "Setting it up". Still missing from phase 1: the
+first job on real machines.
 
 Claims are marked where it matters: **[source]** was read in the source of the version named, **[measured]** was
 measured, **[verify]** is an assumption that still has to be proved.
@@ -312,6 +313,7 @@ agent makes the port dead and kills the containers by itself, and they too stay 
 | The submitter's process ends | The job is `lost`: its file handles are gone. |
 | The library can't reach Driftwatch | It tries again, for 10 minutes from when it last heard of it. Then `wait` returns an error: nobody knows how the job ended. |
 | The agent restarts | Its ports hold all connections until Driftwatch has given it the running jobs again, each with its port, its `timeout` and a new token. `timeout` counts from the container's start, which Docker knows, so no deadline is stored. A job whose container wasn't started yet fails with `internal`. |
+| Docker on the worker is upgraded | That replaces its socket, and a container that mounts the file keeps the old one. `docker-jobs` ends after 30 seconds without Docker, and its restart policy gives it the new one: the job goes on. If the agent's way to Docker's list and logs has the old socket too, the rest of the job's log is missing, and the job ends a minute later. |
 | The worker loses power | `failed`, `machineLost`: the agent sees that the container was started before the machine was. Never run again by itself: a job may not be repeatable. |
 | The worker stays away | After 10 minutes `failed`, `machineLost`. What is left there is removed when it is back. A job that waits for the machine waits until `startWithin`. |
 
@@ -368,6 +370,13 @@ Once per machine, together with the agent's update:
    group of Docker's socket, no network, and its default host name, by which it finds the image for the keeper.
 2. A Docker network of its own for the agent, with a fixed address.
 3. The network `driftwatch-jobs` and its firewall rules.
+
+`deploy/worker` has all of it, and the README says how to use it.
+
+- **The rules are an nftables table of their own**, loaded before Docker starts. They go by the bridge's name, so they work before the bridge
+  exists, Docker leaves them alone, and what they refuse stays refused. If loading them fails, jobs still run: nothing checks that.
+- **With the agent on its own network, Tailscale passes on port 7443** (`TS_SERVE_CONFIG`), and no other. It stores that, so an agent that goes
+  back to sharing Tailscale's network isn't reachable until `tailscale serve reset` and a restart.
 
 ## Keys
 
@@ -742,6 +751,24 @@ API what each click did. All **[measured]**.
 - **The list couldn't tell keys apart**: it showed their last four characters, which are the addresses and not the secret. Found in the first
   screenshot with two keys. Now it shows how they start.
 
+### Setting it up (phase 1, 2027-01-01)
+
+The same kind of virtual machine, with the real image, and Tailscale's container on a tailnet of its own (Headscale 0.29.9). One setup with
+`userns-remap` and a proxy for Docker's socket, one from `deploy/worker` without them. All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| Tailscale passes on port 7443 to the agent's fixed address, and nothing else | Holds: 7443 is open, the ports for files aren't. The agent stays reachable when the Tailscale container restarts |
+| A job reaches the internet, but not the LAN, the worker or the agent | Holds, also after the worker restarted: the rules were loaded 2.6 s before Docker started. Control, without them: the proxy, the router and the worker's SSH answer. Other containers don't, Docker keeps its networks apart |
+| An agent from before jobs is replaced by a new one with jobs, and back | Holds, back with `tailscale serve reset` |
+| The release before jobs opens a database that has jobs in it, and then this one again | Holds |
+| Docker restarted or upgraded during a job | The container and its writes go on, every file right. An upgrade needed a fix, below |
+| Memory, 4 GiB written and read | `docker-jobs` 10 MB, the agent 44 MB, Tailscale 52 MB, the control server 49 MB |
+
+- **After an upgrade of Docker, a job's end was never noticed**: `docker-jobs` kept the old socket, and `dw` waited for a job that was over. Fixed
+  as under "When something breaks".
+- **The example for nginx didn't pass on upgrades**, so no job could start behind it. Fixed, and a job ran through it.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -860,3 +887,4 @@ The worker's settings, the same for the agent and `docker-jobs`: `DRIFTWATCH_JOB
 - **Private images.** Docker's API wants the registry login with each pull, and the agent has none. Phase 1 takes public
   images and those already on the worker. Later: logins in the web UI.
 - **Old images** pile up on the worker.
+- **`dw` doesn't say when the end of a log is missing.** Only Driftwatch's own log does.

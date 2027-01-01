@@ -1,0 +1,39 @@
+# What the containers of Driftwatch's jobs can reach: the internet, but no private
+# address and not this machine itself. Copy it to /etc/nftables.d/, and
+# driftwatch-jobs-firewall.service to /etc/systemd/system/, then as root:
+#
+#   systemctl daemon-reload && systemctl enable --now driftwatch-jobs-firewall
+#   docker network create -o com.docker.network.bridge.name=driftwatch-jobs \
+#     -o com.docker.network.bridge.enable_icc=false driftwatch-jobs
+#
+# A table of its own, which Docker leaves alone. It goes by the bridge's name, so it can be
+# loaded before Docker has made the bridge. What is refused here stays refused, whatever
+# Docker's rules accept afterwards. Check it with a job: README.md, "Jobs".
+
+# Made if it is missing, so that deleting it works. The file is loaded as one change.
+table inet driftwatch_jobs
+delete table inet driftwatch_jobs
+
+table inet driftwatch_jobs {
+	chain forward {
+		type filter hook forward priority filter - 10; policy accept;
+		iifname "driftwatch-jobs" jump job
+	}
+
+	chain job {
+		ct state established,related accept
+		meta nfproto ipv6 reject
+		ip daddr {
+			0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+			172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3
+		} reject
+	}
+
+	# This machine itself. A job's DNS doesn't come this way: Docker answers it inside
+	# the container.
+	chain input {
+		type filter hook input priority filter - 10; policy accept;
+		iifname "driftwatch-jobs" ct state established,related accept
+		iifname "driftwatch-jobs" reject
+	}
+}
