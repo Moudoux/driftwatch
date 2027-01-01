@@ -13,7 +13,8 @@
 //!
 //! Jobs turn machines on too (`for_job`), by stricter rules: nobody looks at
 //! the machine before such a press. What a job does is stored before the press,
-//! so that a restart can't lead to a second one.
+//! so that a restart can't lead to a second one. They can turn it off again too
+//! (`after_jobs`), but only a machine that a job turned on and nobody uses.
 //!
 //! MCP has none of this: it is read only.
 
@@ -32,8 +33,10 @@ use serde_json::{Value, json};
 use super::App;
 use super::api::ApiError;
 use super::db::now;
-use super::machines::{LOCAL_ID, Presence};
+use super::machines::{HostReading, LOCAL_ID, Machine, Presence};
+use super::notify::host::STILL_SECS;
 use super::outbound::HttpClient;
+use crate::hostwatch::HostReport;
 use crate::jobs::JobId;
 
 #[cfg(test)]
@@ -393,6 +396,7 @@ async fn run(app: &App, id: &str, action: Action) -> ApiResult<()> {
     if let Err(e) = stored {
         tracing::error!("couldn't store the power state of {id}: {e:#}");
     }
+    app.jobs.wake(id);
     done.map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, format!("{:#}", e.error())))?;
     tracing::info!("power: {action:?} for {id}");
     Ok(())
@@ -506,6 +510,179 @@ pub async fn for_job(
     Ok(())
 }
 
+/// What is known about logins since a job turned the machine on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Logins {
+    /// It has no host data, so nobody can know.
+    NotWatched,
+    Nobody,
+    Somebody,
+    /// It should have host data, but that can't be read, or is old.
+    Unknown,
+}
+
+/// Why a machine isn't turned off after its jobs.
+#[derive(Debug)]
+pub enum Keep {
+    /// No job has turned it on this time, or somebody has pressed in the UI since.
+    NotOurs,
+    /// It was asked to shut down after its jobs already. Another press could turn it on again.
+    DidNotStop,
+    /// Nobody knows when it started, so somebody else may have done that.
+    StartUnknown,
+    Login,
+    LoginsUnknown,
+    /// Only for so long.
+    Wait(Duration),
+    /// It doesn't answer.
+    Away,
+    /// A job has come, somebody was faster, or it was switched off.
+    NotWanted,
+    /// Surely nothing was pressed.
+    Failed(anyhow::Error),
+}
+
+/// What keeps a machine on that has no job, if anything. `on`: when a job turned it on. `stopped`: it was turned off after that
+/// once. `booted`: when it started. `quiet`: how long it has been there without a job, which has to be `wait`.
+fn keep(
+    on: Option<i64>,
+    stopped: bool,
+    booted: Option<i64>,
+    logins: Logins,
+    quiet: Duration,
+    wait: Duration,
+) -> Option<Keep> {
+    let Some(on) = on else {
+        return Some(Keep::NotOurs);
+    };
+    let Some(booted) = booted else {
+        return Some(Keep::StartUnknown);
+    };
+    if !(on..=on + LIMIT).contains(&booted) {
+        return Some(Keep::NotOurs);
+    }
+    if stopped {
+        return Some(Keep::DidNotStop);
+    }
+    match logins {
+        Logins::NotWatched | Logins::Nobody => {}
+        Logins::Somebody => return Some(Keep::Login),
+        Logins::Unknown => return Some(Keep::LoginsUnknown),
+    }
+    (quiet < wait).then(|| Keep::Wait(wait - quiet))
+}
+
+/// Asks the machine now. What it says is never logged: MCP can read that.
+async fn logins(app: &App, machine: &Machine, since: i64) -> anyhow::Result<Logins> {
+    let id = &machine.id;
+    let reading = machine.host(None).await;
+    // After the question: a poll may have stored some meanwhile.
+    if app.db.login_since(id, since)? {
+        return Ok(Logins::Somebody);
+    }
+    let expected = app.db.expects_host(id)?;
+    Ok(match reading {
+        HostReading::Report(HostReport::Ok(data)) => {
+            let is_login = |kind: &str| matches!(kind, "login" | "console_login");
+            // Without a time, it may be from now.
+            let recent = |at: i64| at <= 0 || at >= since;
+            let moves = app
+                .registry
+                .host(id)
+                .is_some_and(|h| h.still.as_secs() < STILL_SECS);
+            if data
+                .events
+                .iter()
+                .any(|e| is_login(&e.kind) && recent(e.at))
+            {
+                Logins::Somebody
+            } else if moves {
+                Logins::Nobody
+            } else {
+                // The file is there, but nobody writes it any more.
+                Logins::Unknown
+            }
+        }
+        HostReading::OldAgent | HostReading::Report(HostReport::NotSetUp) if !expected => {
+            Logins::NotWatched
+        }
+        _ => Logins::Unknown,
+    })
+}
+
+/// Turns a machine off that a job has turned on, or says why not. `quiet`: how long it has been there without a job. `None`: it
+/// was pressed, or may have been. That happens once at most for each time that a job turned the machine on.
+pub async fn after_jobs(
+    app: &App,
+    id: &str,
+    wait: Duration,
+    quiet: impl Fn() -> anyhow::Result<Duration>,
+) -> anyhow::Result<Option<Keep>> {
+    let Some(machine) = app.registry.get(id).await else {
+        return Ok(Some(Keep::NotWanted));
+    };
+    let look = async || {
+        let on = app.db.turned_on_at(id)?;
+        let Some(since) = on else {
+            return Ok((0, Some(Keep::NotOurs)));
+        };
+        let Ok(sample) = machine.host_sample().await else {
+            return Ok((since, Some(Keep::Away)));
+        };
+        let logins = logins(app, &machine, since).await?;
+        let stopped = app.db.job_stopped(id, since)?;
+        let keep = keep(on, stopped, sample.host.booted_at, logins, quiet()?, wait);
+        anyhow::Ok((since, keep))
+    };
+    if let (_, Some(keep)) = look().await? {
+        return Ok(Some(keep));
+    }
+    let _one = app.power.busy.lock().await;
+    let presence = machine.presence().await;
+    let phase = app.registry.phase(id);
+    // Stricter than the UI: without its agent, nobody knows what it does.
+    if presence != Presence::Online {
+        return Ok(Some(Keep::Away));
+    }
+    if refusal(Action::Off, presence, phase, now()).is_some() {
+        return Ok(Some(Keep::NotWanted));
+    }
+    // Again, and last: everything can have changed while another action ran.
+    let (on, keep) = look().await?;
+    if keep.is_some() {
+        return Ok(keep);
+    }
+    let Some(control) = app.db.power_control(id)? else {
+        return Ok(Some(Keep::NotWanted));
+    };
+    if !app.db.job_machine(id)?.turn_off {
+        return Ok(Some(Keep::NotWanted));
+    }
+
+    let at = now();
+    app.registry.set_phase(id, Some((Phase::Stopping, at)));
+    match app.db.begin_job_stop(id, on, at) {
+        Ok(true) => {}
+        other => {
+            app.registry.set_phase(id, phase);
+            return other.map(|_| Some(Keep::NotWanted));
+        }
+    }
+    match control.run(&app.power.http, Action::Off).await {
+        Ok(()) => tracing::info!("power: turned off {id} after its jobs"),
+        // It counts as a press.
+        Err(NotDone::Unknown(e)) => {
+            tracing::warn!("power: turning off {id} after its jobs: {e:#}");
+        }
+        Err(NotDone::Nothing(e)) => {
+            app.registry.set_phase(id, phase);
+            app.db.undo_job_stop(id, phase)?;
+            return Ok(Some(Keep::Failed(e)));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use http_body_util::BodyExt;
@@ -612,6 +789,47 @@ mod tests {
         ] {
             let what = format!("{presence:?} {phase:?} {away:?} {start:?}");
             assert_eq!(says(presence, phase, away, start), want, "{what}");
+        }
+    }
+
+    /// Everything has to be right at once.
+    #[test]
+    fn what_keeps_a_machine_on() {
+        use Logins::*;
+        const ON: i64 = 10_000;
+        let wait = Duration::from_secs(600);
+        let (long, short) = (wait, wait - Duration::from_secs(1));
+        let on = Some(ON);
+        let booted = |after: i64| Some(ON + after);
+        for (on, stopped, booted, logins, quiet, want) in [
+            (on, false, booted(20), Nobody, long, "press"),
+            (on, false, booted(20), NotWatched, long, "press"),
+            (on, false, booted(20), Nobody, short, "Wait(1s)"),
+            (on, false, booted(20), Nobody, Duration::ZERO, "Wait(600s)"),
+            // The start has to be the one that the job made.
+            (on, false, booted(0), Nobody, long, "press"),
+            (on, false, booted(LIMIT), Nobody, long, "press"),
+            (on, false, booted(LIMIT + 1), Nobody, long, "NotOurs"),
+            (on, false, booted(-1), Nobody, long, "NotOurs"),
+            (on, false, None, Nobody, long, "StartUnknown"),
+            (None, false, booted(20), Nobody, long, "NotOurs"),
+            (None, true, None, Somebody, long, "NotOurs"),
+            // Somebody uses it, or may.
+            (on, false, booted(20), Somebody, long, "Login"),
+            (on, false, booted(20), Unknown, long, "LoginsUnknown"),
+            // That is said at once, not after the 10 minutes.
+            (on, false, booted(20), Somebody, short, "Login"),
+            // It had its press.
+            (on, true, booted(20), Nobody, long, "DidNotStop"),
+            (on, true, booted(20), Somebody, short, "DidNotStop"),
+            (on, true, booted(LIMIT + 1), Nobody, long, "NotOurs"),
+        ] {
+            let got = keep(on, stopped, booted, logins, quiet, wait);
+            let got = got.map_or("press".into(), |k| format!("{k:?}"));
+            assert_eq!(
+                got, want,
+                "{on:?} {stopped} {booted:?} {logins:?} {quiet:?}"
+            );
         }
     }
 

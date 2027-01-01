@@ -9,7 +9,7 @@ use driftwatch_proto::{Reason, State};
 use super::{Live, Outcome, decide};
 use crate::control::App;
 use crate::control::db::now;
-use crate::control::power::{self, LIMIT, Wait};
+use crate::control::power::{self, LIMIT, Phase, Wait};
 
 /// Why the jobs of a machine wait.
 #[derive(Default)]
@@ -28,6 +28,21 @@ impl Why {
         }
     }
 }
+
+/// While it shuts down, its agent may still answer. A job that starts then would be lost.
+pub(super) fn shutting_down(app: &App, machine: &str) -> Result<Option<Why>> {
+    if !matches!(app.registry.phase(machine), Some((Phase::Stopping, _))) {
+        return Ok(None);
+    }
+    let on_again = app.db.job_machine(machine)?.turn_on;
+    Ok(Some(Why::new(if on_again {
+        STOPPING
+    } else {
+        "the machine is shutting down"
+    })))
+}
+
+const STOPPING: &str = "the machine is shutting down, and is turned on after that";
 
 const ALREADY_ON: &str =
     "it was turned on for this job once already, and that is the most a job may do";
@@ -85,7 +100,7 @@ pub(super) async fn try_it(
         Wait::AgentAway => Why::new(
             "the machine answers on the network, but its agent doesn't. It is on or still starting, so it isn't turned on",
         ),
-        Wait::Stopping => Why::new("the machine is shutting down, and is turned on after that"),
+        Wait::Stopping => Why::new(STOPPING),
         Wait::DidNotStart => Why::new(
             "the machine didn't start the last time. It isn't turned on again until it was online, or somebody does it in the web UI",
         ),

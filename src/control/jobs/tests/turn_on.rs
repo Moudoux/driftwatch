@@ -5,7 +5,7 @@ use super::*;
 use crate::control::power::fake_button::{FakeButton, PASSWORD};
 use crate::control::power::{self, Action, LIMIT, Phase};
 
-const OFF: Option<(Phase, i64)> = Some((Phase::Off, 1000));
+pub(super) const OFF: Option<(Phase, i64)> = Some((Phase::Off, 1000));
 const AWAY: Duration = Duration::from_secs(600);
 
 /// A machine with a power button that jobs may press. It is off, and nobody knows why.
@@ -24,7 +24,7 @@ async fn with_times(times: Times) -> (Rig, FakeButton) {
 }
 
 impl Rig {
-    async fn set_up_power(&self, button: &FakeButton, password: &str) {
+    pub(super) async fn set_up_power(&self, button: &FakeButton, password: &str) {
         let control = json!({"kind": "powerButton", "address": button.address, "username": "power", "password": password});
         let control = serde_json::from_value(control).unwrap();
         self.app().db.set_power_control(MACHINE, &control).unwrap();
@@ -32,7 +32,7 @@ impl Rig {
             .await;
     }
 
-    async fn move_machine(&self, address: &str) {
+    pub(super) async fn move_machine(&self, address: &str) {
         let mut row = self.app().db.agent(MACHINE).unwrap().unwrap();
         row.address = address.into();
         self.app()
@@ -45,43 +45,43 @@ impl Rig {
     }
 
     /// Nothing answers any more, not even with a refusal. The kernel says so at once for this address.
-    async fn machine_goes_off(&mut self) {
+    pub(super) async fn machine_goes_off(&mut self) {
         self.kill_agent().await;
         self.move_machine("255.255.255.255").await;
     }
 
-    async fn machine_comes_on(&mut self) {
+    pub(super) async fn machine_comes_on(&mut self) {
         self.start_agent().await;
         self.move_machine(&self.agent_at.ip().to_string()).await;
     }
 
     /// It is on, but only its network answers.
-    async fn only_its_agent_is_away(&self) {
+    pub(super) async fn only_its_agent_is_away(&self) {
         self.move_machine(&self.agent_at.ip().to_string()).await;
     }
 
-    async fn phase(&self, phase: Option<(Phase, i64)>) {
+    pub(super) async fn phase(&self, phase: Option<(Phase, i64)>) {
         self.there(async move |app| app.registry.set_phase(MACHINE, phase))
             .await;
         self.wake();
     }
 
-    fn away(&self, time: Duration) {
+    pub(super) fn away(&self, time: Duration) {
         self.app().registry.set_away(MACHINE, time);
         self.wake();
     }
 
     /// The last press is so long ago.
-    fn pressed_ago(&self, seconds: i64) {
+    pub(super) fn pressed_ago(&self, seconds: i64) {
         self.app().db.age_job_start(MACHINE, seconds);
         self.wake();
     }
 
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         self.app().jobs.wake(MACHINE);
     }
 
-    async fn says(&self, job: &str, what: &str) {
+    pub(super) async fn says(&self, job: &str, what: &str) {
         let mut last = Value::Null;
         let start = Instant::now();
         while !last["detail"].as_str().is_some_and(|d| d.contains(what)) {
@@ -91,7 +91,7 @@ impl Rig {
         }
     }
 
-    async fn act(&self, action: Action) -> u16 {
+    pub(super) async fn act(&self, action: Action) -> u16 {
         self.there(async move |app| {
             let body: power::ActionBody = serde_json::from_value(json!({ "action": match action {
                 Action::On => "on", Action::Off => "off", Action::ForceOff => "forceOff",
@@ -103,24 +103,24 @@ impl Rig {
         .await
     }
 
-    fn start_is_stored(&self) -> bool {
+    pub(super) fn start_is_stored(&self) -> bool {
         self.app().db.job_start(MACHINE).unwrap().is_some()
     }
 }
 
 /// Long enough for some more looks at the machine.
-async fn a_while() {
+pub(super) async fn a_while() {
     sleep(Duration::from_millis(600)).await;
 }
 
-async fn pressed(button: &FakeButton, times: usize) {
+pub(super) async fn pressed(button: &FakeButton, times: usize) {
     let what = format!("not pressed {times} times");
     eventually(&what, async || button.presses().len() >= times).await;
     a_while().await;
     assert_eq!(button.presses(), vec!["/press"; times]);
 }
 
-async fn runs_and_ends(rig: &Rig, job: Job) -> Vec<Event> {
+pub(super) async fn runs_and_ends(rig: &Rig, job: Job) -> Vec<Event> {
     let id = job.id().to_string();
     rig.until(&id, State::Running).await;
     rig.docker.end(&container(&id), 0);
@@ -152,7 +152,12 @@ async fn a_machine_that_was_turned_off_from_here() {
         rig.app().registry.phase(MACHINE).unwrap().0,
         Phase::Starting
     );
-    let on = rig.app().db.turned_on_at(MACHINE).expect("not stored");
+    let on = rig
+        .app()
+        .db
+        .turned_on_at(MACHINE)
+        .unwrap()
+        .expect("not stored");
     assert!((now() - on).abs() < 20);
 
     rig.machine_comes_on().await;
@@ -161,7 +166,7 @@ async fn a_machine_that_was_turned_off_from_here() {
     runs_and_ends(&rig, second).await;
     assert!(!rig.start_is_stored());
     // For turning it off again.
-    assert_eq!(rig.app().db.turned_on_at(MACHINE), Some(on));
+    assert_eq!(rig.app().db.turned_on_at(MACHINE).unwrap(), Some(on));
     assert_eq!(button.presses().len(), 1);
 }
 
@@ -314,10 +319,10 @@ async fn somebody_presses_in_the_ui_after_a_failed_start() {
     let second = rig.submit().await;
     rig.says(second.id(), "didn't start the last time").await;
     rig.phase(None).await;
-    assert!(rig.app().db.turned_on_at(MACHINE).is_some());
+    assert!(rig.app().db.turned_on_at(MACHINE).unwrap().is_some());
     assert_eq!(rig.act(Action::On).await, 200);
     // The machine is theirs now, and nothing presses meanwhile.
-    assert_eq!(rig.app().db.turned_on_at(MACHINE), None);
+    assert_eq!(rig.app().db.turned_on_at(MACHINE).unwrap(), None);
     assert!(!rig.start_is_stored());
     rig.away(AWAY * 2);
     rig.says(second.id(), "turned on in the web UI").await;
@@ -336,7 +341,7 @@ async fn somebody_cuts_the_power_while_it_starts() {
     let id = job.id().to_string();
     pressed(&button, 1).await;
     assert_eq!(rig.act(Action::ForceOff).await, 200);
-    assert_eq!(rig.app().db.turned_on_at(MACHINE), None);
+    assert_eq!(rig.app().db.turned_on_at(MACHINE).unwrap(), None);
     // This job has had its press.
     rig.phase(OFF).await;
     rig.says(&id, "once already").await;
@@ -383,7 +388,7 @@ async fn a_press_without_an_answer() {
         rig.app().registry.phase(MACHINE).unwrap().0,
         Phase::Starting
     );
-    assert!(rig.app().db.turned_on_at(MACHINE).is_some());
+    assert!(rig.app().db.turned_on_at(MACHINE).unwrap().is_some());
     rig.away(AWAY * 2);
     pressed(&button, 1).await;
     // Also not by a second job, whatever the phase says.
@@ -448,13 +453,13 @@ async fn a_restart_while_the_machine_starts() {
     let job = rig.submit().await;
     let id = job.id().to_string();
     pressed(&button, 1).await;
-    let on = rig.app().db.turned_on_at(MACHINE);
+    let on = rig.app().db.turned_on_at(MACHINE).unwrap();
     rig.restart_control().await;
     rig.poll().await;
     rig.away(AWAY * 2);
     rig.says(&id, "turned on for a job").await;
     assert_eq!(rig.one(&id).await["state"], "startingMachine");
-    assert_eq!(rig.app().db.turned_on_at(MACHINE), on);
+    assert_eq!(rig.app().db.turned_on_at(MACHINE).unwrap(), on);
     // Away until it is too late: it fails all the same.
     rig.kill_control().await;
     rig.control.it.app.app.db.age_job_start(MACHINE, LIMIT);
@@ -476,7 +481,7 @@ async fn cancelled_while_the_machine_starts() {
     let second = rig.submit().await;
     rig.says(second.id(), "turned on for a job").await;
     pressed(&button, 1).await;
-    assert!(rig.app().db.turned_on_at(MACHINE).is_some());
+    assert!(rig.app().db.turned_on_at(MACHINE).unwrap().is_some());
     rig.machine_comes_on().await;
     runs_and_ends(&rig, second).await;
 }
@@ -499,7 +504,7 @@ async fn a_submitter_that_leaves_while_the_machine_starts() {
     rig.machine_comes_on().await;
     eventually("it isn't seen", async || !rig.start_is_stored()).await;
     assert!(rig.is_clean() && button.presses().len() == 1);
-    assert!(rig.app().db.turned_on_at(MACHINE).is_some());
+    assert!(rig.app().db.turned_on_at(MACHINE).unwrap().is_some());
 }
 
 /// Nobody would be there for it.

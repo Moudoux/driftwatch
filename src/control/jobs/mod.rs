@@ -7,6 +7,7 @@
 //! - `run.rs`: one task for each machine. Only it changes something on the machine's agent, so requests can't overtake
 //!   each other.
 //! - `turn_on.rs`: turning a machine on for a job that waits for it. The rules are in `power`.
+//! - `turn_off.rs`: turning it off again, and what the web UI says about that.
 //! - `logs.rs`: the end of each job's log, stored before its container is removed.
 //! - `web.rs`: the list of jobs, their logs, and cancelling one, for the web UI.
 //! - `limits.rs`: how much a job may use, for each machine and each key.
@@ -25,6 +26,7 @@ pub mod settings;
 pub mod streams;
 #[cfg(test)]
 mod tests;
+pub mod turn_off;
 mod turn_on;
 pub mod web;
 
@@ -72,6 +74,8 @@ pub struct Times {
     pub answer: Duration,
     /// For the log of a job that should be gone at once.
     pub last_look: Duration,
+    /// How long a machine stays on without a job before it is turned off.
+    pub turn_off: Duration,
     /// Between two looks for jobs and logs that are too old.
     pub cleanup: Duration,
     /// Before a wrong key is answered.
@@ -90,6 +94,7 @@ impl Default for Times {
             ping_limit: Duration::from_secs(PING_LIMIT),
             answer: Duration::from_secs(30),
             last_look: Duration::from_secs(3),
+            turn_off: Duration::from_secs(600),
             cleanup: Duration::from_secs(86_400),
             wrong_key: Duration::from_secs(1),
         }
@@ -104,6 +109,9 @@ pub struct MachineSettings {
     /// Jobs that wait may turn it on, if it has power control.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_on: bool,
+    /// And it is turned off again after the last one, if nobody uses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub turn_off: bool,
     /// For each job.
     #[serde(default, skip_serializing_if = "limits::Limits::is_empty")]
     pub limits: limits::Limits,
@@ -284,6 +292,8 @@ pub struct Jobs {
     submitting: Mutex<()>,
     /// The machines with a task, and what wakes it.
     workers: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Machines without a job that may be turned off.
+    quiet: turn_off::Quiet,
     /// Requests that Driftwatch makes to itself, see `lan.rs`.
     expected: Mutex<HashSet<String>>,
     /// More CAs that may have signed the certificate of the public URL (`DRIFTWATCH_OIDC_CA_FILE`).
@@ -297,6 +307,7 @@ impl Jobs {
             live: Mutex::default(),
             submitting: Mutex::default(),
             workers: Mutex::default(),
+            quiet: turn_off::Quiet::default(),
             expected: Mutex::default(),
             web_ca,
             times: Times::default(),
@@ -314,7 +325,7 @@ impl Jobs {
     }
 
     /// Something changed for a machine's task.
-    fn wake(&self, machine: &str) {
+    pub fn wake(&self, machine: &str) {
         if let Some(w) = self.workers.lock().unwrap().get(machine) {
             w.notify_one();
         }

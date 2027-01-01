@@ -21,6 +21,7 @@ use hyper::{Method, StatusCode};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
+use super::turn_off;
 use super::turn_on::{self, Why};
 use super::{Answer, Ask, Live, OnWorker, Outcome, decide, end, lan, limits, logs, mounts, until};
 use crate::control::App;
@@ -82,16 +83,20 @@ async fn task(app: App, machine: String, wake: Arc<Notify>) {
             return;
         }
         let turn = link.turn().await;
+        let mut idle = app.jobs.times.idle;
         let why = match turn {
             Ok(Turn::More) => continue,
-            Ok(Turn::Idle) => None,
+            Ok(Turn::Idle(until)) => {
+                idle = app.jobs.times.idle.min(until.unwrap_or(Duration::MAX));
+                None
+            }
             Ok(Turn::Waits(why)) => Some(why),
             Err(e) => Some(Why::new(format!("{e:#}"))),
         };
         let pause = match why {
             None => {
                 said.clear();
-                app.jobs.times.idle
+                idle
             }
             Some(why) => {
                 // Also a job that came after the machine said so first.
@@ -126,7 +131,8 @@ struct Link {
 enum Turn {
     /// There may be more to do at once.
     More,
-    Idle,
+    /// Until something happens, or this time is over.
+    Idle(Option<Duration>),
     Waits(Why),
 }
 
@@ -188,8 +194,11 @@ impl Link {
 
     async fn turn(&mut self) -> Result<Turn> {
         let rows = self.rows()?;
-        if rows.is_empty() && !self.app.db.job_machine(&self.machine)?.accepts {
-            return Ok(Turn::Idle);
+        let accepts = self.app.db.job_machine(&self.machine)?.accepts;
+        if !rows.is_empty() {
+            self.app.jobs.quiet.forget(&self.machine);
+        } else if !accepts && !turn_off::may(&self.app, &self.machine)? {
+            return Ok(Turn::Idle(None));
         }
         // First what is there already, so that only one job runs at a time.
         if let Some(row) = rows.iter().find(|r| r.state != State::Queued) {
@@ -207,8 +216,22 @@ impl Link {
             .iter()
             .filter_map(|r| Some((self.app.jobs.get(&r.id)?, r.pressed)))
             .collect();
+        if !waiting.is_empty()
+            && let Some(why) = turn_on::shutting_down(&self.app, &self.machine)?
+        {
+            return Ok(Turn::Waits(why));
+        }
         let worker = match self.hello(None).await {
             Ok(worker) => worker,
+            Err(e) if rows.is_empty() => {
+                // It may be there all the same, and only can't run jobs.
+                let online = self.app.registry.status(&self.machine).await.online;
+                let until = turn_off::look(&self.app, &self.machine, online).await?;
+                return Ok(match accepts {
+                    true => Turn::Waits(Why::new(format!("{e:#}"))),
+                    false => Turn::Idle(until),
+                });
+            }
             Err(e) => {
                 let e = format!("{e:#}");
                 let why = turn_on::try_it(&self.app, &self.machine, &waiting, &e).await?;
@@ -216,10 +239,14 @@ impl Link {
             }
         };
         self.app.db.end_job_start(&self.machine)?;
+        if rows.is_empty() {
+            let until = turn_off::look(&self.app, &self.machine, true).await?;
+            return Ok(Turn::Idle(until));
+        }
         let mut waiting = waiting.into_iter().map(|(live, _)| live);
         let next = waiting.find(|j| j.is_attached() && j.outcome().is_none());
         let Some(live) = next else {
-            return Ok(Turn::Idle);
+            return Ok(Turn::Idle(None));
         };
         if !worker.ready {
             let why = worker.problem.unwrap_or_else(|| "no reason given".into());

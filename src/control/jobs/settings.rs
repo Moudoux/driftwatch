@@ -43,6 +43,7 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
     let MachineSettings {
         accepts,
         turn_on,
+        turn_off,
         limits,
     } = app.db.job_machine(&id)?;
     Ok(Json(json!({
@@ -50,6 +51,9 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
         // Only means something with power control.
         "power": app.registry.power(&id).is_some(),
         "turnOn": turn_on,
+        "turnOff": turn_off,
+        // Otherwise a login doesn't keep it on.
+        "hostData": app.db.expects_host(&id)?,
         "limits": limits,
         "worker": worker,
         "problem": problem,
@@ -62,6 +66,7 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
 pub struct SaveBody {
     pub accepts: Option<bool>,
     pub turn_on: Option<bool>,
+    pub turn_off: Option<bool>,
     /// All of them: one that isn't there is no limit.
     pub limits: Option<Limits>,
 }
@@ -83,12 +88,13 @@ pub async fn save(
         settings.limits = limits;
     }
     settings.accepts = b.accepts.unwrap_or(settings.accepts);
-    if b.turn_on == Some(true) && app.registry.power(&id).is_none() {
+    if (b.turn_on == Some(true) || b.turn_off == Some(true)) && app.registry.power(&id).is_none() {
         return Err(ApiError::bad_request(
             "set up power control for this machine first",
         ));
     }
     settings.turn_on = b.turn_on.unwrap_or(settings.turn_on);
+    settings.turn_off = b.turn_off.unwrap_or(settings.turn_off);
     app.db.set_job_machine(&id, &settings)?;
     run::ensure(&app, &id);
     if let Some(accepts) = b.accepts {
@@ -103,16 +109,21 @@ pub async fn save(
         let may = if turn_on { "may" } else { "may not" };
         tracing::info!("jobs {may} turn on '{id}'");
     }
+    if let Some(turn_off) = b.turn_off {
+        let is = if turn_off { "is" } else { "isn't" };
+        tracing::info!("'{id}' {is} turned off after jobs that turned it on");
+    }
     if b.limits.is_some() {
         tracing::info!("changed the limits for jobs on '{id}'");
     }
     let MachineSettings {
         accepts,
         turn_on,
+        turn_off,
         limits,
     } = settings;
     Ok(Json(
-        json!({ "accepts": accepts, "turnOn": turn_on, "limits": limits }),
+        json!({ "accepts": accepts, "turnOn": turn_on, "turnOff": turn_off, "limits": limits }),
     ))
 }
 

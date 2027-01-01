@@ -5,6 +5,7 @@ import { href, navigate } from "../lib/router";
 import type { ContainerInfo, ContainerSize, ContainerStats, Machine } from "../lib/types";
 import { HostState } from "./HostState";
 import { expectedAway, PowerActions, powerText } from "./Power";
+import { TurnOff } from "./TurnOff";
 import { Card, cx, EmptyState, ErrorNote, Note, PageHeader, StatusDot } from "./ui";
 import { hardware, HostUsage, NetRates, NetTotals, software } from "./Usage";
 import { UsageHistory } from "./UsageHistory";
@@ -101,6 +102,7 @@ export function MachinePage({ m }: { m: Machine }) {
       />
       <div className="space-y-5 px-5 pb-16 pt-6 sm:px-8">
         {expectedAway(m) && <Note>{powerText(m.power)}</Note>}
+        {m.online && m.power && !m.power.phase && <TurnOff machine={m.id} name={() => m.name} />}
         {!m.online && !expectedAway(m) && (
           <Note tone="bad">
             <div className="font-medium">

@@ -3,6 +3,7 @@ import { api } from "../../lib/api";
 import { bytes } from "../../lib/format";
 import type { AgentRow, MachineJobs } from "../../lib/types";
 import { Button, Card, ErrorNote, Footnote, Loading, Modal, ModalActions, Note, SettingRow, toast } from "../ui";
+import { TurnOff } from "../TurnOff";
 import { LimitFields, useLimits } from "./Limits";
 
 const sentence = (s: string) => `${s.charAt(0).toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? "" : "."}`;
@@ -91,7 +92,24 @@ export function JobsDialog({ agent, onClose, onSaved }: { agent: AgentRow; onClo
                 }
               />
             )}
+            {jobs.power && (
+              <SettingRow
+                title="Turn off afterwards"
+                description={`Shuts the machine down 10 minutes after the last job, but only if a job turned it on. It stays on if somebody has logged in or used its power button here since.${
+                  jobs.hostData ? "" : " This machine sends no host data, so Driftwatch can't see logins."
+                }`}
+                checked={jobs.turnOff}
+                disabled={busy}
+                onChange={(turnOff) =>
+                  void save(
+                    { turnOff },
+                    turnOff ? `${agent.name} is turned off after its jobs` : `${agent.name} stays on after its jobs`,
+                  )
+                }
+              />
+            )}
           </Card>
+          {jobs.power && jobs.turnOff && <TurnOff all machine={agent.id} name={() => agent.name} />}
           <LimitFields
             of={limits}
             hint="A job that asks for more is refused. One that doesn't ask gets all CPUs, 80% of the memory and 24 hours, or the limit if that is lower."

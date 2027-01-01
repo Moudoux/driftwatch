@@ -464,10 +464,25 @@ person can judge that before pressing. The queue can't, so it is stricter than t
 - A machine that is on but unreachable for over 10 minutes would still be shut down by the press. Only a control that can
   read the power state rules that out. None can yet, so this risk is accepted for now. Once one can, its answer replaces
   the 10 minutes.
-- **Later:** it turns the machine off only if **a job turned it on**, no job is running or waiting, 10 minutes have passed, and nobody
-  has logged in since (host data, if there is any). Whoever presses a power button in the UI takes over: the queue then
-  leaves the machine alone. Who turned it on is stored, so a deploy doesn't forget it.
 - Without power control, a job for a machine that is off waits for it until `start_within`.
+
+**Turning it off again** has a switch of its own ("Turn off afterwards"), also off at first and only with power control. All of this has to be true:
+
+- **A job turned it on**: the time of that press is stored, and the machine started within 10 minutes after it. Otherwise somebody else did, and
+  it stays on. The job doesn't have to have run: the machine is still Driftwatch's to turn off if it was cancelled, lost or out of time.
+- **No job waits or runs there**, also none whose submitter is away, and nothing of one is left on it.
+- **10 minutes have passed** since the last job ended and the machine was there. After a restart of Driftwatch, or when the switch is turned on, they
+  start over.
+- **Nobody has logged in since**, known or not. That comes from the host data (docs/HOST-ALERTS.md), which is read again right before the press. If a
+  machine should have host data and it can't be read, or its collector has stopped, the machine stays on. Without any host data, nobody can
+  know, and the switch says so. A collector writes every few seconds, so a login in the last moments before the press can be missed.
+- **Nobody has used the power button in the UI since.** Whoever does takes over, and the queue then leaves the machine alone.
+
+The press is stored before it is made, in the same step that checks that no job has come. It happens **once for each time that a job turned the
+machine on**: if the machine is still on afterwards, it stays on, since a second press could turn it on again. Only if surely nothing was pressed is it
+tried again. It needs the agent's answer right before it, and shares the lock and the refusals with the UI.
+
+A job that comes while the machine shuts down waits, even if the agent still answers, and turns the machine on again after that.
 
 ## The library
 
@@ -539,8 +554,9 @@ before it says that, also with `-q`.
 New tables (the schema only grows):
 
 - `job_keys`: like `mcp_keys`.
-- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, whether jobs turn it on, later power off afterwards, and when a job turned it on.
+- `job_machines`: machine, accepts jobs, limits, later `lan` or `tailscale`, whether jobs turn it on and it is turned off afterwards, and when a job turned it on.
 - `job_starts`: machines that were turned on for a job and not seen online since.
+- `job_stops`: machines that were turned off after their jobs, and after which start.
 - `jobs`: id (random), key, machine, image and its digest, state, reason, times, exit code, mounts (paths in the
   container only), agent port, export path, what it asked for and what it got of CPUs, memory and run time, and the hashes of the resume and agent tokens. Kept 30 days.
 - `job_logs`: the end of each job's log, at most 1 MiB, kept 30 days and at most 100 MiB in total. Over that the oldest logs go first, and
@@ -558,8 +574,10 @@ removed.
 
 ## Web UI
 
-- **Settings → Agents → a machine → Jobs**: accept jobs, turn on for jobs (only with power control), limits, and why the machine can't run any. Later: LAN or Tailscale, turn off
-  afterwards, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
+- **Settings → Agents → a machine → Jobs**: accept jobs, turn on for jobs and turn off afterwards (both only with power control), limits, and why the machine can't run any. Later: LAN or
+  Tailscale, and **Test**, which runs a small mount and shows the speed and whether the connection is direct.
+- **When a machine is turned off, or why it stays on** is on the Jobs page, on the machine's own page and beside the switch. That no job turned it on is said only
+  beside the switch.
 - **Settings → Job keys**: the keys with their limits, and Driftwatch's address on the LAN. A new key is shown once, with `dw login` beside it and never a
   command that has the key in it. The question before a key is revoked says how many jobs that ends. Changing the address doesn't change keys
   that exist: they try the old one, then the public URL.
@@ -634,7 +652,7 @@ instructions this is the limit: 25 MB/s for writes and 21 for reads with nginx's
    `dw run`, agent with its ports, keeper, `docker-jobs`, keys and the switch in the web UI, job containers left out of other
    features.
 2. **Everyday use**: queue, turning on, then turning off, limits, the Jobs page with stored logs, the **Test** button,
-   `user = image`. **Stored logs, the Jobs page, limits and turning on are done.**
+   `user = image`. **Stored logs, the Jobs page, limits, turning on and turning off are done.**
 3. **Later**: Tailscale, `Files` for memory and encrypted data, logins for private registries.
 
 ## Prototype results
@@ -912,6 +930,22 @@ while it runs shuts it down (`power.sh`). All **[measured]**.
 The other rules are tested with a fake button, which counts presses: a restart at each point, a press without an answer, a start that fails, two jobs
 for one machine, and a job that is cancelled, lost or out of time while the machine starts.
 
+### Turning machines off (phase 2, 2027-01-01)
+
+The same two virtual machines and the stand-in button (`power.sh after`, `ui.mjs`). All **[measured]**.
+
+| Claim | Result |
+|---|---|
+| A job turns the machine on and ends well. Driftwatch restarts a minute later | It says at once again when the machine is turned off, and presses once, 601 s after the restart |
+| Another job is submitted while the machine shuts down | It waits, and says so. The machine is turned on again 56 s after the press, and the job ends well. Four presses in all |
+| The switch in the dialog, and what the Jobs page, the machine's page and the dialog say, in Chrome | The time, the same everywhere. Nothing while a job runs |
+| Somebody shuts the machine down in the web UI during the 10 minutes | It isn't Driftwatch's to turn off any more |
+| Turning on as before (`off`, `agent`, `away`) | No change: 2, 0 and 1 presses |
+
+The other rules are tested with the fake button, which counts presses: a login that is stored already or only in the host data, host data that can't be read, a
+collector that has stopped, a machine that somebody else started, a job that never ran, a press in the UI before and at the same time, a press without an
+answer, a button that refuses the login, and a restart at each point.
+
 ### Recommendation
 
 **Go on to phase 1, with these changes to the design**, which are made above. Apart from the read-only files, every
@@ -988,11 +1022,12 @@ Signed in, as for all of the web UI's API:
 | `GET /api/jobs/keys` | `keys` (each with `id`, `name`, `hint`, `permissions`, `createdAt`, `expiresAt`, `lastUsedAt`, `expired`, `jobs`), `maxKeys`, `maxDays`, `defaultOpen`, `maxOpen`. `hint` is how the key starts: all keys end alike, with the addresses. `jobs` is how many of its jobs wait or run |
 | `POST /api/jobs/keys` | `name`, `expiresAt` (Unix seconds), `permissions` (`machines`: a list, or `null` for all; `limits` and `maxOpen`, left out if there are none and if it is 20). Answers `id`, `token` (only now), `lan`, and `lanProblem` if the key has no LAN address |
 | `PATCH`, `DELETE /api/jobs/keys/{id}` | `name` and `permissions`; revokes the key |
-| `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
-| `PUT /api/machines/{id}/jobs` | `accepts`, `turnOn` (400 without power control), `limits`: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
+| `GET /api/machines/{id}/jobs` | `accepts`, `power` (it has power control), `turnOn`, `turnOff`, `hostData` (it says who logs in), `limits` (`cpus`, `memoryMb`, `timeout` in seconds, each only if there is one), `worker` (`arch`, `cpus`, `memoryMb`), `problem` (why it can't run jobs) |
+| `PUT /api/machines/{id}/jobs` | `accepts`, `turnOn` and `turnOff` (400 without power control), `limits`: what is left out stays. `limits` replaces all three. `GET /api/agents` has `accepts` too, as `acceptsJobs` |
 | `GET /api/jobs/lan` | `set` (by hand), `address` (what is used), `problem`. It checks now |
 | `PUT /api/jobs/lan` | `address`, or `null` to look for it in Docker's list. 409 if Driftwatch doesn't reach itself there |
 | `GET /api/jobs` | `open`: all that wait or run, oldest first. `ended`: a page of those that ended in the last 30 days, newest first. `next`: for `?before=` of the next page, whose `open` is `null`. `?limit=` is 50, at most 200 |
+| `GET /api/jobs/turn-off` | The machines without a job that have the switch for it: `machine`, `at` (Unix seconds: it is turned off then) or `staysOn` (why not), and `ours` (a job turned it on) |
 | `GET /api/jobs/{id}` | One job, as it is in the list |
 | `GET /api/jobs/{id}/log` | Server-sent events as from `GET /api/logs`, with the job's id as `c`. See below |
 | `POST /api/jobs/{id}/cancel` | Answers at once. 409 if the job has ended already, or is about to for another reason |
@@ -1031,8 +1066,9 @@ On its Unix socket, for the agent only:
 |---|---|
 | `timeout` | 24 hours, or the limit if that is lower |
 | `startWithin` | 1 hour |
-| Turn on for jobs | Off |
+| Turn on for jobs, turn off afterwards | Off |
 | A machine that is away before a job turns it on, and that starts | 10 minutes each |
+| A machine without a job before it is turned off | 10 minutes |
 | CPU, memory | All cores and 80% of the machine's memory, or the limit if that is lower |
 | Pids | 4,096 |
 | Jobs at once on a machine | 1, the oldest first |

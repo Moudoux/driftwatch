@@ -4,6 +4,7 @@
 
 mod history;
 mod limits;
+mod turn_off;
 mod turn_on;
 
 use std::net::SocketAddr;
@@ -175,6 +176,10 @@ struct Rig {
     switchboard: Option<String>,
     key: String,
     folder: Folder,
+    /// Where the worker's collector writes, if it has one. From the agent's next start on, as the next one.
+    host_state: Option<PathBuf>,
+    /// The agent has the routes of jobs.
+    runs_jobs: bool,
 }
 
 struct Folder(PathBuf);
@@ -278,6 +283,8 @@ impl Rig {
             switchboard,
             key: String::new(),
             folder: Folder::new(),
+            host_state: None,
+            runs_jobs: true,
         };
         rig.start_agent().await;
         rig.accept(true).await;
@@ -361,12 +368,17 @@ impl Rig {
         let (ca, issued) = &self.agent_tls;
         let tls = pki::server_config(ca, &issued.cert_pem, &issued.key_pem).unwrap();
         let (docker, at) = (self.docker.clone(), self.agent_at);
+        let (host_state, runs_jobs) = (self.host_state.clone(), self.runs_jobs);
         let agent = Process::start(async move {
             let (jobs, ports) = crate::jobs::agent::tests::routes(&docker).await;
             let socket = format!("unix://{}", docker.socket().display());
-            let logs = crate::agent::routes(crate::docker::Docker::new(&socket), None);
+            let logs = crate::agent::routes(crate::docker::Docker::new(&socket), host_state);
             let listener = TcpListener::bind(at).await.unwrap();
-            tokio::spawn(crate::agent::serve(listener, tls, logs.merge(jobs)));
+            tokio::spawn(crate::agent::serve(
+                listener,
+                tls,
+                if runs_jobs { logs.merge(jobs) } else { logs },
+            ));
             Agent { ports }
         });
         self.agent = Some(agent.await);

@@ -249,6 +249,24 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether this machine has sent host data, and is expected to go on.
+    pub fn expects_host(&self, machine: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM host_position WHERE machine = ?1)",
+            [machine],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether anybody has logged in since, as far as it is stored yet.
+    pub fn login_since(&self, machine: &str, since: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM host_logins WHERE machine = ?1 AND last_at >= ?2)",
+            params![machine, since],
+            |r| r.get(0),
+        )?)
+    }
+
     /// No longer expects host data from this machine. Logins stay.
     pub fn forget_host(&self, machine: &str) -> Result<bool> {
         let mut c = self.conn();

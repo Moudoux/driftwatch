@@ -66,7 +66,7 @@ pub async fn show(State(app): State<App>, Path(id): Path<String>) -> ApiResult<i
             }
         },
     };
-    let expected = app.db.host_positions()?.iter().any(|(m, _, _)| *m == id);
+    let expected = app.db.expects_host(&id)?;
     let known = app.db.known_logins(Some(&id))?;
     Ok(Json(json!({
         "state": state,

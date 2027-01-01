@@ -28,6 +28,7 @@ import type {
   SsoInfo,
   SystemInfo,
   UsageHistory,
+  TurnOffPlan,
 } from "./types";
 
 export class ApiError extends Error {
@@ -156,11 +157,12 @@ export const api = {
   /** Asks the agent now. */
   machineJobs: (id: string) => get<MachineJobs>(`/machines/${encodeURIComponent(id)}/jobs`),
   /** Changes only what is given. */
-  setMachineJobs: (id: string, change: { accepts: boolean } | { turnOn: boolean } | { limits: JobLimits }) =>
-    put<{ accepts: boolean; turnOn: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
+  setMachineJobs: (id: string, change: { accepts: boolean } | { turnOn: boolean } | { turnOff: boolean } | { limits: JobLimits }) =>
+    put<{ accepts: boolean; turnOn: boolean; turnOff: boolean; limits: JobLimits }>(`/machines/${encodeURIComponent(id)}/jobs`, change),
   /** Checked now, which can take seconds. */
   jobLan: () => get<JobLan>("/jobs/lan"),
   jobs: (before?: string) => get<JobPage>(`/jobs${before ? `?before=${encodeURIComponent(before)}` : ""}`),
+  turnOff: () => get<TurnOffPlan[]>("/jobs/turn-off"),
   job: (id: string) => get<JobInfo>(`/jobs/${encodeURIComponent(id)}`),
   cancelJob: (id: string) => post<{ ok: true }>(`/jobs/${encodeURIComponent(id)}/cancel`),
   setJobLan: (address: string | null) => put<{ ok: true }>("/jobs/lan", { address }),

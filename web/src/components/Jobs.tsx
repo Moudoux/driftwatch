@@ -7,6 +7,7 @@ import { href } from "../lib/router";
 import type { JobInfo, Machine } from "../lib/types";
 import { Crumb, describeState, type LogPart, type LogSource, LogView } from "./LogViewer";
 import { useExpanded } from "./Sidebar";
+import { TurnOff } from "./TurnOff";
 import {
   Badge,
   Button,
@@ -196,6 +197,7 @@ export function Jobs({ machines }: { machines: Machine[] }) {
         ) : (
           <>
             <ErrorNote error={error} />
+            <TurnOff name={(id) => machineName(machines, id)} hide={(id) => !!machines.find((m) => m.id === id)?.power?.phase} />
             {data.open.length === 0 && data.ended.length === 0 ? (
               <Card>
                 <EmptyState icon={<Container className="size-5" />} title="No jobs yet">

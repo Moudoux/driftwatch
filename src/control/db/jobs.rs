@@ -449,10 +449,66 @@ impl Db {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn turned_on_at(&self, machine: &str) -> Option<i64> {
+    // ---- turning them off again ----
+
+    /// When a job turned it on, unless somebody has pressed in the UI since. It can be old: nothing clears it when the machine
+    /// goes off in another way.
+    pub fn turned_on_at(&self, machine: &str) -> Result<Option<i64>> {
         let sql = "SELECT turned_on_at FROM job_machines WHERE machine = ?1";
-        self.conn().query_row(sql, [machine], |r| r.get(0)).unwrap()
+        let at = self.conn().query_row(sql, [machine], |r| r.get(0));
+        Ok(at.optional()?.flatten())
+    }
+
+    /// Whether it was turned off after that start already, or may have been.
+    pub fn job_stopped(&self, machine: &str, turned_on_at: i64) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS (SELECT 1 FROM job_stops WHERE machine = ?1 AND turned_on_at = ?2)",
+            params![machine, turned_on_at],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// When the last job of a machine ended.
+    pub fn last_job_end(&self, machine: &str) -> Result<Option<i64>> {
+        let sql = "SELECT MAX(ended_at) FROM jobs WHERE machine = ?1";
+        Ok(self.conn().query_row(sql, [machine], |r| r.get(0))?)
+    }
+
+    /// Right before the machine is turned off after its jobs. `false` if it may not be: a job has come, somebody has pressed in
+    /// the UI, or it was done before.
+    pub fn begin_job_stop(&self, machine: &str, turned_on_at: i64, at: i64) -> Result<bool> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        let changed = tx.execute(
+            "INSERT OR REPLACE INTO job_stops (machine, turned_on_at, at)
+             SELECT machine, turned_on_at, ?3 FROM job_machines WHERE machine = ?1 AND turned_on_at = ?2
+                 AND NOT EXISTS (SELECT 1 FROM jobs WHERE machine = ?1 AND removed = 0)
+                 AND NOT EXISTS (SELECT 1 FROM job_stops WHERE machine = ?1 AND turned_on_at = ?2)",
+            params![machine, turned_on_at, at],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        store_phase(&tx, machine, Some((Phase::Stopping, at)))?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Surely nothing was pressed.
+    pub fn undo_job_stop(&self, machine: &str, phase: Option<(Phase, i64)>) -> Result<()> {
+        let mut c = self.conn();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM job_stops WHERE machine = ?1", [machine])?;
+        store_phase(&tx, machine, phase)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// As if a job had turned it on then.
+    #[cfg(test)]
+    pub fn set_turned_on_at(&self, machine: &str, at: i64) {
+        let sql = "UPDATE job_machines SET turned_on_at = ?2 WHERE machine = ?1";
+        assert_eq!(self.conn().execute(sql, params![machine, at]).unwrap(), 1);
     }
 
     /// As if the press had been so many seconds earlier.
@@ -822,6 +878,40 @@ mod tests {
             .unwrap();
         db.end_job(&job, State::Lost, true).unwrap();
         assert!(db.job(&job).unwrap().unwrap().spec.args.is_empty());
+    }
+
+    /// What is checked last, together with storing it.
+    #[tokio::test]
+    async fn a_machine_is_turned_off_once_for_each_start() {
+        let t = testing::app(None).await;
+        let db = &t.app.db;
+        assert_eq!(db.turned_on_at("nas").unwrap(), None);
+        assert!(!db.begin_job_stop("nas", 100, 900).unwrap());
+        db.set_job_machine("nas", &MachineSettings::default())
+            .unwrap();
+        assert!(!db.begin_job_stop("nas", 100, 900).unwrap(), "by nobody");
+        db.set_turned_on_at("nas", 100);
+        assert!(!db.begin_job_stop("nas", 99, 900).unwrap(), "another start");
+        let job = id('a');
+        db.insert_job(&job, (1, "key"), "nas", &spec(), b"r")
+            .unwrap();
+        assert!(!db.begin_job_stop("nas", 100, 900).unwrap(), "a job waits");
+        db.end_job(&job, State::Lost, false).unwrap();
+        assert!(!db.begin_job_stop("nas", 100, 900).unwrap(), "it is there");
+        db.end_job(&job, State::Lost, true).unwrap();
+        assert!(!db.job_stopped("nas", 100).unwrap());
+        assert!(db.begin_job_stop("nas", 100, 900).unwrap());
+        assert!(!db.begin_job_stop("nas", 100, 901).unwrap(), "twice");
+        assert!(db.job_stopped("nas", 100).unwrap());
+        db.undo_job_stop("nas", None).unwrap();
+        assert!(db.begin_job_stop("nas", 100, 902).unwrap());
+        // The next start is another one.
+        db.set_turned_on_at("nas", 2000);
+        assert!(!db.job_stopped("nas", 2000).unwrap());
+        assert!(db.begin_job_stop("nas", 2000, 3000).unwrap());
+        db.turned_by_hand("nas", Some((Phase::Starting, 4000)), 4000)
+            .unwrap();
+        assert!(!db.begin_job_stop("nas", 2000, 5000).unwrap(), "by hand");
     }
 
     #[tokio::test]

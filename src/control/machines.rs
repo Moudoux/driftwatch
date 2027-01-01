@@ -363,7 +363,7 @@ impl Machine {
 
     /// What the machine's collector says, with the events after `after`.
     /// Never an error: that it can't be read is worth knowing in itself.
-    async fn host(&self, after: Option<(String, u64)>) -> HostReading {
+    pub async fn host(&self, after: Option<(String, u64)>) -> HostReading {
         match &self.target {
             Target::Local(_) => HostReading::Report(
                 hostwatch::read(self.host_state.clone(), after)
@@ -664,6 +664,15 @@ impl Registry {
     pub fn set_away(&self, id: &str, time: Duration) {
         let since = Instant::now().checked_sub(time).unwrap();
         self.away.lock().unwrap().insert(id.into(), since);
+    }
+
+    /// As if the beat of its collector had stood still for so long.
+    #[cfg(test)]
+    pub fn set_still(&self, id: &str, time: Duration) {
+        let mut all = self.hosts.lock().unwrap();
+        let host = all.get_mut(id).expect("no host state");
+        host.still = time;
+        host.good = Instant::now().checked_sub(time).unwrap();
     }
 
     /// For an action: shows it at once and polls soon.

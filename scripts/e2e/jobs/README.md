@@ -39,7 +39,7 @@ tested. The mount's unwritten data fills the kernel's limit for it, then the ker
 for the other. `away.sh` also shows how slowly another program on the worker writes meanwhile.
 
 `power.sh` also runs here, with two VMs: `CONTROL=c` has Driftwatch and `dw`, `WORKER=w` the agent. A stand-in button switches the worker's VM, so a
-wrong press shuts it down. `power.sh up` comes first, then `off`, `agent` or `away` (11 minutes), and `down` at the end. With `N=2` and two other VMs, a second
+wrong press shuts it down. `power.sh up` comes first, then `off`, `agent`, `away` (11 minutes) or `after` (13 minutes: turned off after its job), and `down` at the end. With `N=2` and two other VMs, a second
 pair can run at the same time. Both VMs need `push.sh bin` before.
 
 ## The web UI
@@ -60,7 +60,7 @@ scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh old' && node scripts/e2e/jobs/ui.mj
 scripts/e2e/jobs/vm.sh ssh 'bash /root/ui.sh down'
 ```
 
-While `power.sh off` runs, `ui.mjs $out $out/session starts` looks at the job that turns its machine on. `vm.sh open` is then for the VM with Driftwatch.
+While `power.sh off` runs, `ui.mjs $out $out/session starts` looks at the job that turns its machine on, and with `stops` while `power.sh after` runs, at what is said about turning it off. `takeover`, within 10 minutes after `power.sh off`, shuts the machine down in the browser before Driftwatch does. `vm.sh open` is then for the VM with Driftwatch.
 
 The Jobs page and the log viewer have runs of their own. In one Chrome, one at a time: a tab in the background doesn't draw. With
 a second VM, and a second Chrome whose debugging port is the last argument of `ui.mjs`, two can run at once.

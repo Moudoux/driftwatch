@@ -299,6 +299,14 @@ CREATE TABLE IF NOT EXISTS job_starts (
     job     TEXT,
     at      INTEGER NOT NULL
 );
+-- Machines that Driftwatch turned off after their jobs, or tried to. Counts
+-- only for the start at turned_on_at, as in job_machines: a machine is turned
+-- off once at most for each time that a job turned it on.
+CREATE TABLE IF NOT EXISTS job_stops (
+    machine      TEXT PRIMARY KEY,
+    turned_on_at INTEGER NOT NULL,
+    at           INTEGER NOT NULL
+);
 -- Jobs, kept 30 days. spec: what the submitter asked for, with the names of
 -- its variables but never their values, and without the arguments once the
 -- agent has them. outcome: how it ends, stored before anything is removed.
@@ -522,6 +530,7 @@ impl Db {
             "machine_power",
             "job_machines",
             "job_starts",
+            "job_stops",
             "jobs",
         ] {
             tx.execute(&format!("DELETE FROM {table} WHERE machine = ?1"), [id])?;
@@ -583,12 +592,12 @@ impl Db {
         Ok(())
     }
 
-    /// Jobs don't turn it on either, until that is switched on again.
+    /// Jobs don't turn it on or off either, until that is switched on again.
     pub fn delete_power_control(&self, machine: &str) -> Result<bool> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         tx.execute(
-            "UPDATE job_machines SET settings = json_remove(settings, '$.turnOn')
+            "UPDATE job_machines SET settings = json_remove(settings, '$.turnOn', '$.turnOff')
              WHERE machine = ?1 AND json_valid(settings)",
             [machine],
         )?;

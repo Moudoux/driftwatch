@@ -480,14 +480,28 @@ export interface JobPage {
 
 export interface MachineJobs {
   accepts: boolean;
-  /** It has power control. Without it, `turnOn` does nothing. */
+  /** It has power control. Without it, `turnOn` and `turnOff` do nothing. */
   power: boolean;
   /** Jobs that wait turn it on. */
   turnOn: boolean;
+  /** And it is turned off again after them. */
+  turnOff: boolean;
+  /** It says who logs in, which keeps it on. */
+  hostData: boolean;
   limits: JobLimits;
   worker: { arch: string; cpus: number; memoryMb: number } | null;
   /** Why it can't run jobs. */
   problem: string | null;
+}
+
+/** What happens to a machine that has no job, if it may be turned off. */
+export interface TurnOffPlan {
+  machine: string;
+  /** Unix seconds: when it is turned off. Null if it stays on. */
+  at: number | null;
+  staysOn: string | null;
+  /** A job turned it on. */
+  ours: boolean;
 }
 
 export interface JobLan {

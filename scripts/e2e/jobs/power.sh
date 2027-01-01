@@ -6,6 +6,8 @@
 #   power.sh off          turned off in the web UI: a job turns it on, and Driftwatch restarts meanwhile
 #   power.sh agent        only the agent is away: nothing is pressed
 #   power.sh away         it turned itself off: nothing is pressed for 10 minutes, so this takes 11
+#   power.sh after        turned off 10 minutes after its job, with a restart of Driftwatch in between, and on again for a job that comes
+#                         while it shuts down. This takes 15 minutes
 #   power.sh down         removes the button and its network. The VMs are for `vm.sh down`
 set -u
 cd "$(dirname "$0")" || exit 1
@@ -45,6 +47,10 @@ switch() {
 machine() { on "$CONTROL" <<<'web GET /machines | jq -r ".[] | select(.id == \"worker\") | \"\(.online) \(.power.phase)\""'; }
 machine_is() { [ "$(machine)" = "$1" ]; }
 job_says() { on "$CONTROL" "$1" <<<'web GET /jobs | jq -e --arg t "$1" ".open[0] | .detail // \"\" | contains(\$t)"'; }
+turn_off() { on "$CONTROL" "$1" <<<'web PUT /machines/worker/jobs "{\"turnOff\": $1}" >/dev/null'; }
+# In how many seconds it is turned off. Nothing if it isn't.
+off_in() { on "$CONTROL" <<<'web GET /jobs/turn-off | jq -r ".[] | select(.machine == \"worker\" and .at != null) | .at - (now | floor)"'; }
+has_plan() { [ -n "$(off_in)" ]; }
 submit() { on "$CONTROL" <<<'S="--start-within 30m" start sh -c "echo it works"; [ -z "${FAILED:-}" ]' || fail "no job"; }
 ends_well() {
 	on "$CONTROL" <<<'eventually 90 is_over; grep "^dw: " $OUT.err; [ "$(last)" = "dw: done" ] && [ "$(logs)" = "it works" ]' || fail "the job didn't end well"
@@ -142,6 +148,36 @@ away)
 	ends_well
 	is_on || fail "it was shut down"
 	count 1
+	;;
+after)
+	turn_off true || fail "no such switch"
+	on "$CONTROL" <<<'web POST /machines/worker/power/action "{\"action\": \"off\"}" >/dev/null' || fail "not turned off"
+	eventually 60 is_off || fail "it is still on"
+	submit
+	eventually 90 machine_is "true null" || fail "the worker isn't there: $(machine)"
+	ends_well
+	count 2
+	eventually 45 has_plan || fail "nobody says that it is turned off"
+	say "the job is over, and the machine is turned off in $(off_in) s"
+	sleep 60
+	on "$CONTROL" <<<'docker restart -t 1 lab-control >/dev/null'
+	start=$SECONDS
+	eventually 60 has_plan || fail "the restart has made it forget"
+	say "Driftwatch has restarted: in $(off_in) s"
+	eventually 700 machine_is "true stopping" || fail "it was never turned off: $(machine)"
+	waited=$((SECONDS - start))
+	say "turned off $waited s after the restart"
+	[ "$waited" -ge 590 ] || fail "too early"
+	submit
+	eventually 20 job_says "is shutting down, and is turned on after that" || fail "the job doesn't say why it waits"
+	count 3
+	eventually 90 is_off || fail "it is still on"
+	eventually 90 is_on || fail "it wasn't turned on again"
+	say "on again for the job that came too late"
+	ends_well
+	is_on || fail "it was shut down"
+	count 4
+	turn_off false
 	;;
 *) exit 2 ;;
 esac
